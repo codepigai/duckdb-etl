@@ -1,0 +1,77 @@
+import os
+import sqlite3
+
+DB_PATH = os.path.join("data", "meta.db")
+
+def get_db():
+    os.makedirs("data", exist_ok=True)
+    conn = sqlite3.connect(DB_PATH, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+def init_db():
+    conn = get_db()
+    cur = conn.cursor()
+    cur.executescript("""
+    -- 1. 数据库连接表
+    CREATE TABLE IF NOT EXISTS connections (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        role TEXT NOT NULL,          -- 'source' | 'target'
+        type TEXT NOT NULL,          -- 'mysql' | 'mssql' | 'postgres'
+        dsn TEXT NOT NULL,           -- 支持 ${ENV_VAR} 占位符
+        schema_name TEXT DEFAULT ''
+    );
+
+    -- 2. 同步任务表（一个任务绑定 1 个源库 + 1 个目标库）
+    CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        source_id INTEGER NOT NULL,
+        target_id INTEGER NOT NULL,
+        last_status TEXT DEFAULT 'IDLE',
+        last_run_at TEXT DEFAULT ''
+    );
+
+    -- 3. 任务包含的多张表配置
+    CREATE TABLE IF NOT EXISTS task_tables (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        src_table TEXT NOT NULL,
+        dst_table TEXT NOT NULL,
+        mode TEXT DEFAULT 'full',    -- 'full' | 'incremental'
+        pk_cols TEXT DEFAULT '[]',   -- JSON 数组，如 '["id"]'
+        cursor_col TEXT DEFAULT '',
+        lookback_minutes INTEGER DEFAULT 10,
+        columns TEXT NOT NULL,       -- JSON 数组，如 '["id","amount","updated_at"]'
+        enabled INTEGER DEFAULT 1
+    );
+
+    -- 4. 任务执行批次记录
+    CREATE TABLE IF NOT EXISTS task_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        trigger_by TEXT NOT NULL,    -- 'API' | 'MANUAL'
+        status TEXT NOT NULL,        -- 'RUNNING' | 'SUCCESS' | 'PARTIAL_FAILED' | 'FAILED'
+        started_at TEXT NOT NULL,
+        finished_at TEXT DEFAULT '',
+        duration REAL DEFAULT 0,
+        total_rows INTEGER DEFAULT 0,
+        logs TEXT DEFAULT ''
+    );
+
+    -- 5. 单表执行明细日志
+    CREATE TABLE IF NOT EXISTS task_run_details (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        table_name TEXT NOT NULL,
+        mode TEXT NOT NULL,
+        watermark TEXT DEFAULT '',
+        rows_count INTEGER DEFAULT 0,
+        duration REAL DEFAULT 0,
+        status TEXT NOT NULL,
+        error_msg TEXT DEFAULT ''
+    );
+    """)
+    conn.commit()
+    conn.close()

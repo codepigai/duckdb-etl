@@ -1,0 +1,12 @@
+services:
+  duckdb-engine:
+    build: .
+    container_name: duckdb-engine
+    restart: unless-stopped
+    ports:
+      - "8000:8000"
+    env_file:
+      - .env
+    volumes:
+      - .:/app                                  # 挂载整个项目代码与 data/ 目录，方便随时修改
+      - ./extensions:/root/.duckdb/extensions   # 持久化 DuckDB 扩展，避免重建容器重复下载

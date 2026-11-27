@@ -1,0 +1,4 @@
+{
+    "python.terminal.useEnvFile": true,
+    "python.defaultInterpreterPath": "/home/smallpig/dbt/dbt-env/bin/python"
+}

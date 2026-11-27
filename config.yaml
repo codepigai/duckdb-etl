@@ -1,0 +1,45 @@
+source:
+  type: mysql
+  dsn: "host=${MYSQL_HOST} port=${MYSQL_PORT:-3306} user=${MYSQL_USER} password=${MYSQL_PASSWORD} database=${MYSQL_DB}"
+
+targets:
+  mssql:
+    type: mssql
+    schema: "${MSSQL_SCHEMA:-dbo}"
+    dsn: "Server=${MSSQL_HOST},${MSSQL_PORT:-1433};Database=${MSSQL_DB};User Id=${MSSQL_USER};Password={${MSSQL_PASSWORD}};TrustServerCertificate=true;"
+  postgres:
+    type: postgres
+    schema: "${PG_SCHEMA:-raw_mysql}"
+    dsn: "host=${PG_HOST} port=${PG_PORT:-5432} user=${PG_USER} password=${PG_PASSWORD} dbname=${PG_DB}"
+
+tables:
+  - src_table: purchase_delivery_head
+    dst_table: ods_purchase_delivery_head
+    target: mssql
+    mode: incremental
+    pk: ["id"]
+    cursor_col: update_time
+    lookback_minutes: 10
+    columns: ["id","els_account","relation_id","bus_account","template_name","template_number","template_version","template_account","delivery_number","is_multiple_receipt","to_els_account","purchase_name","supplier_code","supplier_name","delivery_type","delivery_desc","delivery_time","plan_arrive_date","arrive_date","arrive_person","receive_time","delivery_status","purchase_group","purchase_group_name","purchase_org","purchase_org_name","company","company_name","factory","factory_name","storage_location","storage_location_name","delivery_way","logistics_company","tracking_number","car_number","driver_name","driver_id_number","driver_phone","delivery_address","receive_contact","receive_phone","purchase_principal","supplier_principal","purchase_remark","supplier_remark","scheduled_arrival_date","license_plate_number","receiving_the_mouth","library","`position`","end_user","use_dept","end_user_phone","create_by","create_time","update_by","update_time","is_deleted","fbk1","fbk2","fbk3","fbk4","fbk5","fbk6","fbk7","fbk8","fbk9","fbk10","fbk11","fbk12","fbk13","fbk14","fbk15","fbk16","fbk17","fbk18","fbk19","fbk20","extend_field","participate_quantity","business_documents_type","head_material_number","is_direct_purchase","is_consignment","is_excel","cate_code_2","cate_name_2","send_mes","device_type","supervisor","is_prepaid","acceptance_status","receive_status"]
+
+  - src_table: purchase_delivery_item
+    dst_table: ods_purchase_delivery_item
+    target: mssql
+    mode: incremental
+    pk: ["id"]
+    cursor_col: update_time
+    lookback_minutes: 10
+    columns: ["id","els_account","relation_id","head_id","delivery_number","item_number","item_status","order_number","order_item_number","order_id","order_item_id","factory","material_number","material_desc","material_spec","require_date","quantity","quantity_unit","purchase_unit","min_pack_quantity","check_type","is_check_quality","over_tolerance","price","net_price","tax_code","tax_rate","currency","delivery_quantity","remain_quantity","receive_quantity","receive_quantity_now","receive_date_now","real_receive_quantity","return_quantity","batch_number","production_date","source_type","source_number","source_item_number","source_id","source_item_id","purchase_remark","supplier_remark","is_emergency","purchase_principal","pack_number","remain_order_quantity","is_early","trace_batch","quantity_of_delivery","cell_message","inner_pack_unit","unitary_quantity","pack_box","box_quantity","carton_number","lack_date","lack_quantity","promise_delivery_date","use_project","end_user","use_dept","asset_type","is_solid","is_handle","subject_code","order_type","create_by","create_time","update_by","update_time","is_deleted","is_validate","fbk1","fbk2","fbk3","fbk4","fbk5","fbk11","fbk12","fbk19","fbk20","extend_field","supplier_code","supplier_name","inventory_quantity","inventory_price","emergency_delivery","label_flag","remain_label_quantity","cate_code_2","cate_name_2","device_type","send_mes","remain_acceptance_quantity","has_acceptance_quantity","acceptance_quantity_now","trace_batch_desc","supervisor","inner_label_quantity","first_label_flag","first_label_content","first_head_id","first_label_code","acceptance_item_status","receive_item_status","remain_ly_quantity","has_ly_quantity"]
+
+  - src_table: purchase_order_item
+    dst_table: ods_purchase_order_item
+    target: mssql
+    mode: incremental
+    pk: ["id"]
+    cursor_col: update_time
+    lookback_minutes: 10  # - src_table: products
+    columns: ["id","els_account","relation_id","head_id","to_els_account","order_number","item_number","item_type","item_status","send_status","factory","factory_name","storage_location","storage_location_name","material_number","sale_material_number","material_desc","material_spec","material_name","material_group","material_group_name","cate_name","cate_code","purchase_cycle","purchase_type","require_date","quantity","quantity_unit","purchase_unit","min_pack_quantity","min_order_quantity","price","net_price","tax_code","tax_rate","price_unit","order_unit","currency","price_base","tax_amount","net_amount","receive_quantity","on_way_quantity","not_delivery_quantity","return_quantity","delivery_quantity","remain_notice_quantity","order_batch","is_quality_test","is_check_quality","delivery_address","receive_contact","receive_phone","source_type","source_number","source_item_number","source_id","source_item_id","purchase_remark","supplier_remark","purchase_principal","supplier_principal","reject_reason","responsible_party","responsible_reason","create_by","create_time","update_by","update_time","confirm_time","is_deleted","is_close","is_freeze","is_delete_order","is_returned","is_jit","is_free","is_estimate","assert_code","wbs","fbk1","fbk2","fbk3","fbk4","fbk5","fbk6","fbk7","fbk8","fbk9","fbk10","fbk11","fbk12","fbk13","fbk14","fbk15","fbk16","fbk17","fbk18","fbk19","fbk20","extend_field","participate_quantity","file_number","is_dull_material","chg_quantity","tjhl_quantity","hzhl_quantity","cchl_quantity","cqhl_quantity","final_receive_quantity","card_quantity","card_amount","card_price","material_price","card_number","processing_category","material_unit","material_package_type","use_project","end_user","use_dept","asset_type","is_solid","is_handle","handle_date","the_delivery_date","request_order_status","is_receive","promise_date","promise_quantity","conversion_unit","conversion_quantity","transport_way","expect_delivery_date","is_relation_deduct","deduct_number","material_type","is_emergency","is_prepay","different_quantity","different_remark","apply_date","brand","upc_code","is_direct_purchase","need_quantity","remark","fail_reason","interface_status","item_audit_status","flow_id","work_flow_type","initial_jit","is_work","cate_code_2","cate_name_2","supplier_code","device_type","send_mes","create_user","update_user","excel_erp_receive_quantity","item_close_reason","change_remark","change_interface_reason","item_close_date","sale_order_unit","sale_order_quantity"]
+  #   dst_table: raw_products
+  #   target: mssql
+  #   mode: full
+  #   columns: ["id", "sku", "name", "price"]
