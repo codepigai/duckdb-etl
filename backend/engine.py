@@ -10,7 +10,7 @@ from backend.models import get_db
 ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
 
 def render_env(text: str) -> str:
-    load_dotenv()
+    load_dotenv(override=True)
     def replace_match(match):
         var_name, default_val = match.group(1), match.group(2)
         val = os.getenv(var_name)
@@ -87,9 +87,9 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
             cols = json.loads(tbl["columns"])
             cols_str = ", ".join(cols)
             # 附带审计字段的写入列
+            sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             dst_cols_with_audit = f"{cols_str}, duckengine_createtime, duckengine_updatetime"
-            select_with_audit = f"{cols_str}, CURRENT_TIMESTAMP AS duckengine_createtime, CURRENT_TIMESTAMP AS duckengine_updatetime"
-
+            select_with_audit = f"{cols_str}, TIMESTAMP '{sync_ts}' AS duckengine_createtime, TIMESTAMP '{sync_ts}' AS duckengine_updatetime"
             mode = tbl["mode"]
             watermark_str = ""
             rows_cnt = 0
@@ -110,8 +110,9 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     tag = "FULL"
                 else:
-                    # 增量同步
+                    # 增量同步：保留已有记录的 duckengine_createtime，仅刷新 duckengine_updatetime
                     pk_list = json.loads(tbl["pk_cols"])
+                    pk_str = ", ".join(pk_list)
                     cursor_col = tbl["cursor_col"]
                     lookback = tbl["lookback_minutes"]
 
@@ -122,22 +123,47 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         else (max_ts - timedelta(minutes=lookback)).strftime("%Y-%m-%d %H:%M:%S")
                     )
 
+                    # 1. 从 MySQL 抽取业务字段到内存
                     con.execute(f"""
                         CREATE OR REPLACE TEMP TABLE delta_batch AS
-                        SELECT {select_with_audit} FROM src.{src_t}
+                        SELECT {cols_str} FROM src.{src_t}
                         WHERE {cursor_col} >= TIMESTAMP '{watermark_str}';
                     """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
                     tag = "INCR"
 
                     if rows_cnt > 0:
-                        con.execute(f"DROP TABLE IF EXISTS {full_stg};")
-                        con.execute(f"CREATE TABLE {full_stg} AS SELECT * FROM delta_batch;")
                         join_cond = " AND ".join([f"t.{k} = s.{k}" for k in pk_list])
+                        join_be = " AND ".join([f"b.{k} = e.{k}" for k in pk_list])
+                        b_cols = ", ".join([f"b.{c}" for c in cols])
 
+                        # 2. 仅将本次增量主键写入目标库中转表
+                        con.execute(f"DROP TABLE IF EXISTS {full_stg};")
+                        con.execute(f"CREATE TABLE {full_stg} AS SELECT {pk_str} FROM delta_batch;")
+
+                        # 3. 从目标库精准捞出这批主键原有的 duckengine_createtime
+                        con.execute(f"""
+                            CREATE OR REPLACE TEMP TABLE existing_ct AS
+                            SELECT {pk_str}, duckengine_createtime
+                            FROM {full_dst} AS t
+                            WHERE EXISTS (SELECT 1 FROM {full_stg} AS s WHERE {join_cond});
+                        """)
+
+                        # 4. 在 DuckDB 内存合并：老数据保留原 createtime，新数据用当前时间；updatetime 统一刷新
+                        con.execute(f"""
+                            CREATE OR REPLACE TEMP TABLE delta_final AS
+                            SELECT
+                                {b_cols},
+                                COALESCE(e.duckengine_createtime, TIMESTAMP '{sync_ts}') AS duckengine_createtime,
+                                TIMESTAMP '{sync_ts}' AS duckengine_updatetime
+                            FROM delta_batch AS b
+                            LEFT JOIN existing_ct AS e ON {join_be};
+                        """)
+
+                        # 5. 事务内 Delete + Insert
                         con.execute("BEGIN TRANSACTION;")
                         con.execute(f"DELETE FROM {full_dst} AS t WHERE EXISTS (SELECT 1 FROM {full_stg} AS s WHERE {join_cond});")
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM {full_stg};")
+                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
                         con.execute("COMMIT;")
                         con.execute(f"DROP TABLE IF EXISTS {full_stg};")
 

@@ -5,42 +5,50 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DuckDB Sync Engine - 配置管理</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: 'class' }
+  </script>
   <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
-  <style>
-    [v-cloak] { display: none; }
-  </style>
+  <style>[v-cloak] { display: none; }</style>
 </head>
-<body class="bg-slate-50 text-slate-800 antialiased">
+<body class="bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 antialiased transition-colors duration-200">
   <div id="app" v-cloak class="min-h-screen flex">
 
-    <!-- 左侧导航栏 (Airbyte 风格) -->
-    <aside class="w-60 bg-slate-900 text-slate-300 flex flex-col shrink-0">
+    <!-- 左侧导航栏 -->
+    <aside class="w-60 bg-slate-900 dark:bg-slate-900 border-r border-slate-800 text-slate-300 flex flex-col shrink-0">
       <div class="h-16 flex items-center px-5 border-b border-slate-800 gap-2.5">
         <div class="w-8 h-8 rounded-lg bg-indigo-500 flex items-center justify-center text-white font-bold text-sm">
           DB
         </div>
         <div>
           <div class="text-white font-semibold text-sm leading-tight">DuckDB Engine</div>
-          <div class="text-xs text-slate-400">轻量级 ELT 同步控制台</div>
+          <div class="text-xs text-slate-400">轻量级 ELT 控制台</div>
         </div>
       </div>
 
       <nav class="flex-1 p-3 space-y-1">
-        <button @click="activeMenu = 'tasks'; selectedTaskId = null"
+        <button @click="activeMenu = 'tasks'; selectedTaskId = null; loadTasks()"
           :class="activeMenu === 'tasks' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🔄</span> 同步任务 (Tasks)
         </button>
-        <button @click="activeMenu = 'connections'"
+        <button @click="activeMenu = 'connections'; loadConnections()"
           :class="activeMenu === 'connections' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🔌</span> 连接管理 (Connections)
         </button>
       </nav>
 
-      <div class="p-4 border-t border-slate-800 text-xs text-slate-500">
-        <div>引擎版本: DuckDB 1.2+</div>
-        <div class="mt-1">调度方式: 外部 Rust 平台 API</div>
+      <!-- 底部深色模式切换 -->
+      <div class="p-4 border-t border-slate-800 space-y-3">
+        <button @click="toggleDark"
+          class="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
+          <span>{{ isDark ? '🌙 深色模式' : '☀️ 浅色模式' }}</span>
+          <span class="text-slate-400">切换</span>
+        </button>
+        <div class="text-xs text-slate-500">
+          <div>调度方式: 外部 Rust API</div>
+        </div>
       </div>
     </aside>
 
@@ -51,19 +59,19 @@
       <div v-if="activeMenu === 'tasks' && !selectedTaskId" class="p-8 max-w-6xl w-full mx-auto">
         <div class="flex items-center justify-between mb-6">
           <div>
-            <h1 class="text-2xl font-bold text-slate-900">同步任务</h1>
-            <p class="text-sm text-slate-500 mt-1">管理源库到目标数仓的同步任务与表映射规则</p>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">同步任务</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">管理源库到目标数仓的同步任务与表映射规则</p>
           </div>
-          <button @click="alert('接入后端后可在此弹窗新建任务')"
-            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
-            + 新建任务
+          <button @click="loadAll"
+            class="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-medium rounded-lg shadow-sm transition">
+            ↻ 刷新
           </button>
         </div>
 
-        <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
           <table class="w-full text-left border-collapse">
             <thead>
-              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+              <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
                 <th class="py-3.5 px-5">任务名称</th>
                 <th class="py-3.5 px-5">数据流向 (源 → 目标)</th>
                 <th class="py-3.5 px-5">包含表数</th>
@@ -71,43 +79,48 @@
                 <th class="py-3.5 px-5 text-right">操作</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-100 text-sm">
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
               <tr v-for="task in tasks" :key="task.id"
                 @click="openTask(task.id)"
-                class="hover:bg-slate-50 cursor-pointer transition">
+                class="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition">
                 <td class="py-4 px-5">
-                  <div class="font-semibold text-slate-900">{{ task.name }}</div>
+                  <div class="font-semibold text-slate-900 dark:text-slate-100">{{ task.name }}</div>
                   <div class="text-xs text-slate-400 mt-0.5">Task ID: {{ task.id }}</div>
                 </td>
                 <td class="py-4 px-5">
                   <div class="flex items-center gap-2">
-                    <span class="px-2 py-0.5 bg-amber-50 text-amber-700 border border-amber-200 rounded text-xs font-medium">
+                    <span class="px-2 py-0.5 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded text-xs font-medium">
                       {{ getConnName(task.source_id) }}
                     </span>
                     <span class="text-slate-400">→</span>
-                    <span class="px-2 py-0.5 bg-blue-50 text-blue-700 border border-blue-200 rounded text-xs font-medium">
+                    <span class="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded text-xs font-medium">
                       {{ getConnName(task.target_id) }}
                     </span>
                   </div>
                 </td>
-                <td class="py-4 px-5 text-slate-600">
+                <td class="py-4 px-5 text-slate-600 dark:text-slate-300">
                   {{ task.tables.filter(t => t.enabled).length }} / {{ task.tables.length }} 张启用
                 </td>
                 <td class="py-4 px-5">
                   <span :class="statusBadge(task.last_status)" class="px-2.5 py-1 rounded-full text-xs font-medium">
                     {{ statusText(task.last_status) }}
                   </span>
-                  <div class="text-xs text-slate-400 mt-1">{{ task.last_run_at }}</div>
+                  <div class="text-xs text-slate-400 mt-1">{{ task.last_run_at || '从未运行' }}</div>
                 </td>
                 <td class="py-4 px-5 text-right" @click.stop>
-                  <button @click="triggerSync(task)" :disabled="task.isRunning"
-                    class="px-3 py-1.5 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 disabled:opacity-50 rounded-md text-xs font-medium transition mr-2">
-                    {{ task.isRunning ? '同步中...' : '立即同步' }}
+                  <button @click="triggerSync(task)" :disabled="task.last_status === 'RUNNING'"
+                    class="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 disabled:opacity-50 rounded-md text-xs font-medium transition mr-2">
+                    {{ task.last_status === 'RUNNING' ? '同步中...' : '立即同步' }}
                   </button>
                   <button @click="openTask(task.id)"
-                    class="px-3 py-1.5 border border-slate-200 hover:bg-slate-100 text-slate-600 rounded-md text-xs font-medium transition">
+                    class="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                     配置
                   </button>
+                </td>
+              </tr>
+              <tr v-if="tasks.length === 0">
+                <td colspan="5" class="py-10 text-center text-slate-400 text-sm">
+                  暂无任务，请先运行 python3 init_from_yaml.py 导入配置
                 </td>
               </tr>
             </tbody>
@@ -115,21 +128,20 @@
         </div>
       </div>
 
-      <!-- ==================== 视图 2：任务详情（表配置 + 历史日志） ==================== -->
+      <!-- ==================== 视图 2：任务详情 ==================== -->
       <div v-if="activeMenu === 'tasks' && currentTask" class="p-8 max-w-6xl w-full mx-auto">
-        <!-- 顶部面包屑与操作 -->
         <div class="flex items-center justify-between mb-6">
           <div>
-            <button @click="selectedTaskId = null" class="text-xs text-indigo-600 hover:underline mb-1 inline-block">
+            <button @click="selectedTaskId = null" class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline mb-1 inline-block">
               ← 返回任务列表
             </button>
             <div class="flex items-center gap-3">
-              <h1 class="text-2xl font-bold text-slate-900">{{ currentTask.name }}</h1>
+              <h1 class="text-2xl font-bold text-slate-900 dark:text-white">{{ currentTask.name }}</h1>
               <span :class="statusBadge(currentTask.last_status)" class="px-2.5 py-0.5 rounded-full text-xs font-medium">
                 {{ statusText(currentTask.last_status) }}
               </span>
             </div>
-            <div class="text-xs text-slate-500 mt-1.5 flex items-center gap-2">
+            <div class="text-xs text-slate-500 dark:text-slate-400 mt-1.5 flex items-center gap-2">
               <span>{{ getConnName(currentTask.source_id) }}</span>
               <span>→</span>
               <span>{{ getConnName(currentTask.target_id) }}</span>
@@ -137,35 +149,34 @@
           </div>
           <div class="flex items-center gap-3">
             <button @click="copyCurl(currentTask.id)"
-              class="px-3.5 py-2 bg-white border border-slate-200 hover:bg-slate-50 text-slate-700 text-xs font-medium rounded-lg shadow-sm transition">
+              class="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg shadow-sm transition">
               📋 复制 Rust 调度命令
             </button>
-            <button @click="triggerSync(currentTask)" :disabled="currentTask.isRunning"
+            <button @click="triggerSync(currentTask)" :disabled="currentTask.last_status === 'RUNNING'"
               class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg shadow-sm transition">
-              {{ currentTask.isRunning ? '⏳ 正在同步...' : '▶ 立即同步' }}
+              {{ currentTask.last_status === 'RUNNING' ? '⏳ 正在同步...' : '▶ 立即同步' }}
             </button>
           </div>
         </div>
 
-        <!-- Tab 切换 -->
-        <div class="border-b border-slate-200 mb-6 flex gap-6 text-sm font-medium">
+        <div class="border-b border-slate-200 dark:border-slate-800 mb-6 flex gap-6 text-sm font-medium">
           <button @click="taskTab = 'streams'"
-            :class="taskTab === 'streams' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'"
+            :class="taskTab === 'streams' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
             class="pb-3 border-b-2 transition">
             同步表配置 ({{ currentTask.tables.length }})
           </button>
-          <button @click="taskTab = 'history'"
-            :class="taskTab === 'history' ? 'border-indigo-600 text-indigo-600' : 'border-transparent text-slate-500 hover:text-slate-700'"
+          <button @click="taskTab = 'history'; loadRuns(currentTask.id)"
+            :class="taskTab === 'history' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
             class="pb-3 border-b-2 transition">
-            历史同步日志 ({{ currentTaskRuns.length }})
+            历史同步日志 ({{ currentRuns.length }})
           </button>
         </div>
 
         <!-- Tab 1: 多表配置 -->
-        <div v-if="taskTab === 'streams'" class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+        <div v-if="taskTab === 'streams'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
           <table class="w-full text-left border-collapse">
             <thead>
-              <tr class="bg-slate-50 border-b border-slate-200 text-xs font-semibold text-slate-500 uppercase">
+              <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
                 <th class="py-3 px-4 w-16">启用</th>
                 <th class="py-3 px-4">源表 → 目标表</th>
                 <th class="py-3 px-4">同步模式</th>
@@ -173,37 +184,38 @@
                 <th class="py-3 px-4">同步字段</th>
               </tr>
             </thead>
-            <tbody class="divide-y divide-slate-100 text-sm">
-              <tr v-for="tbl in currentTask.tables" :key="tbl.src_table" :class="!tbl.enabled && 'opacity-50 bg-slate-50'">
+            <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
+              <tr v-for="tbl in currentTask.tables" :key="tbl.id" :class="!tbl.enabled && 'opacity-50 bg-slate-50 dark:bg-slate-800/30'">
                 <td class="py-3.5 px-4">
-                  <input type="checkbox" v-model="tbl.enabled" class="w-4 h-4 accent-indigo-600 rounded cursor-pointer" />
+                  <input type="checkbox" v-model="tbl.enabled" @change="toggleTable(tbl)"
+                    class="w-4 h-4 accent-indigo-600 rounded cursor-pointer" />
                 </td>
                 <td class="py-3.5 px-4 font-mono text-xs">
-                  <div class="font-semibold text-slate-800">{{ tbl.src_table }}</div>
+                  <div class="font-semibold text-slate-800 dark:text-slate-100">{{ tbl.src_table }}</div>
                   <div class="text-slate-400 mt-0.5">↳ {{ tbl.dst_table }}</div>
                 </td>
                 <td class="py-3.5 px-4">
                   <span v-if="tbl.mode === 'incremental'"
-                    class="px-2 py-0.5 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded text-xs font-medium">
+                    class="px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded text-xs font-medium">
                     Incremental (增量)
                   </span>
                   <span v-else
-                    class="px-2 py-0.5 bg-slate-100 text-slate-700 border border-slate-200 rounded text-xs font-medium">
+                    class="px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded text-xs font-medium">
                     Full (全量覆盖)
                   </span>
                   <div v-if="tbl.mode === 'incremental'" class="text-xs text-slate-400 mt-1">
                     回溯: {{ tbl.lookback_minutes }} 分钟
                   </div>
                 </td>
-                <td class="py-3.5 px-4 font-mono text-xs text-slate-600">
-                  <div v-if="tbl.pk && tbl.pk.length">PK: <span class="text-slate-900">{{ tbl.pk.join(', ') }}</span></div>
-                  <div v-if="tbl.cursor_col" class="mt-0.5">Cursor: <span class="text-indigo-600">{{ tbl.cursor_col }}</span></div>
+                <td class="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-300">
+                  <div v-if="tbl.pk && tbl.pk.length">PK: <span class="text-slate-900 dark:text-white">{{ tbl.pk.join(', ') }}</span></div>
+                  <div v-if="tbl.cursor_col" class="mt-0.5">Cursor: <span class="text-indigo-600 dark:text-indigo-400">{{ tbl.cursor_col }}</span></div>
                   <div v-if="!tbl.cursor_col && (!tbl.pk || !tbl.pk.length)" class="text-slate-400">-</div>
                 </td>
                 <td class="py-3.5 px-4">
                   <div class="flex flex-wrap gap-1 max-w-xs">
                     <span v-for="col in tbl.columns" :key="col"
-                      class="px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded font-mono text-xs">
+                      class="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
                       {{ col }}
                     </span>
                   </div>
@@ -215,38 +227,40 @@
 
         <!-- Tab 2: 历史同步日志 -->
         <div v-if="taskTab === 'history'" class="space-y-3">
-          <div v-for="run in currentTaskRuns" :key="run.run_id"
-            class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+          <div v-if="currentRuns.length === 0" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center text-slate-400 text-sm">
+            暂无同步历史记录
+          </div>
+          <div v-for="run in currentRuns" :key="run.id"
+            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
             <div @click="run.expanded = !run.expanded"
-              class="p-4 flex items-center justify-between cursor-pointer hover:bg-slate-50 transition">
+              class="p-4 flex items-center justify-between cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
               <div class="flex items-center gap-4">
                 <span :class="statusBadge(run.status)" class="px-2.5 py-1 rounded-full text-xs font-medium">
                   {{ statusText(run.status) }}
                 </span>
                 <div>
-                  <div class="text-sm font-semibold text-slate-900">
-                    批次 #{{ run.run_id }}
-                    <span class="ml-2 text-xs font-normal px-2 py-0.5 bg-slate-100 text-slate-600 rounded">
-                      {{ run.trigger }}
+                  <div class="text-sm font-semibold text-slate-900 dark:text-white">
+                    批次 #{{ run.id }}
+                    <span class="ml-2 text-xs font-normal px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded">
+                      {{ run.trigger_by }}
                     </span>
                   </div>
-                  <div class="text-xs text-slate-500 mt-0.5">开始时间: {{ run.started_at }}</div>
+                  <div class="text-xs text-slate-500 dark:text-slate-400 mt-0.5">开始时间: {{ run.started_at }}</div>
                 </div>
               </div>
-              <div class="flex items-center gap-6 text-sm text-slate-600">
+              <div class="flex items-center gap-6 text-sm text-slate-600 dark:text-slate-300">
                 <div class="text-right">
-                  <div class="font-medium text-slate-900">{{ run.total_rows.toLocaleString() }} 行</div>
+                  <div class="font-medium text-slate-900 dark:text-white">{{ (run.total_rows || 0).toLocaleString() }} 行</div>
                   <div class="text-xs text-slate-400">耗时 {{ run.duration }}s</div>
                 </div>
                 <span class="text-slate-400 text-xs">{{ run.expanded ? '▲ 收起' : '▼ 详情' }}</span>
               </div>
             </div>
 
-            <!-- 展开后的明细与日志 -->
-            <div v-if="run.expanded" class="border-t border-slate-100 bg-slate-50 p-4 space-y-4">
-              <div class="bg-white rounded-lg border border-slate-200 overflow-hidden">
+            <div v-if="run.expanded" class="border-t border-slate-100 dark:border-slate-800 bg-slate-50 dark:bg-slate-950/60 p-4 space-y-4">
+              <div v-if="run.details && run.details.length" class="bg-white dark:bg-slate-900 rounded-lg border border-slate-200 dark:border-slate-800 overflow-hidden">
                 <table class="w-full text-left text-xs">
-                  <thead class="bg-slate-50 border-b border-slate-200 text-slate-500">
+                  <thead class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-slate-500 dark:text-slate-400">
                     <tr>
                       <th class="py-2 px-3">表名</th>
                       <th class="py-2 px-3">模式</th>
@@ -256,15 +270,15 @@
                       <th class="py-2 px-3">状态</th>
                     </tr>
                   </thead>
-                  <tbody class="divide-y divide-slate-100 font-mono">
-                    <tr v-for="d in run.details" :key="d.table">
-                      <td class="py-2 px-3 text-slate-800">{{ d.table }}</td>
-                      <td class="py-2 px-3 text-slate-500">{{ d.mode }}</td>
-                      <td class="py-2 px-3 text-slate-500">{{ d.watermark || '-' }}</td>
-                      <td class="py-2 px-3 text-slate-800">{{ d.rows.toLocaleString() }}</td>
-                      <td class="py-2 px-3 text-slate-500">{{ d.duration }}s</td>
+                  <tbody class="divide-y divide-slate-100 dark:divide-slate-800 font-mono">
+                    <tr v-for="d in run.details" :key="d.id">
+                      <td class="py-2 px-3 text-slate-800 dark:text-slate-200">{{ d.table_name }}</td>
+                      <td class="py-2 px-3 text-slate-500 dark:text-slate-400">{{ d.mode }}</td>
+                      <td class="py-2 px-3 text-slate-500 dark:text-slate-400">{{ d.watermark || '-' }}</td>
+                      <td class="py-2 px-3 text-slate-800 dark:text-slate-200">{{ (d.rows_count || 0).toLocaleString() }}</td>
+                      <td class="py-2 px-3 text-slate-500 dark:text-slate-400">{{ d.duration }}s</td>
                       <td class="py-2 px-3">
-                        <span :class="d.status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'" class="font-semibold">
+                        <span :class="d.status === 'SUCCESS' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'" class="font-semibold">
                           {{ d.status }}
                         </span>
                       </td>
@@ -273,10 +287,9 @@
                 </table>
               </div>
 
-              <!-- 原始终端日志 -->
               <div>
-                <div class="text-xs font-semibold text-slate-500 mb-1.5">执行日志输出</div>
-                <pre class="bg-slate-900 text-slate-200 p-3.5 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed">{{ run.logs }}</pre>
+                <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">执行日志输出</div>
+                <pre class="bg-slate-900 text-slate-200 p-3.5 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed border border-slate-800">{{ run.logs || '正在执行中...' }}</pre>
               </div>
             </div>
           </div>
@@ -285,44 +298,43 @@
 
       <!-- ==================== 视图 3：连接管理 ==================== -->
       <div v-if="activeMenu === 'connections'" class="p-8 max-w-6xl w-full mx-auto">
-        <div class="flex items-center justify-between mb-6">
-          <div>
-            <h1 class="text-2xl font-bold text-slate-900">连接管理</h1>
-            <p class="text-sm text-slate-500 mt-1">敏感信息由容器 .env 环境变量注入，此处仅展示占位符模板</p>
-          </div>
+        <div class="mb-6">
+          <h1 class="text-2xl font-bold text-slate-900 dark:text-white">连接管理</h1>
+          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">敏感信息由容器 .env 环境变量注入，此处仅展示占位符模板</p>
         </div>
 
         <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
           <div v-for="conn in connections" :key="conn.id"
-            class="bg-white rounded-xl border border-slate-200 p-5 shadow-sm flex flex-col justify-between">
+            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between">
             <div>
               <div class="flex items-center justify-between">
                 <div class="flex items-center gap-2.5">
-                  <span class="px-2 py-0.5 text-xs font-bold uppercase rounded bg-slate-100 text-slate-700">
+                  <span class="px-2 py-0.5 text-xs font-bold uppercase rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
                     {{ conn.type }}
                   </span>
-                  <h3 class="font-semibold text-slate-900">{{ conn.name }}</h3>
+                  <h3 class="font-semibold text-slate-900 dark:text-white">{{ conn.name }}</h3>
                 </div>
-                <span :class="conn.role === 'source' ? 'bg-amber-50 text-amber-700' : 'bg-blue-50 text-blue-700'"
+                <span :class="conn.role === 'source' ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300' : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'"
                   class="px-2 py-0.5 rounded text-xs font-medium">
                   {{ conn.role === 'source' ? '源库 Source' : '目标库 Target' }}
                 </span>
               </div>
-              <div class="mt-3 p-2.5 bg-slate-50 rounded-lg border border-slate-100 font-mono text-xs text-slate-600 break-all">
+              <div class="mt-3 p-2.5 bg-slate-50 dark:bg-slate-950 rounded-lg border border-slate-100 dark:border-slate-800 font-mono text-xs text-slate-600 dark:text-slate-400 break-all">
                 {{ conn.dsn }}
               </div>
-              <div v-if="conn.schema" class="mt-2 text-xs text-slate-500">
-                默认 Schema: <span class="font-mono text-slate-800">{{ conn.schema }}</span>
+              <div v-if="conn.schema_name" class="mt-2 text-xs text-slate-500 dark:text-slate-400">
+                默认 Schema: <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.schema_name }}</span>
               </div>
             </div>
 
-            <div class="mt-4 pt-3 border-t border-slate-100 flex items-center justify-between">
-              <span class="text-xs" :class="conn.testMsg ? 'text-emerald-600 font-medium' : 'text-slate-400'">
+            <div class="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <span class="text-xs truncate max-w-[260px]"
+                :class="conn.testOk === true ? 'text-emerald-600 dark:text-emerald-400 font-medium' : (conn.testOk === false ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400')">
                 {{ conn.testMsg || '未测试' }}
               </span>
-              <button @click="testConnection(conn)"
-                class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-md text-xs font-medium transition">
-                测试连接
+              <button @click="testConnection(conn)" :disabled="conn.testing"
+                class="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-xs font-medium transition">
+                {{ conn.testing ? '测试中...' : '测试连接' }}
               </button>
             </div>
           </div>
@@ -333,143 +345,135 @@
   </div>
 
   <script>
-    const { createApp, ref, computed } = Vue;
+    const { createApp, ref, computed, onMounted } = Vue;
 
     createApp({
       setup() {
+        const isDark = ref(localStorage.getItem('theme') === 'dark');
         const activeMenu = ref('tasks');
         const selectedTaskId = ref(null);
         const taskTab = ref('streams');
+        const connections = ref([]);
+        const tasks = ref([]);
+        const currentRuns = ref([]);
+        let pollTimer = null;
 
-        // 模拟数据：后续替换为 fetch('/api/connections')
-        const connections = ref([
-          {
-            id: 1, name: 'MySQL 5.7 业务库', role: 'source', type: 'mysql', schema: '',
-            dsn: 'host=${MYSQL_HOST} port=${MYSQL_PORT:-3306} user=${MYSQL_USER} password=*** database=${MYSQL_DB}',
-            testMsg: '连接正常 (12ms)'
-          },
-          {
-            id: 2, name: 'SQL Server 2019 数仓', role: 'target', type: 'mssql', schema: '${MSSQL_SCHEMA:-dbo}',
-            dsn: 'Server=${MSSQL_HOST},${MSSQL_PORT:-1433};Database=${MSSQL_DB};User Id=${MSSQL_USER};Password=***;TrustServerCertificate=true;',
-            testMsg: '连接正常 (18ms)'
-          },
-          {
-            id: 3, name: 'PostgreSQL 12 备库', role: 'target', type: 'postgres', schema: '${PG_SCHEMA:-raw_mysql}',
-            dsn: 'host=${PG_HOST} port=${PG_PORT:-5432} user=${PG_USER} password=*** dbname=${PG_DB}',
-            testMsg: ''
-          }
-        ]);
+        const applyTheme = () => {
+          document.documentElement.classList.toggle('dark', isDark.value);
+          localStorage.setItem('theme', isDark.value ? 'dark' : 'light');
+        };
+        const toggleDark = () => { isDark.value = !isDark.value; applyTheme(); };
 
-        // 模拟数据：后续替换为 fetch('/api/tasks')
-        const tasks = ref([
-          {
-            id: 1, name: 'ERP 核心业务表同步 (SQL Server)', source_id: 1, target_id: 2,
-            last_status: 'SUCCESS', last_run_at: '2026-11-27 02:02:15', isRunning: false,
-            tables: [
-              { src_table: 'orders', dst_table: 'raw_orders', mode: 'incremental', pk: ['id'], cursor_col: 'updated_at', lookback_minutes: 10, enabled: true, columns: ['id', 'customer_id', 'amount', 'updated_at'] },
-              { src_table: 'products', dst_table: 'raw_products', mode: 'full', pk: [], cursor_col: '', lookback_minutes: 0, enabled: true, columns: ['id', 'sku', 'name', 'price'] },
-              { src_table: 'customers', dst_table: 'raw_customers', mode: 'incremental', pk: ['id'], cursor_col: 'updated_at', lookback_minutes: 10, enabled: false, columns: ['id', 'name', 'region', 'updated_at'] }
-            ]
-          },
-          {
-            id: 2, name: '订单明细同步 (PostgreSQL)', source_id: 1, target_id: 3,
-            last_status: 'PARTIAL_FAILED', last_run_at: '2026-11-26 23:30:04', isRunning: false,
-            tables: [
-              { src_table: 'order_items', dst_table: 'raw_order_items', mode: 'incremental', pk: ['order_id', 'line_no'], cursor_col: 'updated_at', lookback_minutes: 10, enabled: true, columns: ['order_id', 'line_no', 'product_id', 'qty', 'updated_at'] }
-            ]
-          }
-        ]);
+        const loadConnections = async () => {
+          const res = await fetch('/api/connections');
+          connections.value = await res.json();
+        };
 
-        // 模拟历史日志：后续替换为 fetch('/api/tasks/{id}/runs')
-        const runs = ref([
-          {
-            run_id: 102, task_id: 1, status: 'SUCCESS', trigger: 'Rust 调度 API',
-            started_at: '2026-11-27 02:00:01', duration: 2.84, total_rows: 1358, expanded: true,
-            details: [
-              { table: 'orders -> dbo.raw_orders', mode: 'INCR', watermark: '>= 2026-11-27 01:50:00', rows: 108, duration: 1.42, status: 'SUCCESS' },
-              { table: 'products -> dbo.raw_products', mode: 'FULL', watermark: '', rows: 1250, duration: 1.42, status: 'SUCCESS' }
-            ],
-            logs: `[02:00:01] INFO  Attach source mysql & target mssql OK\n[02:00:02] INFO  [INCR] orders -> mssql.dbo.raw_orders | 处理 108 行 (1.42s)\n[02:00:03] INFO  [FULL] products -> mssql.dbo.raw_products | 处理 1250 行 (1.42s)\n[02:00:03] INFO  Task #1 finished successfully.`
-          },
-          {
-            run_id: 101, task_id: 1, status: 'SUCCESS', trigger: '手动触发',
-            started_at: '2026-11-26 15:10:00', duration: 125.69, total_rows: 659679, expanded: false,
-            details: [
-              { table: 'orders -> dbo.raw_orders', mode: 'INIT-INCR', watermark: '全量初始化', rows: 659679, duration: 125.69, status: 'SUCCESS' }
-            ],
-            logs: `[15:10:00] INFO  Target table mssql.dbo.raw_orders not found, creating...\n[15:12:05] INFO  [INIT-INCR] orders -> mssql.dbo.raw_orders | 处理 659679 行 (125.69s)`
-          }
-        ]);
+        const loadTasks = async () => {
+          const res = await fetch('/api/tasks');
+          tasks.value = await res.json();
+        };
+
+        const loadRuns = async (taskId) => {
+          const res = await fetch(`/api/tasks/${taskId}/runs`);
+          const data = await res.json();
+          const expandedIds = new Set(currentRuns.value.filter(r => r.expanded).map(r => r.id));
+          currentRuns.value = data.map((r, idx) => ({
+            ...r,
+            expanded: expandedIds.size ? expandedIds.has(r.id) : idx === 0
+          }));
+        };
+
+        const loadAll = async () => {
+          await Promise.all([loadConnections(), loadTasks()]);
+        };
 
         const currentTask = computed(() => tasks.value.find(t => t.id === selectedTaskId.value));
-        const currentTaskRuns = computed(() => runs.value.filter(r => r.task_id === selectedTaskId.value));
-
-        const getConnName = (id) => connections.value.find(c => c.id === id)?.name || '未知连接';
+        const getConnName = (id) => connections.value.find(c => c.id === id)?.name || `#${id}`;
 
         const statusBadge = (s) => ({
-          SUCCESS: 'bg-emerald-50 text-emerald-700 border border-emerald-200',
-          RUNNING: 'bg-indigo-50 text-indigo-700 border border-indigo-200',
-          PARTIAL_FAILED: 'bg-amber-50 text-amber-700 border border-amber-200',
-          FAILED: 'bg-rose-50 text-rose-700 border border-rose-200'
-        }[s] || 'bg-slate-100 text-slate-600');
+          SUCCESS: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800',
+          RUNNING: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800',
+          PARTIAL_FAILED: 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800',
+          FAILED: 'bg-rose-50 dark:bg-rose-950/60 text-rose-700 dark:text-rose-300 border border-rose-200 dark:border-rose-800'
+        }[s] || 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-400');
 
         const statusText = (s) => ({
-          SUCCESS: '成功', RUNNING: '同步中', PARTIAL_FAILED: '部分失败', FAILED: '失败'
+          SUCCESS: '成功', RUNNING: '同步中', PARTIAL_FAILED: '部分失败', FAILED: '失败', IDLE: '待运行'
         }[s] || s);
 
-        const openTask = (id) => {
+        const openTask = async (id) => {
           selectedTaskId.value = id;
           taskTab.value = 'streams';
+          await loadRuns(id);
         };
 
-        const testConnection = (conn) => {
-          conn.testMsg = '测试中...';
-          setTimeout(() => { conn.testMsg = `连接正常 (${Math.floor(Math.random() * 20 + 8)}ms)`; }, 400);
+        const toggleTable = async (tbl) => {
+          await fetch(`/api/task-tables/${tbl.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: tbl.enabled })
+          });
         };
 
-        const triggerSync = (task) => {
-          task.isRunning = true;
+        const testConnection = async (conn) => {
+          conn.testing = true;
+          conn.testMsg = '正在测试连接...';
+          conn.testOk = null;
+          try {
+            const res = await fetch(`/api/connections/${conn.id}/test`, { method: 'POST' });
+            const data = await res.json();
+            conn.testOk = data.ok;
+            conn.testMsg = data.message;
+          } catch (e) {
+            conn.testOk = false;
+            conn.testMsg = '请求失败';
+          } finally {
+            conn.testing = false;
+          }
+        };
+
+        const startPolling = (taskId) => {
+          if (pollTimer) clearInterval(pollTimer);
+          pollTimer = setInterval(async () => {
+            await loadTasks();
+            if (selectedTaskId.value === taskId) await loadRuns(taskId);
+            const t = tasks.value.find(x => x.id === taskId);
+            if (!t || t.last_status !== 'RUNNING') {
+              clearInterval(pollTimer);
+              pollTimer = null;
+            }
+          }, 2000);
+        };
+
+        const triggerSync = async (task) => {
           task.last_status = 'RUNNING';
-          const newRunId = Math.max(...runs.value.map(r => r.run_id), 100) + 1;
-          const now = new Date().toISOString().replace('T', ' ').slice(0, 19);
-
-          const newRun = {
-            run_id: newRunId, task_id: task.id, status: 'RUNNING', trigger: '手动触发',
-            started_at: now, duration: 0, total_rows: 0, expanded: true, details: [],
-            logs: `[${now.slice(11)}] INFO  Starting manual sync for Task #${task.id}...`
-          };
-          runs.value.unshift(newRun);
-          if (selectedTaskId.value === task.id) taskTab.value = 'history';
-
-          // 模拟后端执行：后续替换为 fetch(`/api/tasks/${task.id}/run`, { method: 'POST' })
-          setTimeout(() => {
-            const enabledTables = task.tables.filter(t => t.enabled);
-            let total = 0;
-            newRun.details = enabledTables.map(t => {
-              const rows = t.mode === 'full' ? 1250 : Math.floor(Math.random() * 200);
-              total += rows;
-              return { table: `${t.src_table} -> ${t.dst_table}`, mode: t.mode.toUpperCase(), watermark: t.mode === 'incremental' ? '>= 最近10分钟' : '', rows, duration: 0.85, status: 'SUCCESS' };
-            });
-            newRun.total_rows = total;
-            newRun.duration = +(enabledTables.length * 0.85).toFixed(2);
-            newRun.status = 'SUCCESS';
-            newRun.logs += `\n[${new Date().toTimeString().slice(0, 8)}] INFO  Synced ${enabledTables.length} tables, ${total} rows total.\n[${new Date().toTimeString().slice(0, 8)}] INFO  Task #${task.id} finished successfully.`;
-            task.isRunning = false;
-            task.last_status = 'SUCCESS';
-            task.last_run_at = now;
-          }, 1200);
+          await fetch(`/api/tasks/${task.id}/run?wait=false&trigger=MANUAL`, { method: 'POST' });
+          if (selectedTaskId.value === task.id) {
+            taskTab.value = 'history';
+            await loadRuns(task.id);
+          }
+          startPolling(task.id);
         };
 
         const copyCurl = (taskId) => {
-          const cmd = `curl -f -sS -X POST "http://192.168.152.90:8000/api/tasks/${taskId}/run?wait=true"`;
+          const origin = window.location.origin;
+          const cmd = `curl -f -sS -X POST "${origin}/api/tasks/${taskId}/run?wait=true"`;
           navigator.clipboard?.writeText(cmd);
           alert(`已复制调度命令：\n${cmd}`);
         };
 
+        onMounted(() => {
+          applyTheme();
+          loadAll();
+        });
+
         return {
-          activeMenu, selectedTaskId, taskTab, connections, tasks, runs,
-          currentTask, currentTaskRuns, getConnName, statusBadge, statusText,
-          openTask, testConnection, triggerSync, copyCurl
+          isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
+          connections, tasks, currentTask, currentRuns,
+          loadAll, loadTasks, loadConnections, loadRuns,
+          getConnName, statusBadge, statusText, openTask,
+          toggleTable, testConnection, triggerSync, copyCurl
         };
       }
     }).mount('#app');

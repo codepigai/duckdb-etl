@@ -73,5 +73,9 @@ def init_db():
         error_msg TEXT DEFAULT ''
     );
     """)
+    try:
+        cur.execute("ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1")
+    except sqlite3.OperationalError:
+        pass  # 字段已存在时直接跳过
     conn.commit()
     conn.close()

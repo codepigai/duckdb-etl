@@ -4,7 +4,9 @@ services:
     container_name: duckdb-engine
     restart: unless-stopped
     ports:
-      - "8000:8000"
+      - "8111:8111"
+    environment:
+      - TZ=Asia/Shanghai
     env_file:
       - .env
     volumes:
