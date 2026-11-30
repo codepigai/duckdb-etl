@@ -9,7 +9,11 @@
     tailwind.config = { darkMode: 'class' }
   </script>
   <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
-  <style>[v-cloak] { display: none; }</style>
+  <style>
+    /* 页面默认缩放 110%（等效浏览器 110% 缩放，Tailwind rem 布局随根字号整体缩放） */
+    html { font-size: 17.5px; }
+    [v-cloak] { display: none; }
+  </style>
 </head>
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 antialiased transition-colors duration-200">
   <div id="app" v-cloak class="min-h-screen flex">
@@ -56,22 +60,29 @@
     <main class="flex-1 flex flex-col min-w-0">
 
       <!-- ==================== 视图 1：任务列表 ==================== -->
-      <div v-if="activeMenu === 'tasks' && !selectedTaskId" class="p-8 max-w-6xl w-full mx-auto">
+      <div v-if="activeMenu === 'tasks' && !selectedTaskId" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="flex items-center justify-between mb-6">
           <div>
             <h1 class="text-2xl font-bold text-slate-900 dark:text-white">同步任务</h1>
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">管理源库到目标数仓的同步任务与表映射规则</p>
           </div>
-          <button @click="loadAll"
-            class="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-medium rounded-lg shadow-sm transition">
-            ↻ 刷新
-          </button>
+          <div class="flex items-center gap-3">
+            <button @click="openCreateTask"
+              class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
+              ＋ 新建任务
+            </button>
+            <button @click="loadAll"
+              class="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-medium rounded-lg shadow-sm transition">
+              ↻ 刷新
+            </button>
+          </div>
         </div>
 
         <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
           <table class="w-full text-left border-collapse">
             <thead>
               <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
+                <th class="py-3.5 px-5 w-20">Task ID</th>
                 <th class="py-3.5 px-5">任务名称</th>
                 <th class="py-3.5 px-5">数据流向 (源 → 目标)</th>
                 <th class="py-3.5 px-5">包含表数</th>
@@ -83,9 +94,9 @@
               <tr v-for="task in tasks" :key="task.id"
                 @click="openTask(task.id)"
                 class="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition">
+                <td class="py-4 px-5 font-mono text-sm text-slate-500 dark:text-slate-400">#{{ task.id }}</td>
                 <td class="py-4 px-5">
                   <div class="font-semibold text-slate-900 dark:text-slate-100">{{ task.name }}</div>
-                  <div class="text-xs text-slate-400 mt-0.5">Task ID: {{ task.id }}</div>
                 </td>
                 <td class="py-4 px-5">
                   <div class="flex items-center gap-2">
@@ -119,8 +130,8 @@
                 </td>
               </tr>
               <tr v-if="tasks.length === 0">
-                <td colspan="5" class="py-10 text-center text-slate-400 text-sm">
-                  暂无任务，请先运行 python3 init_from_yaml.py 导入配置
+                <td colspan="6" class="py-10 text-center text-slate-400 text-sm">
+                  暂无任务，点击右上角"新建任务"创建，或运行 python3 init_from_yaml.py 导入配置
                 </td>
               </tr>
             </tbody>
@@ -129,14 +140,27 @@
       </div>
 
       <!-- ==================== 视图 2：任务详情 ==================== -->
-      <div v-if="activeMenu === 'tasks' && currentTask" class="p-8 max-w-6xl w-full mx-auto">
+      <div v-if="activeMenu === 'tasks' && currentTask" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="flex items-center justify-between mb-6">
           <div>
             <button @click="selectedTaskId = null" class="text-xs text-indigo-600 dark:text-indigo-400 hover:underline mb-1 inline-block">
               ← 返回任务列表
             </button>
             <div class="flex items-center gap-3">
-              <h1 class="text-2xl font-bold text-slate-900 dark:text-white">{{ currentTask.name }}</h1>
+              <template v-if="!renameEditing">
+                <h1 class="text-2xl font-bold text-slate-900 dark:text-white">{{ currentTask.name }}</h1>
+                <button @click="startRename" title="修改任务名称"
+                  class="text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition text-lg leading-none">✎</button>
+              </template>
+              <template v-else>
+                <input v-model="renameValue" @keydown.enter="saveRename" @keydown.esc="renameEditing = false"
+                  ref="renameInput"
+                  class="px-2.5 py-1.5 text-xl font-bold bg-white dark:bg-slate-900 border border-indigo-400 rounded-lg text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                <button @click="saveRename"
+                  class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">保存</button>
+                <button @click="renameEditing = false"
+                  class="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium rounded-lg transition">取消</button>
+              </template>
               <span :class="statusBadge(currentTask.last_status)" class="px-2.5 py-0.5 rounded-full text-xs font-medium">
                 {{ statusText(currentTask.last_status) }}
               </span>
@@ -148,27 +172,48 @@
             </div>
           </div>
           <div class="flex items-center gap-3">
+            <!-- 任务描述（点击可编辑） -->
+            <div v-if="!descEditing" @click="startEditDesc"
+              :title="currentTask.description || '点击添加任务描述'"
+              class="max-w-[260px] px-2.5 py-1.5 rounded-lg text-xs text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-text transition truncate">
+              {{ currentTask.description || '＋ 添加任务描述' }}
+            </div>
+            <div v-else class="flex items-center gap-1.5">
+              <input v-model="descValue" @keydown.enter="saveDesc" @keydown.esc="descEditing = false"
+                placeholder="输入任务描述..."
+                class="w-56 px-2.5 py-1.5 text-xs bg-white dark:bg-slate-950 border border-indigo-400 rounded-lg text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <button @click="saveDesc"
+                class="px-2.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">保存</button>
+              <button @click="descEditing = false"
+                class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium rounded-lg transition">取消</button>
+            </div>
             <button @click="copyCurl(currentTask.id)"
-              class="px-3.5 py-2 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg shadow-sm transition">
+              class="px-3.5 py-2 whitespace-nowrap bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg shadow-sm transition">
               📋 复制 Rust 调度命令
             </button>
             <button @click="triggerSync(currentTask)" :disabled="currentTask.last_status === 'RUNNING'"
-              class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg shadow-sm transition">
+              class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg shadow-sm transition">
               {{ currentTask.last_status === 'RUNNING' ? '⏳ 正在同步...' : '▶ 立即同步' }}
             </button>
           </div>
         </div>
 
-        <div class="border-b border-slate-200 dark:border-slate-800 mb-6 flex gap-6 text-sm font-medium">
-          <button @click="taskTab = 'streams'"
-            :class="taskTab === 'streams' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
-            class="pb-3 border-b-2 transition">
-            同步表配置 ({{ currentTask.tables.length }})
-          </button>
-          <button @click="taskTab = 'history'; loadRuns(currentTask.id)"
-            :class="taskTab === 'history' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
-            class="pb-3 border-b-2 transition">
-            历史同步日志 ({{ currentRuns.length }})
+        <div class="border-b border-slate-200 dark:border-slate-800 mb-6 flex items-center justify-between gap-6">
+          <div class="flex gap-6 text-sm font-medium">
+            <button @click="taskTab = 'streams'"
+              :class="taskTab === 'streams' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+              class="pb-3 border-b-2 transition">
+              同步表配置 ({{ currentTask.tables.length }})
+            </button>
+            <button @click="taskTab = 'history'; loadRuns(currentTask.id)"
+              :class="taskTab === 'history' ? 'border-indigo-600 text-indigo-600 dark:text-indigo-400' : 'border-transparent text-slate-500 hover:text-slate-700 dark:hover:text-slate-300'"
+              class="pb-3 border-b-2 transition">
+              历史同步日志 ({{ currentRuns.length }})
+            </button>
+          </div>
+          <button v-if="taskTab === 'streams'" @click="openAddTable"
+            class="mb-2 px-3.5 py-1.5 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg shadow-sm transition">
+            ＋ 新增表
           </button>
         </div>
 
@@ -179,9 +224,11 @@
               <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
                 <th class="py-3 px-4 w-16">启用</th>
                 <th class="py-3 px-4">源表 → 目标表</th>
+                <th class="py-3 px-4">表描述</th>
                 <th class="py-3 px-4">同步模式</th>
                 <th class="py-3 px-4">主键 / 游标字段</th>
                 <th class="py-3 px-4">同步字段</th>
+                <th class="py-3 px-4 w-20">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
@@ -194,31 +241,50 @@
                   <div class="font-semibold text-slate-800 dark:text-slate-100">{{ tbl.src_table }}</div>
                   <div class="text-slate-400 mt-0.5">↳ {{ tbl.dst_table }}</div>
                 </td>
+                <td class="py-3.5 px-4 text-xs text-slate-500 dark:text-slate-400">
+                  <div class="max-w-[180px]">{{ tbl.description || '—' }}</div>
+                </td>
                 <td class="py-3.5 px-4">
                   <span v-if="tbl.mode === 'incremental'"
-                    class="px-2 py-0.5 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded text-xs font-medium">
+                    class="px-2 py-0.5 whitespace-nowrap bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-800 rounded text-xs font-medium">
                     Incremental (增量)
                   </span>
                   <span v-else
-                    class="px-2 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded text-xs font-medium">
+                    class="px-2 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 border border-slate-200 dark:border-slate-700 rounded text-xs font-medium">
                     Full (全量覆盖)
                   </span>
-                  <div v-if="tbl.mode === 'incremental'" class="text-xs text-slate-400 mt-1">
+                  <div v-if="tbl.mode === 'incremental'" class="text-xs text-slate-400 mt-1 whitespace-nowrap">
                     回溯: {{ tbl.lookback_minutes }} 分钟
                   </div>
                 </td>
                 <td class="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-300">
-                  <div v-if="tbl.pk && tbl.pk.length">PK: <span class="text-slate-900 dark:text-white">{{ tbl.pk.join(', ') }}</span></div>
-                  <div v-if="tbl.cursor_col" class="mt-0.5">Cursor: <span class="text-indigo-600 dark:text-indigo-400">{{ tbl.cursor_col }}</span></div>
+                  <div v-if="tbl.pk && tbl.pk.length" class="whitespace-nowrap">PK: <span class="text-slate-900 dark:text-white">{{ tbl.pk.join(', ') }}</span></div>
+                  <div v-if="tbl.cursor_col" class="mt-0.5 whitespace-nowrap">Cursor: <span class="text-indigo-600 dark:text-indigo-400">{{ tbl.cursor_col }}</span></div>
                   <div v-if="!tbl.cursor_col && (!tbl.pk || !tbl.pk.length)" class="text-slate-400">-</div>
                 </td>
                 <td class="py-3.5 px-4">
-                  <div class="flex flex-wrap gap-1 max-w-xs">
-                    <span v-for="col in tbl.columns" :key="col"
-                      class="px-1.5 py-0.5 bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
+                  <div class="flex flex-nowrap items-center gap-1">
+                    <span v-for="col in tbl.columns.slice(0, 2)" :key="col"
+                      class="px-1.5 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
+                      {{ col }}
+                    </span>
+                    <button v-if="tbl.columns.length > 2" @click.stop="toggleColsRow(tbl)"
+                      class="px-1.5 py-0.5 whitespace-nowrap rounded text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">
+                      {{ isColsExpanded(tbl) ? '▲ 收起' : `+${tbl.columns.length - 2} 展开` }}
+                    </button>
+                  </div>
+                  <div v-if="isColsExpanded(tbl)" class="flex flex-wrap gap-1 mt-1.5">
+                    <span v-for="col in tbl.columns.slice(2)" :key="col"
+                      class="px-1.5 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
                       {{ col }}
                     </span>
                   </div>
+                </td>
+                <td class="py-3.5 px-4">
+                  <button @click.stop="openEditTable(tbl)"
+                    class="px-3 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
+                    编辑
+                  </button>
                 </td>
               </tr>
             </tbody>
@@ -297,7 +363,7 @@
       </div>
 
       <!-- ==================== 视图 3：连接管理 ==================== -->
-      <div v-if="activeMenu === 'connections'" class="p-8 max-w-6xl w-full mx-auto">
+      <div v-if="activeMenu === 'connections'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
           <div>
             <h1 class="text-2xl font-bold text-slate-900 dark:text-white">连接管理</h1>
@@ -438,6 +504,241 @@
       </div>
 
     </main>
+
+    <!-- ==================== Rust 调度命令弹窗 ==================== -->
+    <div v-if="curlVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="curlVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">Rust 调度命令</h3>
+          <button @click="curlVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="p-6 space-y-3">
+          <div class="text-xs text-slate-500 dark:text-slate-400">供外部调度平台触发本任务同步使用：</div>
+          <pre class="bg-slate-900 text-slate-200 p-3.5 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed border border-slate-800 select-all">{{ curlCommand }}</pre>
+          <div class="text-xs font-medium" :class="curlCopied ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'">
+            {{ curlCopied ? '✓ 已复制到剪贴板' : '⚠ 自动复制失败，请点击下方"复制命令"按钮，或手动选中上方命令复制' }}
+          </div>
+        </div>
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="curlVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            关闭
+          </button>
+          <button @click="retryCopyCurl"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg transition">
+            复制命令
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 同步任务 / 表配置弹窗（新建任务 · 新增表 · 编辑表） ==================== -->
+    <div v-if="cfgVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="cfgVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">
+            {{ cfgMode === 'task' ? '新建同步任务' : (cfgEditId ? '编辑表配置' : '新增同步表') }}
+          </h3>
+          <button @click="cfgVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+
+        <div class="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
+          <!-- 一、任务信息（仅新建任务） -->
+          <div v-if="cfgMode === 'task'" class="space-y-4">
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">任务名称</label>
+              <input v-model="cfgForm.name" placeholder="如 MySQL -> MSSQL 同步任务"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">任务描述（可选）</label>
+              <input v-model="cfgForm.description" placeholder="如 采购收货单据从 MySQL 同步到数仓"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div class="grid grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">① 选择源库</label>
+                <select v-model="cfgForm.source_id" @change="onSourceChange"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                  <option :value="null" disabled>请选择源库</option>
+                  <option v-for="c in sourceConns" :key="c.id" :value="c.id">{{ c.name }} ({{ c.type }})</option>
+                </select>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">④ 选择目标库</label>
+                <select v-model="cfgForm.target_id"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                  <option :value="null" disabled>请选择目标库</option>
+                  <option v-for="c in targetConns" :key="c.id" :value="c.id">{{ c.name }} ({{ c.type }})</option>
+                </select>
+              </div>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">⑤ 目标表名前缀</label>
+              <input v-model="cfgForm.dst_prefix" @input="syncDstFromPrefix" placeholder="如 ods_"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div class="mt-1 text-[10px] text-slate-400">目标表名 = 前缀 + 源表名，可在下方手动调整</div>
+            </div>
+            <div class="pt-4 border-t border-slate-100 dark:border-slate-800">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">② 选择源表并配置同步规则</div>
+            </div>
+          </div>
+
+          <!-- 二、表配置（三种模式共用） -->
+          <div class="space-y-4">
+            <!-- 源表选择（可搜索下拉） -->
+            <div class="relative">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">源表（输入表名匹配搜索）</label>
+              <input v-if="!cfgEditId" v-model="tableQuery" @focus="tableOpen = true" @input="tableOpen = true"
+                @blur="tableOpen = false" placeholder="输入关键字筛选源表，点击选择..."
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <input v-else :value="tableQuery" disabled
+                class="w-full px-3 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-500 dark:text-slate-400" />
+              <div v-if="tableOpen && !cfgEditId"
+                class="absolute z-20 mt-1 w-full max-h-56 overflow-y-auto bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-lg shadow-lg">
+                <div v-for="t in filteredTables" :key="t.src_ref" @mousedown.prevent="pickTable(t)"
+                  class="px-3 py-1.5 text-xs cursor-pointer hover:bg-indigo-50 dark:hover:bg-slate-800 flex items-center justify-between gap-2">
+                  <span class="font-mono text-slate-800 dark:text-slate-200 truncate">{{ t.table }}</span>
+                  <span class="text-slate-400 shrink-0">{{ t.schema }}</span>
+                </div>
+                <div v-if="!filteredTables.length" class="px-3 py-2 text-xs text-slate-400">无匹配表</div>
+                <div v-else class="px-3 py-1.5 text-[10px] text-slate-400 border-t border-slate-100 dark:border-slate-800">
+                  共 {{ srcTables.length }} 张表，显示前 {{ filteredTables.length }} 条
+                </div>
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">目标表名</label>
+                <input v-model="cfgTable.dst_table" placeholder="如 ods_xxx"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">表描述（中文）</label>
+                <input v-model="cfgTable.description" placeholder="如 采购送货单头表"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+
+            <div class="grid grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">③ 同步模式</label>
+                <div class="grid grid-cols-2 gap-2">
+                  <button type="button" @click="cfgTable.mode = 'incremental'" :class="modeBtnClass('incremental')">
+                    Incremental 增量
+                  </button>
+                  <button type="button" @click="cfgTable.mode = 'full'" :class="modeBtnClass('full')">
+                    Full 全量
+                  </button>
+                </div>
+              </div>
+              <div v-if="cfgTable.mode === 'incremental'">
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">回溯时间（分钟）</label>
+                <input v-model.number="cfgTable.lookback_minutes" type="number" min="0"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                <div class="mt-1 text-[10px] text-slate-400">水位线回退窗口，防止迟到数据丢失</div>
+              </div>
+            </div>
+
+            <!-- 主键 & 游标（增量模式，搜索式懒加载） -->
+            <div v-if="cfgTable.mode === 'incremental'" class="grid grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                  主键字段（可多选）<span class="text-slate-400 font-normal">已选 {{ cfgTable.pk.length }}</span>
+                </label>
+                <input v-model="pkFilter" @input="ensureColumns" placeholder="输入关键字搜索字段，如 id"
+                  class="w-full px-3 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                <div class="mt-1 flex flex-wrap gap-1">
+                  <span v-for="c in cfgTable.pk" :key="c"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded text-xs font-mono">
+                    {{ c }}
+                    <button type="button" @click="removePk(c)" class="text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-200 leading-none">✕</button>
+                  </span>
+                  <span v-if="!cfgTable.pk.length" class="text-[11px] text-slate-400 py-0.5">未选择主键</span>
+                </div>
+                <div v-if="pkFilter.trim()" class="mt-1 max-h-36 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg p-2 space-y-1">
+                  <label v-for="c in pkMatches" :key="c" class="flex items-center gap-1.5 text-xs cursor-pointer">
+                    <input type="checkbox" :checked="cfgTable.pk.includes(c)" @change="togglePk(c)" class="accent-indigo-600" />
+                    <span class="font-mono text-slate-700 dark:text-slate-300">{{ c }}</span>
+                  </label>
+                  <div v-if="!pkMatches.length" class="text-xs text-slate-400">无匹配字段</div>
+                  <div v-else-if="pkMatches.length >= 50" class="text-[10px] text-slate-400 pt-1 border-t border-slate-100 dark:border-slate-800">仅显示前 50 条匹配，请细化关键字</div>
+                </div>
+                <div v-else class="mt-1 text-[10px] text-slate-400">输入关键字后显示匹配字段，点击勾选</div>
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">游标字段（增量水位线）</label>
+                <input v-model="cursorFilter" @input="ensureColumns" placeholder="输入关键字搜索，如 update_time"
+                  class="w-full px-3 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                <div class="mt-1 flex flex-wrap gap-1">
+                  <span v-if="cfgTable.cursor_col"
+                    class="inline-flex items-center gap-1 px-1.5 py-0.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded text-xs font-mono">
+                    {{ cfgTable.cursor_col }}
+                    <button type="button" @click="clearCursor" class="text-indigo-400 hover:text-indigo-700 dark:hover:text-indigo-200 leading-none">✕</button>
+                  </span>
+                  <span v-else class="text-[11px] text-slate-400 py-0.5">未选择游标字段</span>
+                </div>
+                <div v-if="cursorFilter.trim()" class="mt-1 max-h-36 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg">
+                  <div v-for="c in cursorMatches" :key="c" @click="pickCursor(c)"
+                    class="px-2.5 py-1.5 text-xs font-mono cursor-pointer hover:bg-indigo-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-300">
+                    {{ c }}
+                  </div>
+                  <div v-if="!cursorMatches.length" class="px-2.5 py-2 text-xs text-slate-400">无匹配字段</div>
+                  <div v-else-if="cursorMatches.length >= 50" class="px-2.5 py-1.5 text-[10px] text-slate-400 border-t border-slate-100 dark:border-slate-800">仅显示前 50 条匹配，请细化关键字</div>
+                </div>
+                <div v-else class="mt-1 text-[10px] text-slate-400">通常为 update_time 之类的时间戳字段，输入关键字搜索</div>
+              </div>
+            </div>
+
+            <!-- 同步字段（搜索式懒加载） -->
+            <div>
+              <div class="flex items-center justify-between mb-1">
+                <label class="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  同步字段 <span class="font-normal text-slate-400">({{ colsSummary }})</span>
+                </label>
+                <div class="flex gap-2.5 text-[11px]">
+                  <button type="button" @click="cfgTable.columns = null"
+                    :class="cfgTable.columns === null ? 'text-indigo-600 dark:text-indigo-400 font-medium' : 'text-slate-400 hover:underline'">
+                    全部字段
+                  </button>
+                  <button type="button" v-if="colFilter.trim()" @click="selectMatchedCols"
+                    class="text-indigo-600 dark:text-indigo-400 hover:underline">
+                    勾选匹配项
+                  </button>
+                </div>
+              </div>
+              <input v-model="colFilter" @input="ensureColumns" placeholder="输入关键字搜索字段进行选择..."
+                class="w-full px-3 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div v-if="colFilter.trim()" class="mt-1 max-h-44 overflow-y-auto border border-slate-200 dark:border-slate-700 rounded-lg p-2 grid grid-cols-2 gap-y-1">
+                <label v-for="c in colMatches" :key="c" class="flex items-center gap-1.5 text-xs cursor-pointer">
+                  <input type="checkbox" :checked="isColChecked(c)" @change="toggleCol(c)" class="accent-indigo-600" />
+                  <span class="font-mono text-slate-700 dark:text-slate-300">{{ c }}</span>
+                </label>
+                <div v-if="!colMatches.length" class="text-xs text-slate-400 col-span-2">无匹配字段</div>
+                <div v-else-if="colMatches.length >= 50" class="text-[10px] text-slate-400 col-span-2 pt-1 border-t border-slate-100 dark:border-slate-800">仅显示前 50 条匹配，请细化关键字</div>
+              </div>
+              <div v-else class="mt-1 text-[10px] text-slate-400">
+                {{ cfgTable.columns === null ? '默认同步全部字段，输入关键字可自定义勾选' : '已自定义选择，输入关键字继续调整' }}
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="cfgVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            取消
+          </button>
+          <button @click="saveCfg" :disabled="cfgSaving"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+            {{ cfgSaving ? '保存中...' : (cfgMode === 'task' ? '创建任务' : '保存配置') }}
+          </button>
+        </div>
+      </div>
+    </div>
 
     <!-- ==================== 连接新建弹窗 ==================== -->
     <div v-if="createVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
@@ -957,6 +1258,305 @@
           }
         };
 
+        // --- 任务重命名 ---
+        const renameEditing = ref(false);
+        const renameValue = ref('');
+        const errText = async (res) => {
+          const err = await res.json().catch(() => ({}));
+          return typeof err.detail === 'string' ? err.detail : (err.detail && err.detail.message) || JSON.stringify(err.detail) || res.status;
+        };
+        const startRename = () => {
+          renameValue.value = currentTask.value ? currentTask.value.name : '';
+          renameEditing.value = true;
+        };
+        const saveRename = async () => {
+          const name = renameValue.value.trim();
+          if (!name) return alert('任务名称不能为空');
+          const res = await fetch(`/api/tasks/${currentTask.value.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ name }),
+          });
+          if (!res.ok) {
+            alert('保存失败: ' + await errText(res));
+            return;
+          }
+          renameEditing.value = false;
+          await loadTasks();
+        };
+
+        // --- 表配置：同步字段折叠 ---
+        const expandedColRows = ref([]);
+        const isColsExpanded = (tbl) => expandedColRows.value.includes(tbl.id);
+        const toggleColsRow = (tbl) => {
+          if (isColsExpanded(tbl)) {
+            expandedColRows.value = expandedColRows.value.filter(id => id !== tbl.id);
+          } else {
+            expandedColRows.value = [...expandedColRows.value, tbl.id];
+          }
+        };
+
+        // --- 同步任务 / 表配置弹窗（新建任务 · 新增表 · 编辑表） ---
+        const cfgVisible = ref(false);
+        const cfgMode = ref('task');      // 'task' | 'table'
+        const cfgEditId = ref(null);       // 编辑表配置时的 task_tables.id
+        const cfgSaving = ref(false);
+        const cfgForm = ref({});           // 任务信息（新建任务用）
+        const cfgTable = ref({});          // 表配置
+        const srcTables = ref([]);         // 源库表列表
+        const srcColumns = ref([]);        // 当前源表字段
+        const tableQuery = ref('');
+        const tableOpen = ref(false);
+        const colFilter = ref('');
+        const pkFilter = ref('');
+        const cursorFilter = ref('');
+
+        // 字段元数据懒加载：首次搜索时才拉取表字段
+        const ensureColumns = async () => {
+          if (srcColumns.value.length) return;
+          const connId = cfgMode.value === 'task' ? cfgForm.value.source_id : (currentTask.value && currentTask.value.source_id);
+          await loadSourceColumns(connId, cfgTable.value.src_table);
+        };
+        const togglePk = (c) => {
+          const i = cfgTable.value.pk.indexOf(c);
+          if (i >= 0) cfgTable.value.pk.splice(i, 1);
+          else cfgTable.value.pk.push(c);
+        };
+        const removePk = (c) => {
+          cfgTable.value.pk = cfgTable.value.pk.filter(x => x !== c);
+        };
+        const pickCursor = (c) => {
+          cfgTable.value.cursor_col = c;
+          cursorFilter.value = '';
+        };
+        const clearCursor = () => {
+          cfgTable.value.cursor_col = '';
+        };
+        const isColChecked = (c) => cfgTable.value.columns === null || cfgTable.value.columns.includes(c);
+        const toggleCol = (c) => {
+          if (cfgTable.value.columns === null) {
+            // 从"全部字段"状态反选：物化为全量列表后排除该字段
+            cfgTable.value.columns = srcColumns.value.filter(x => x !== c);
+          } else {
+            const i = cfgTable.value.columns.indexOf(c);
+            if (i >= 0) cfgTable.value.columns.splice(i, 1);
+            else cfgTable.value.columns.push(c);
+          }
+        };
+        const selectMatchedCols = () => {
+          const base = cfgTable.value.columns === null ? [...srcColumns.value] : [...cfgTable.value.columns];
+          for (const c of colMatches.value) {
+            if (!base.includes(c)) base.push(c);
+          }
+          cfgTable.value.columns = base;
+        };
+
+        const emptyTableCfg = () => ({
+          src_table: '', dst_table: '', mode: 'incremental', lookback_minutes: 10,
+          pk: [], cursor_col: '', columns: null, description: '',   // columns=null 表示全部字段
+        });
+
+        const filteredTables = computed(() => {
+          const q = tableQuery.value.trim().toLowerCase();
+          const arr = q ? srcTables.value.filter(t => t.display.toLowerCase().includes(q)) : srcTables.value;
+          return arr.slice(0, 100);
+        });
+        // 字段选择器：输入搜索时才加载匹配（懒加载）
+        const pkMatches = computed(() => {
+          const q = pkFilter.value.trim().toLowerCase();
+          return q ? srcColumns.value.filter(c => c.toLowerCase().includes(q)).slice(0, 50) : [];
+        });
+        const cursorMatches = computed(() => {
+          const q = cursorFilter.value.trim().toLowerCase();
+          return q ? srcColumns.value.filter(c => c.toLowerCase().includes(q)).slice(0, 50) : [];
+        });
+        const colMatches = computed(() => {
+          const q = colFilter.value.trim().toLowerCase();
+          return q ? srcColumns.value.filter(c => c.toLowerCase().includes(q)).slice(0, 50) : [];
+        });
+        const colsSummary = computed(() => {
+          if (cfgTable.value.columns === null) {
+            return srcColumns.value.length ? `全部 ${srcColumns.value.length} 个` : '全部字段';
+          }
+          return `已选 ${cfgTable.value.columns.length}${srcColumns.value.length ? ' / ' + srcColumns.value.length : ''}`;
+        });
+
+        const modeBtnClass = (m) => cfgTable.value.mode === m
+          ? 'px-3 py-2 border rounded-lg text-xs font-medium bg-indigo-600 text-white border-indigo-600'
+          : 'px-3 py-2 border rounded-lg text-xs font-medium border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800';
+
+        const loadSourceTables = async (connId) => {
+          srcTables.value = [];
+          if (!connId) return;
+          const res = await fetch(`/api/connections/${connId}/tables`);
+          if (res.ok) srcTables.value = await res.json();
+        };
+        const loadSourceColumns = async (connId, table) => {
+          srcColumns.value = [];
+          if (!connId || !table) return;
+          const res = await fetch(`/api/connections/${connId}/columns?table=${encodeURIComponent(table)}`);
+          if (res.ok) srcColumns.value = await res.json();
+        };
+
+        const onSourceChange = async () => {
+          cfgTable.value = emptyTableCfg();
+          tableQuery.value = '';
+          srcColumns.value = [];
+          await loadSourceTables(cfgForm.value.source_id);
+        };
+
+        const pickTable = async (t) => {
+          cfgTable.value.src_table = t.src_ref;
+          tableQuery.value = t.display;
+          tableOpen.value = false;
+          if (!cfgEditId.value) {
+            cfgTable.value.dst_table = (cfgForm.value.dst_prefix || 'ods_') + t.table;
+          }
+          // 字段不实时加载：搜索时才拉取；默认同步全部字段
+          srcColumns.value = [];
+          cfgTable.value.columns = null;
+          cfgTable.value.pk = [];
+          cfgTable.value.cursor_col = '';
+          colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
+        };
+
+        const syncDstFromPrefix = () => {
+          const base = (cfgTable.value.src_table || '').split('.').pop();
+          if (base) cfgTable.value.dst_table = (cfgForm.value.dst_prefix || '') + base;
+        };
+
+        const openCreateTask = async () => {
+          cfgMode.value = 'task';
+          cfgEditId.value = null;
+          cfgForm.value = {
+            name: '',
+            description: '',
+            source_id: sourceConns.value.length ? sourceConns.value[0].id : null,
+            target_id: targetConns.value.length ? targetConns.value[0].id : null,
+            dst_prefix: 'ods_',
+          };
+          cfgTable.value = emptyTableCfg();
+          tableQuery.value = ''; colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
+          srcColumns.value = [];
+          cfgVisible.value = true;
+          await loadSourceTables(cfgForm.value.source_id);
+        };
+
+        const openAddTable = async () => {
+          cfgMode.value = 'table';
+          cfgEditId.value = null;
+          cfgForm.value = { dst_prefix: 'ods_' };
+          cfgTable.value = emptyTableCfg();
+          tableQuery.value = ''; colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
+          srcColumns.value = [];
+          cfgVisible.value = true;
+          await loadSourceTables(currentTask.value.source_id);
+        };
+
+        const openEditTable = async (tbl) => {
+          cfgMode.value = 'table';
+          cfgEditId.value = tbl.id;
+          cfgForm.value = { dst_prefix: 'ods_' };
+          cfgTable.value = {
+            src_table: tbl.src_table,
+            dst_table: tbl.dst_table,
+            mode: tbl.mode,
+            lookback_minutes: tbl.lookback_minutes,
+            pk: [...(tbl.pk || [])],
+            cursor_col: tbl.cursor_col || '',
+            columns: [...(tbl.columns || [])],
+            description: tbl.description || '',
+          };
+          tableQuery.value = tbl.src_table;
+          colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
+          srcColumns.value = [];   // 字段元数据按需懒加载
+          cfgVisible.value = true;
+          await loadSourceTables(currentTask.value.source_id);
+        };
+
+        const validateCfg = () => {
+          const t = cfgTable.value;
+          if (cfgMode.value === 'task') {
+            if (!cfgForm.value.name.trim()) return '请填写任务名称';
+            if (!cfgForm.value.source_id) return '请选择源库';
+            if (!cfgForm.value.target_id) return '请选择目标库';
+          }
+          if (!t.src_table) return '请选择源表';
+          if (!t.dst_table || !t.dst_table.trim()) return '请填写目标表名';
+          if (t.columns !== null && !t.columns.length) return '请至少选择一个同步字段（或选择"全部字段"）';
+          if (t.mode === 'incremental') {
+            if (!t.pk.length) return '增量同步必须选择主键字段';
+            if (!t.cursor_col) return '增量同步必须选择游标字段';
+          }
+          return '';
+        };
+
+        const saveCfg = async () => {
+          const err = validateCfg();
+          if (err) return alert(err);
+          cfgSaving.value = true;
+          try {
+            const t = cfgTable.value;
+            // columns=null（全部字段）时保存前解析为完整字段列表
+            let cols = t.columns;
+            if (cols === null) {
+              await ensureColumns();
+              cols = srcColumns.value;
+              if (!cols.length) {
+                alert('无法读取源表字段，请确认表存在且可访问');
+                return;
+              }
+            }
+            const body = {
+              src_table: t.src_table,
+              dst_table: t.dst_table.trim(),
+              mode: t.mode,
+              pk: t.pk,
+              cursor_col: t.cursor_col || '',
+              lookback_minutes: Number(t.lookback_minutes) || 10,
+              columns: cols,
+              description: (t.description || '').trim(),
+            };
+            let res;
+            if (cfgMode.value === 'task') {
+              res = await fetch('/api/tasks', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name: cfgForm.value.name.trim(),
+                  description: (cfgForm.value.description || '').trim(),
+                  source_id: cfgForm.value.source_id,
+                  target_id: cfgForm.value.target_id,
+                }),
+              });
+              if (!res.ok) { alert('创建失败: ' + await errText(res)); return; }
+              const task = await res.json();
+              res = await fetch(`/api/tasks/${task.id}/tables`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+            } else if (cfgEditId.value) {
+              res = await fetch(`/api/task-tables/${cfgEditId.value}`, {
+                method: 'PUT',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+            } else {
+              res = await fetch(`/api/tasks/${currentTask.value.id}/tables`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify(body),
+              });
+            }
+            if (!res.ok) { alert('保存失败: ' + await errText(res)); return; }
+            cfgVisible.value = false;
+            await loadTasks();
+          } finally {
+            cfgSaving.value = false;
+          }
+        };
+
         const startPolling = (taskId) => {
           if (pollTimer) clearInterval(pollTimer);
           pollTimer = setInterval(async () => {
@@ -980,11 +1580,64 @@
           startPolling(task.id);
         };
 
-        const copyCurl = (taskId) => {
+        // --- 复制 Rust 调度命令（兼容非 HTTPS 环境） ---
+        const curlVisible = ref(false);
+        const curlCommand = ref('');
+        const curlCopied = ref(false);
+        const copyText = async (text) => {
+          // 优先使用 Clipboard API（需安全上下文）
+          try {
+            if (navigator.clipboard && window.isSecureContext) {
+              await navigator.clipboard.writeText(text);
+              return true;
+            }
+          } catch (e) { /* fall through */ }
+          // 回退：隐藏 textarea + execCommand（http 环境可用）
+          try {
+            const ta = document.createElement('textarea');
+            ta.value = text;
+            ta.style.position = 'fixed';
+            ta.style.opacity = '0';
+            document.body.appendChild(ta);
+            ta.focus();
+            ta.select();
+            const ok = document.execCommand('copy');
+            document.body.removeChild(ta);
+            return ok;
+          } catch (e) {
+            return false;
+          }
+        };
+        const copyCurl = async (taskId) => {
           const origin = window.location.origin;
-          const cmd = `curl -f -sS -X POST "${origin}/api/tasks/${taskId}/run?wait=true"`;
-          navigator.clipboard?.writeText(cmd);
-          alert(`已复制调度命令：\n${cmd}`);
+          curlCommand.value = `curl -f -sS -X POST "${origin}/api/tasks/${taskId}/run?wait=true&pretty=true"`;
+          curlCopied.value = false;
+          curlVisible.value = true;
+          curlCopied.value = await copyText(curlCommand.value);
+        };
+        const retryCopyCurl = async () => {
+          curlCopied.value = await copyText(curlCommand.value);
+        };
+
+        // --- 任务描述编辑 ---
+        const descEditing = ref(false);
+        const descValue = ref('');
+        const startEditDesc = () => {
+          descValue.value = currentTask.value ? (currentTask.value.description || '') : '';
+          descEditing.value = true;
+        };
+        const saveDesc = async () => {
+          const res = await fetch(`/api/tasks/${currentTask.value.id}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ description: descValue.value.trim() }),
+          });
+          if (!res.ok) {
+            alert('保存失败: ' + await errText(res));
+            return;
+          }
+          descEditing.value = false;
+          await loadTasks();
         };
 
         onMounted(() => {
@@ -999,6 +1652,16 @@
           toggleConnEnabled,
           editVisible, editSaving, editForm, deleteVisible, deleteSaving, deleteTarget,
           createVisible, createSaving, createForm, openCreateConn, onTypeChange, saveCreateConn,
+          renameEditing, renameValue, startRename, saveRename,
+          curlVisible, curlCommand, curlCopied, retryCopyCurl,
+          descEditing, descValue, startEditDesc, saveDesc,
+          expandedColRows, isColsExpanded, toggleColsRow,
+          cfgVisible, cfgMode, cfgEditId, cfgSaving, cfgForm, cfgTable,
+          srcTables, srcColumns, tableQuery, tableOpen, colFilter, pkFilter, cursorFilter,
+          filteredTables, pkMatches, cursorMatches, colMatches, colsSummary, modeBtnClass,
+          ensureColumns, togglePk, removePk, pickCursor, clearCursor, isColChecked, toggleCol, selectMatchedCols,
+          onSourceChange, pickTable, syncDstFromPrefix,
+          openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns,
           getConnName, statusBadge, statusText, openTask,
           toggleTable, testConnection, triggerSync, copyCurl,

@@ -31,6 +31,14 @@ def table_exists(con: duckdb.DuckDBPyConnection, full_dst: str) -> bool:
             return False
         raise
 
+def src_ref(src_t: str) -> str:
+    """源表 SQL 引用：支持 schema.table 限定名（非默认 schema 的表），裸表名保持原行为"""
+    if "." in src_t:
+        schema, tbl = src_t.split(".", 1)
+        return f'src."{schema}"."{tbl}"'
+    return f"src.{src_t}"
+
+
 def run_task(task_id: int, trigger_by: str = "API") -> dict:
     db = get_db()
     task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -56,6 +64,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
     start_total = time.time()
     total_rows = 0
     failed_cnt = 0
+    tables_result = []   # 逐表执行结果（返回给调用方）
 
     con = duckdb.connect()
     try:
@@ -82,6 +91,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         for tbl in tables:
             t_start = time.time()
             src_t, dst_t = tbl["src_table"], tbl["dst_table"]
+            src_sql = src_ref(src_t)
             full_dst = f"dst.{dst_schema}.{dst_t}"
             full_stg = f"dst.{dst_schema}.stg_{dst_t}"
             cols = json.loads(tbl["columns"])
@@ -99,13 +109,13 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
 
                 if not exists:
                     # 首次新建表：自动带上 duckengine_createtime & duckengine_updatetime
-                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM src.{src_t};")
+                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql};")
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     tag = f"INIT-{mode.upper()}"
                 elif mode == "full":
                     con.execute("BEGIN TRANSACTION;")
                     con.execute(f"TRUNCATE TABLE {full_dst};")
-                    con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM src.{src_t};")
+                    con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
                     con.execute("COMMIT;")
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     tag = "FULL"
@@ -126,7 +136,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     # 1. 从 MySQL 抽取业务字段到内存
                     con.execute(f"""
                         CREATE OR REPLACE TEMP TABLE delta_batch AS
-                        SELECT {cols_str} FROM src.{src_t}
+                        SELECT {cols_str} FROM {src_sql}
                         WHERE {cursor_col} >= TIMESTAMP '{watermark_str}';
                     """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
@@ -175,6 +185,16 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     (run_id, f"{src_t} -> {dst_t}", tag, watermark_str, rows_cnt, t_dur),
                 )
                 db.commit()
+                tables_result.append({
+                    "src_table": src_t,
+                    "dst_table": dst_t,
+                    "mode": tag,
+                    "rows_count": rows_cnt,
+                    "duration": t_dur,
+                    "watermark": watermark_str,
+                    "status": "SUCCESS",
+                    "error": "",
+                })
 
             except Exception as e:
                 try:
@@ -190,6 +210,16 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     (run_id, f"{src_t} -> {dst_t}", mode.upper(), watermark_str, t_dur, err),
                 )
                 db.commit()
+                tables_result.append({
+                    "src_table": src_t,
+                    "dst_table": dst_t,
+                    "mode": mode.upper(),
+                    "rows_count": 0,
+                    "duration": t_dur,
+                    "watermark": watermark_str,
+                    "status": "FAILED",
+                    "error": err,
+                })
 
     except Exception as e:
         failed_cnt = len(tables) or 1
@@ -210,4 +240,10 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
     db.commit()
     db.close()
 
-    return {"run_id": run_id, "status": final_status, "total_rows": total_rows, "duration": total_dur}
+    return {
+        "run_id": run_id,
+        "status": final_status,
+        "total_rows": total_rows,
+        "duration": total_dur,
+        "tables": tables_result,
+    }

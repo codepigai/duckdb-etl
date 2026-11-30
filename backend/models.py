@@ -28,6 +28,7 @@ def init_db():
     CREATE TABLE IF NOT EXISTS tasks (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
+        description TEXT DEFAULT '',  -- 任务描述
         source_id INTEGER NOT NULL,
         target_id INTEGER NOT NULL,
         last_status TEXT DEFAULT 'IDLE',
@@ -45,6 +46,7 @@ def init_db():
         cursor_col TEXT DEFAULT '',
         lookback_minutes INTEGER DEFAULT 10,
         columns TEXT NOT NULL,       -- JSON 数组，如 '["id","amount","updated_at"]'
+        description TEXT DEFAULT '', -- 表的中文描述
         enabled INTEGER DEFAULT 1
     );
 
@@ -77,6 +79,8 @@ def init_db():
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
         "ALTER TABLE connections ADD COLUMN env_prefix TEXT DEFAULT ''",
+        "ALTER TABLE task_tables ADD COLUMN description TEXT DEFAULT ''",
+        "ALTER TABLE tasks ADD COLUMN description TEXT DEFAULT ''",
     ):
         try:
             cur.execute(ddl)

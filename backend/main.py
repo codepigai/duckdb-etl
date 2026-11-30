@@ -1,7 +1,8 @@
 import json
-from fastapi import FastAPI, BackgroundTasks, HTTPException
-from fastapi.responses import FileResponse
+from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
+from fastapi.responses import FileResponse, Response
 from pydantic import BaseModel
+from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
 from backend.engine import run_task
 import time, duckdb
@@ -9,7 +10,33 @@ from backend.engine import render_env
 import re
 from dotenv import set_key, unset_key, load_dotenv
 
+
+class PrettyJSONMiddleware(BaseHTTPMiddleware):
+    """请求带 ?pretty 时把 JSON 响应缩进格式化（便于调度平台日志阅读），默认输出保持紧凑"""
+
+    async def dispatch(self, request: Request, call_next):
+        response = await call_next(request)
+        if "pretty" not in request.query_params:
+            return response
+        if "application/json" not in response.headers.get("content-type", ""):
+            return response
+        body = b""
+        async for chunk in response.body_iterator:
+            body += chunk
+        try:
+            body = json.dumps(json.loads(body), indent=2, ensure_ascii=False).encode("utf-8")
+        except Exception:
+            pass
+        headers = {
+            k: v for k, v in response.headers.items()
+            if k.lower() not in ("content-length", "content-type", "content-encoding")
+        }
+        return Response(content=body, status_code=response.status_code, headers=headers,
+                        media_type="application/json")
+
+
 app = FastAPI(title="DuckDB Sync Engine")
+app.add_middleware(PrettyJSONMiddleware)
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
@@ -69,6 +96,43 @@ def build_dsn_template(db_type: str, prefix: str) -> str:
                 f"password=${{{prefix}_PASSWORD}} dbname=${{{prefix}_DB}}")
     raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {db_type}")
 
+
+def get_conn_row(conn_id: int):
+    db = get_db()
+    row = db.execute("SELECT * FROM connections WHERE id = ?", (conn_id,)).fetchone()
+    db.close()
+    if not row:
+        raise HTTPException(status_code=404, detail="连接不存在")
+    return row
+
+
+def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
+    """挂载连接用于元数据探测（表/字段发现）"""
+    dsn = render_env(row["dsn"])
+    t = row["type"]
+    if t == "mysql":
+        con.execute("INSTALL mysql; LOAD mysql;")
+        con.execute("SET mysql_tinyint1_as_boolean = false;")
+        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE MYSQL, READ_ONLY);")
+    elif t == "mssql":
+        con.execute("INSTALL mssql FROM community; LOAD mssql;")
+        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mssql);")
+    elif t == "postgres":
+        con.execute("INSTALL postgres; LOAD postgres;")
+        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES);")
+    else:
+        raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {t}")
+
+
+def default_schema(row) -> str:
+    """连接的默认 schema（MySQL 为 DSN 中的 database）"""
+    t = row["type"]
+    dsn = render_env(row["dsn"])
+    if t == "mysql":
+        m = re.search(r"database=([^\s;]+)", dsn, re.IGNORECASE)
+        return m.group(1) if m else ""
+    return "public" if t == "postgres" else ("dbo" if t == "mssql" else "")
+
 @app.on_event("startup")
 def on_startup():
     init_db()
@@ -122,6 +186,13 @@ def list_tasks():
 # --- 触发同步 API（供 Rust 调度平台 & Web 手动触发） ---
 @app.post("/api/tasks/{task_id}/run")
 def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API"):
+    # 前置校验任务存在（两种触发模式统一）
+    db = get_db()
+    exists = db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    db.close()
+    if not exists:
+        raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
+
     if wait:
         # 阻塞模式：给 Rust 调度平台用
         res = run_task(task_id, trigger_by=trigger)
@@ -353,3 +424,204 @@ def test_connection(conn_id: int):
         return {"ok": False, "message": f"连接失败: {e}"}
     finally:
         con.close()
+
+
+# --- 源库元数据发现 API（表/字段选择用） ---
+@app.get("/api/connections/{conn_id}/tables")
+def list_source_tables(conn_id: int):
+    row = get_conn_row(conn_id)
+    con = duckdb.connect()
+    try:
+        attach_probe(con, row)
+        rows = con.execute(
+            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'srcdb' ORDER BY schema_name, table_name"
+        ).fetchall()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取源库表失败: {e}")
+    finally:
+        con.close()
+
+    ds = default_schema(row)
+    out = []
+    for schema, table in rows:
+        if schema in ("information_schema", "pg_catalog"):
+            continue
+        out.append({
+            "schema": schema,
+            "table": table,
+            "display": f"{schema}.{table}",
+            # 默认 schema 内的表用裸表名（与同步引擎一致），其余用 schema.table 限定名
+            "src_ref": table if schema == ds else f"{schema}.{table}",
+        })
+    return out
+
+
+@app.get("/api/connections/{conn_id}/columns")
+def list_source_columns(conn_id: int, table: str):
+    row = get_conn_row(conn_id)
+    schema = None
+    tbl = table
+    if "." in table:
+        schema, tbl = table.split(".", 1)
+
+    con = duckdb.connect()
+    try:
+        attach_probe(con, row)
+        rows = con.execute(
+            "SELECT schema_name, column_name FROM duckdb_columns() "
+            "WHERE database_name = 'srcdb' AND table_name = ? ORDER BY schema_name, column_index",
+            (tbl,),
+        ).fetchall()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取表字段失败: {e}")
+    finally:
+        con.close()
+
+    by_schema: dict = {}
+    for s, c in rows:
+        by_schema.setdefault(s, []).append(c)
+
+    if schema is not None:
+        cols = by_schema.get(schema)
+    elif len(by_schema) == 1:
+        cols = next(iter(by_schema.values()))
+    else:
+        cols = by_schema.get(default_schema(row))
+
+    if cols is None:
+        raise HTTPException(status_code=404, detail=f"表不存在或名称不明确: {table}，请使用 schema.table 形式")
+    return cols
+
+
+# --- 任务与表配置 API ---
+class CreateTaskReq(BaseModel):
+    name: str
+    source_id: int
+    target_id: int
+    description: str = ""
+
+
+class UpdateTaskReq(BaseModel):
+    name: str | None = None         # None 表示不修改
+    description: str | None = None  # None 表示不修改
+
+
+class TableConfigReq(BaseModel):
+    src_table: str
+    dst_table: str
+    mode: str = "full"             # 'full' | 'incremental'
+    pk: list[str] = []
+    cursor_col: str = ""
+    lookback_minutes: int = 10
+    columns: list[str] = []
+    description: str = ""
+
+
+def validate_table_cfg(req: TableConfigReq):
+    if not req.src_table.strip():
+        raise HTTPException(status_code=400, detail="源表不能为空")
+    if not req.dst_table.strip():
+        raise HTTPException(status_code=400, detail="目标表名不能为空")
+    if req.mode not in ("full", "incremental"):
+        raise HTTPException(status_code=400, detail="同步模式只能是 full 或 incremental")
+    if not req.columns:
+        raise HTTPException(status_code=400, detail="同步字段不能为空")
+    if req.mode == "incremental":
+        if not req.pk:
+            raise HTTPException(status_code=400, detail="增量同步必须选择主键字段")
+        if not req.cursor_col.strip():
+            raise HTTPException(status_code=400, detail="增量同步必须选择游标字段")
+
+
+@app.post("/api/tasks")
+def create_task(req: CreateTaskReq):
+    if not req.name.strip():
+        raise HTTPException(status_code=400, detail="任务名称不能为空")
+    db = get_db()
+    for cid, label in ((req.source_id, "源库"), (req.target_id, "目标库")):
+        if not db.execute("SELECT 1 FROM connections WHERE id = ?", (cid,)).fetchone():
+            db.close()
+            raise HTTPException(status_code=400, detail=f"{label}连接不存在")
+    cur = db.execute(
+        "INSERT INTO tasks (name, description, source_id, target_id) VALUES (?, ?, ?, ?)",
+        (req.name.strip(), req.description.strip(), req.source_id, req.target_id),
+    )
+    new_id = cur.lastrowid
+    db.commit()
+    db.close()
+    return {"id": new_id, "message": "任务已创建"}
+
+
+@app.patch("/api/tasks/{task_id}")
+def update_task(task_id: int, req: UpdateTaskReq):
+    sets, params = [], []
+    if req.name is not None:
+        if not req.name.strip():
+            raise HTTPException(status_code=400, detail="任务名称不能为空")
+        sets.append("name = ?")
+        params.append(req.name.strip())
+    if req.description is not None:
+        sets.append("description = ?")
+        params.append(req.description.strip())
+    if not sets:
+        raise HTTPException(status_code=400, detail="没有需要更新的字段")
+    params.append(task_id)
+    db = get_db()
+    cur = db.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
+    db.commit()
+    db.close()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="任务不存在")
+    return {"id": task_id, "message": "任务已更新"}
+
+
+@app.post("/api/tasks/{task_id}/tables")
+def add_task_table(task_id: int, req: TableConfigReq):
+    validate_table_cfg(req)
+    db = get_db()
+    if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+        db.close()
+        raise HTTPException(status_code=404, detail="任务不存在")
+    dup = db.execute(
+        "SELECT 1 FROM task_tables WHERE task_id = ? AND src_table = ? AND dst_table = ?",
+        (task_id, req.src_table.strip(), req.dst_table.strip()),
+    ).fetchone()
+    if dup:
+        db.close()
+        raise HTTPException(status_code=400, detail="该源表/目标表配置已存在于本任务中")
+    cur = db.execute(
+        """INSERT INTO task_tables
+           (task_id, src_table, dst_table, mode, pk_cols, cursor_col, lookback_minutes, columns, description, enabled)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+        (task_id, req.src_table.strip(), req.dst_table.strip(), req.mode,
+         json.dumps(req.pk), req.cursor_col.strip(), req.lookback_minutes,
+         json.dumps(req.columns), req.description.strip()),
+    )
+    new_id = cur.lastrowid
+    db.commit()
+    db.close()
+    return {"id": new_id, "message": "表配置已添加"}
+
+
+@app.put("/api/task-tables/{table_id}")
+def update_task_table(table_id: int, req: TableConfigReq):
+    validate_table_cfg(req)
+    db = get_db()
+    cur = db.execute(
+        """UPDATE task_tables
+           SET src_table = ?, dst_table = ?, mode = ?, pk_cols = ?, cursor_col = ?,
+               lookback_minutes = ?, columns = ?, description = ?
+           WHERE id = ?""",
+        (req.src_table.strip(), req.dst_table.strip(), req.mode, json.dumps(req.pk),
+         req.cursor_col.strip(), req.lookback_minutes, json.dumps(req.columns),
+         req.description.strip(), table_id),
+    )
+    db.commit()
+    db.close()
+    if cur.rowcount == 0:
+        raise HTTPException(status_code=404, detail="表配置不存在")
+    return {"id": table_id, "message": "表配置已更新"}
