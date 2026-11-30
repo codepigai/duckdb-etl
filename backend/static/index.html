@@ -298,50 +298,370 @@
 
       <!-- ==================== 视图 3：连接管理 ==================== -->
       <div v-if="activeMenu === 'connections'" class="p-8 max-w-6xl w-full mx-auto">
-        <div class="mb-6">
-          <h1 class="text-2xl font-bold text-slate-900 dark:text-white">连接管理</h1>
-          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">敏感信息由容器 .env 环境变量注入，此处仅展示占位符模板</p>
+        <div class="mb-6 flex items-start justify-between gap-4">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">连接管理</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">敏感信息由容器 .env 环境变量注入，此处展示已解析的连接信息</p>
+          </div>
+          <button @click="openCreateConn()"
+            class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
+            ＋ 新建连接
+          </button>
         </div>
 
-        <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
-          <div v-for="conn in connections" :key="conn.id"
-            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-5 shadow-sm flex flex-col justify-between">
-            <div>
-              <div class="flex items-center justify-between">
-                <div class="flex items-center gap-2.5">
-                  <span class="px-2 py-0.5 text-xs font-bold uppercase rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300">
-                    {{ conn.type }}
-                  </span>
-                  <h3 class="font-semibold text-slate-900 dark:text-white">{{ conn.name }}</h3>
-                </div>
-                <span :class="conn.role === 'source' ? 'bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300' : 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'"
-                  class="px-2 py-0.5 rounded text-xs font-medium">
-                  {{ conn.role === 'source' ? '源库 Source' : '目标库 Target' }}
-                </span>
-              </div>
-              <div class="mt-3 p-2.5 bg-slate-50 dark:bg-slate-950 rounded-lg border border-slate-100 dark:border-slate-800 font-mono text-xs text-slate-600 dark:text-slate-400 break-all">
-                {{ conn.dsn }}
-              </div>
-              <div v-if="conn.schema_name" class="mt-2 text-xs text-slate-500 dark:text-slate-400">
-                默认 Schema: <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.schema_name }}</span>
-              </div>
-            </div>
-
-            <div class="mt-4 pt-3 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-              <span class="text-xs truncate max-w-[260px]"
-                :class="conn.testOk === true ? 'text-emerald-600 dark:text-emerald-400 font-medium' : (conn.testOk === false ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400')">
-                {{ conn.testMsg || '未测试' }}
-              </span>
-              <button @click="testConnection(conn)" :disabled="conn.testing"
-                class="px-3 py-1.5 bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-xs font-medium transition">
-                {{ conn.testing ? '测试中...' : '测试连接' }}
-              </button>
-            </div>
+        <!-- 源库/目标库按行配对，保证两列逐行对齐 -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4 items-start">
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
+            <h2 class="font-semibold text-slate-900 dark:text-white">源库连接 (Source)</h2>
+            <span class="text-xs text-slate-400">{{ sourceConns.length }} 个连接</span>
           </div>
+          <div class="flex items-center gap-2">
+            <span class="w-2.5 h-2.5 rounded-full bg-blue-400"></span>
+            <h2 class="font-semibold text-slate-900 dark:text-white">目标库连接 (Target)</h2>
+            <span class="text-xs text-slate-400">{{ targetConns.length }} 个连接</span>
+          </div>
+
+          <template v-for="(row, idx) in connRows" :key="idx">
+            <div v-for="(conn, ci) in row" :key="conn ? conn.id : 'empty-' + idx + '-' + ci">
+              <!-- 连接卡片（折叠式） -->
+              <div v-if="conn"
+                class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+                <!-- 头部：基本信息（点击展开/收起） -->
+                <div @click="toggleConn(conn)" @keydown.enter="toggleConn(conn)" tabindex="0"
+                  class="p-4 cursor-pointer select-none hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                  <div class="flex items-start justify-between gap-2">
+                    <div class="flex items-center gap-2 min-w-0 flex-1 flex-wrap">
+                      <span class="px-2 py-0.5 text-xs font-bold uppercase rounded bg-slate-100 dark:bg-slate-800 text-slate-700 dark:text-slate-300 shrink-0">
+                        {{ conn.type }}
+                      </span>
+                      <h3 class="font-semibold text-slate-900 dark:text-white break-words">{{ conn.name }}</h3>
+                      <span class="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                        :class="conn.usage && conn.usage.length ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-400'">
+                        {{ (conn.usage || []).length }} 个任务
+                      </span>
+                    </div>
+                    <div class="flex items-center gap-2.5 shrink-0">
+                      <button @click.stop="toggleConnEnabled(conn)" :disabled="conn.toggling"
+                        :title="conn.enabled ? '点击禁用该连接' : '点击启用该连接'"
+                        class="relative inline-flex h-5 w-9 items-center rounded-full transition-colors"
+                        :class="conn.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'">
+                        <span class="inline-block h-4 w-4 rounded-full bg-white shadow transition-transform"
+                          :class="conn.enabled ? 'translate-x-4' : 'translate-x-0.5'"></span>
+                      </button>
+                      <svg class="w-3.5 h-3.5 text-slate-400 transition-transform"
+                        :class="isConnExpanded(conn) ? 'rotate-180' : ''"
+                        fill="none" viewBox="0 0 24 24" stroke="currentColor" stroke-width="2">
+                        <path stroke-linecap="round" stroke-linejoin="round" d="M19 9l-7 7-7-7" />
+                      </svg>
+                    </div>
+                  </div>
+                  <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400 break-words">
+                    <span class="font-mono">{{ conn.host }}:{{ conn.port }}</span>
+                    <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
+                    <span class="font-mono">{{ conn.database }}</span>
+                    <template v-if="conn.schema">
+                      <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
+                      <span class="font-mono">{{ conn.schema }}</span>
+                    </template>
+                  </div>
+                </div>
+
+                <!-- 展开：全量信息 -->
+                <div v-if="isConnExpanded(conn)" class="px-4 pb-4 border-t border-slate-100 dark:border-slate-800">
+                  <div class="pt-3 space-y-1.5 text-xs">
+                    <div class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">主机</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.host }}:{{ conn.port }}</span>
+                    </div>
+                    <div class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">数据库</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.database }}</span>
+                    </div>
+                    <div v-if="conn.schema" class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">Schema</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.schema }}</span>
+                    </div>
+                    <div class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">用户</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.user }}</span>
+                    </div>
+                    <div class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">ENV</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.env_prefix }}</span>
+                    </div>
+                  </div>
+
+                  <div class="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div class="text-xs text-slate-400 mb-1.5">关联同步任务</div>
+                    <div v-if="conn.usage && conn.usage.length" class="flex flex-wrap gap-1.5">
+                      <span v-for="t in conn.usage" :key="t.id"
+                        class="px-2 py-0.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded text-xs">
+                        {{ t.name }}
+                      </span>
+                    </div>
+                    <div v-else class="text-xs text-slate-400">暂无任务使用该连接</div>
+                  </div>
+
+                  <div class="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div class="text-xs text-slate-400 mb-1">连接测试</div>
+                    <div class="text-xs break-words"
+                      :class="conn.testOk === true ? 'text-emerald-600 dark:text-emerald-400 font-medium' : (conn.testOk === false ? 'text-rose-600 dark:text-rose-400' : 'text-slate-400')">
+                      {{ conn.testMsg || '未测试' }}
+                    </div>
+                    <div class="mt-3 flex items-center gap-2">
+                      <button @click="testConnection(conn)" :disabled="conn.testing"
+                        class="flex-1 px-3 py-1.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-xs font-medium transition">
+                        {{ conn.testing ? '测试中...' : '测试' }}
+                      </button>
+                      <button @click="openEditConn(conn)"
+                        class="flex-1 px-3 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
+                        编辑
+                      </button>
+                      <button @click="openDeleteConn(conn)"
+                        class="flex-1 px-3 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-md text-xs font-medium transition">
+                        删除
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 空占位（保持两列对齐） -->
+              <div v-else
+                class="border border-dashed border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center text-sm text-slate-400">
+                暂无{{ ci === 0 ? '源库' : '目标库' }}连接
+              </div>
+            </div>
+          </template>
         </div>
       </div>
 
     </main>
+
+    <!-- ==================== 连接新建弹窗 ==================== -->
+    <div v-if="createVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="createVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-lg border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">新建连接</h3>
+          <button @click="createVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+
+        <div class="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">连接角色</label>
+            <div class="grid grid-cols-2 gap-2">
+              <button type="button" @click="createForm.role = 'source'"
+                :class="createForm.role === 'source'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+                class="px-3 py-2 border rounded-lg text-sm font-medium transition">
+                源库 Source
+              </button>
+              <button type="button" @click="createForm.role = 'target'"
+                :class="createForm.role === 'target'
+                  ? 'bg-indigo-600 text-white border-indigo-600'
+                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+                class="px-3 py-2 border rounded-lg text-sm font-medium transition">
+                目标库 Target
+              </button>
+            </div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-4">
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">连接名称</label>
+              <input v-model="createForm.name" placeholder="如 源库 (MYSQL) / CRM-pgsql"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">类型</label>
+              <select v-model="createForm.type" @change="onTypeChange"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                <option value="mysql">mysql</option>
+                <option value="mssql">mssql</option>
+                <option value="postgres">postgres</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">环境变量前缀</label>
+              <input v-model="createForm.env_prefix" placeholder="如 MYSQL_CRM"
+                @input="createForm.env_prefix = createForm.env_prefix.toUpperCase().replace(/[^A-Z0-9_]/g, '')"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div class="mt-1 text-[10px] text-slate-400">将生成 ${前缀}_HOST / _PORT 等变量写入 .env</div>
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">主机 Host</label>
+              <input v-model="createForm.host"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">端口 Port</label>
+              <input v-model="createForm.port"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">数据库 Database</label>
+              <input v-model="createForm.database"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">用户 User</label>
+              <input v-model="createForm.user"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">密码 Password</label>
+              <input v-model="createForm.password" type="password" placeholder="必填"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Schema{{ createForm.role === 'target' ? '（必填）' : '（可选）' }}
+              </label>
+              <input v-model="createForm.schema_name"
+                :placeholder="createForm.role === 'target' ? '如 dbo / raw_mysql，必填' : '源库可留空'"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+
+          <div class="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-lg text-[11px] text-slate-500 dark:text-slate-400">
+            保存后连接信息将回写至 .env 环境变量（密码不落库），SQLite 中仅保存占位符模板。
+          </div>
+        </div>
+
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="createVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            取消
+          </button>
+          <button @click="saveCreateConn" :disabled="createSaving"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+            {{ createSaving ? '创建中...' : '创建连接' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 连接编辑弹窗 ==================== -->
+    <div v-if="editVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="editVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-lg border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">编辑连接</h3>
+          <button @click="editVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+
+        <div class="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
+          <div v-if="editForm.usage && editForm.usage.length"
+            class="p-3 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg text-xs text-amber-800 dark:text-amber-300">
+            <div class="font-semibold mb-1.5">⚠ 该连接正被 {{ editForm.usage.length }} 个同步任务使用</div>
+            <div class="flex flex-wrap gap-1.5">
+              <span v-for="t in editForm.usage" :key="t.id" class="px-1.5 py-0.5 bg-amber-100 dark:bg-amber-900/60 rounded">{{ t.name }}</span>
+            </div>
+            <div class="mt-1.5">修改连接信息将影响上述任务的下一次执行，请确认改动正确。</div>
+          </div>
+
+          <div class="grid grid-cols-2 gap-4">
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">连接名称</label>
+              <input v-model="editForm.name"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">类型</label>
+              <select v-model="editForm.type"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                <option value="mysql">mysql</option>
+                <option value="mssql">mssql</option>
+                <option value="postgres">postgres</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">环境变量前缀</label>
+              <input :value="editForm.env_prefix" disabled
+                class="w-full px-3 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-500 dark:text-slate-400" />
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">主机 Host</label>
+              <input v-model="editForm.host"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">端口 Port</label>
+              <input v-model="editForm.port"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">数据库 Database</label>
+              <input v-model="editForm.database"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">用户 User</label>
+              <input v-model="editForm.user"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">密码 Password</label>
+              <input v-model="editForm.password" type="password" placeholder="留空则不修改"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                Schema{{ editForm.role === 'target' ? '（必填）' : '（可选）' }}
+              </label>
+              <input v-model="editForm.schema_name" placeholder="如 dbo / raw_mysql"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+        </div>
+
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="editVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            取消
+          </button>
+          <button @click="saveEditConn" :disabled="editSaving"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+            {{ editSaving ? '保存中...' : '保存修改' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 连接删除确认弹窗 ==================== -->
+    <div v-if="deleteVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="deleteVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800">
+        <div class="p-6">
+          <h3 class="font-semibold text-slate-900 dark:text-white">删除连接</h3>
+          <p class="mt-2 text-sm text-slate-600 dark:text-slate-300">
+            确认删除连接 <span class="font-semibold text-slate-900 dark:text-white">“{{ deleteTarget && deleteTarget.name }}”</span>？
+            删除后 .env 中对应的环境变量将一并清理。
+          </p>
+          <div v-if="deleteTarget && deleteTarget.usage && deleteTarget.usage.length"
+            class="mt-3 p-3 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg text-xs text-rose-800 dark:text-rose-300">
+            <div class="font-semibold mb-1.5">⚠ 该连接正被 {{ deleteTarget.usage.length }} 个同步任务使用</div>
+            <ul class="list-disc pl-4 space-y-0.5">
+              <li v-for="t in deleteTarget.usage" :key="t.id">{{ t.name }}</li>
+            </ul>
+            <div class="mt-1.5">删除后这些任务将无法执行，请谨慎操作！</div>
+          </div>
+        </div>
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="deleteVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            取消
+          </button>
+          <button @click="confirmDeleteConn" :disabled="deleteSaving"
+            class="px-4 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+            {{ deleteSaving ? '删除中...' : (deleteTarget && deleteTarget.usage && deleteTarget.usage.length ? '仍要删除' : '确认删除') }}
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <script>
@@ -358,6 +678,33 @@
         const currentRuns = ref([]);
         let pollTimer = null;
 
+        // --- 连接编辑/删除弹窗状态 ---
+        const editVisible = ref(false);
+        const editSaving = ref(false);
+        const editForm = ref({});
+        const deleteVisible = ref(false);
+        const deleteSaving = ref(false);
+        const deleteTarget = ref(null);
+
+        const sourceConns = computed(() => connections.value.filter(c => c.role === 'source'));
+        const targetConns = computed(() => connections.value.filter(c => c.role === 'target'));
+        // 源库/目标库按行配对，保证两列逐行对齐
+        const connRows = computed(() => {
+          const n = Math.max(sourceConns.value.length, targetConns.value.length, 1);
+          return Array.from({ length: n }, (_, i) => [sourceConns.value[i] || null, targetConns.value[i] || null]);
+        });
+
+        // --- 连接卡片折叠/展开 ---
+        const expandedConns = ref([]);
+        const isConnExpanded = (conn) => expandedConns.value.includes(conn.id);
+        const toggleConn = (conn) => {
+          if (isConnExpanded(conn)) {
+            expandedConns.value = expandedConns.value.filter(id => id !== conn.id);
+          } else {
+            expandedConns.value = [...expandedConns.value, conn.id];
+          }
+        };
+
         const applyTheme = () => {
           document.documentElement.classList.toggle('dark', isDark.value);
           localStorage.setItem('theme', isDark.value ? 'dark' : 'light');
@@ -366,7 +713,35 @@
 
         const loadConnections = async () => {
           const res = await fetch('/api/connections');
-          connections.value = await res.json();
+          const data = await res.json();
+          // 保留已有的测试状态，避免刷新后丢失
+          const prev = new Map(connections.value.map(c => [c.id, c]));
+          connections.value = data.map(c => {
+            const old = prev.get(c.id);
+            return old ? { ...c, testOk: old.testOk, testMsg: old.testMsg } : c;
+          });
+        };
+
+        const toggleConnEnabled = async (conn) => {
+          const oldVal = conn.enabled;
+          const newVal = !oldVal;
+          conn.enabled = newVal;  // 先反馈到开关
+          conn.toggling = true;
+          try {
+            const res = await fetch(`/api/connections/${conn.id}`, {
+              method: 'PATCH',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ enabled: newVal }),
+            });
+            if (!res.ok) {
+              conn.enabled = oldVal;
+              alert('操作失败，请重试');
+              return;
+            }
+            await loadConnections();
+          } finally {
+            conn.toggling = false;
+          }
         };
 
         const loadTasks = async () => {
@@ -417,6 +792,7 @@
         };
 
         const testConnection = async (conn) => {
+          if (!isConnExpanded(conn)) toggleConn(conn);  // 自动展开以显示测试结果
           conn.testing = true;
           conn.testMsg = '正在测试连接...';
           conn.testOk = null;
@@ -430,6 +806,154 @@
             conn.testMsg = '请求失败';
           } finally {
             conn.testing = false;
+          }
+        };
+
+        // --- 新建连接 ---
+        const createVisible = ref(false);
+        const createSaving = ref(false);
+        const createForm = ref({});
+
+        const openCreateConn = (role = 'source') => {
+          createForm.value = {
+            name: '',
+            role,
+            type: 'mysql',
+            env_prefix: '',
+            host: '',
+            port: '3306',
+            user: '',
+            password: '',
+            database: '',
+            schema_name: '',
+          };
+          createVisible.value = true;
+        };
+
+        const onTypeChange = () => {
+          const defaults = { mysql: '3306', mssql: '1433', postgres: '5432' };
+          const known = ['', '3306', '1433', '5432'];
+          if (known.includes(createForm.value.port)) {
+            createForm.value.port = defaults[createForm.value.type] || '';
+          }
+        };
+
+        const saveCreateConn = async () => {
+          const f = createForm.value;
+          const prefix = (f.env_prefix || '').toUpperCase();
+          if (!f.name.trim()) return alert('请填写连接名称');
+          if (!/^[A-Z][A-Z0-9_]*$/.test(prefix)) return alert('环境变量前缀只能包含大写字母、数字和下划线，且以字母开头');
+          if (!f.host.trim() || !f.port.trim() || !f.user.trim() || !f.password || !f.database.trim())
+            return alert('请完整填写主机、端口、用户、密码、数据库');
+          if (f.role === 'target' && !f.schema_name.trim()) return alert('目标库连接必须填写 Schema');
+
+          createSaving.value = true;
+          try {
+            const res = await fetch('/api/connections', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                name: f.name.trim(),
+                role: f.role,
+                type: f.type,
+                env_prefix: prefix,
+                host: f.host.trim(),
+                port: f.port.trim(),
+                user: f.user.trim(),
+                password: f.password,
+                database: f.database.trim(),
+                schema_name: f.schema_name.trim(),
+              }),
+            });
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              const msg = typeof err.detail === 'string' ? err.detail : JSON.stringify(err.detail) || res.status;
+              alert('创建失败: ' + msg);
+              return;
+            }
+            createVisible.value = false;
+            await loadConnections();
+          } finally {
+            createSaving.value = false;
+          }
+        };
+
+        // --- 编辑连接 ---
+        const openEditConn = (conn) => {
+          editForm.value = {
+            id: conn.id,
+            role: conn.role,
+            name: conn.name,
+            type: conn.type,
+            env_prefix: conn.env_prefix,
+            host: conn.host || '',
+            port: conn.port || '',
+            user: conn.user || '',
+            password: '',
+            database: conn.database || '',
+            schema_name: conn.schema || '',
+            usage: conn.usage || [],
+          };
+          editVisible.value = true;
+        };
+
+        const saveEditConn = async () => {
+          const f = editForm.value;
+          editSaving.value = true;
+          try {
+            const res = await fetch(`/api/connections/${f.id}`, {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                name: f.name,
+                type: f.type,
+                host: f.host,
+                port: f.port,
+                user: f.user,
+                password: f.password,
+                database: f.database,
+                schema_name: f.schema_name,
+              }),
+            });
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              const msg = typeof err.detail === 'string' ? err.detail : (err.detail && err.detail.message) || JSON.stringify(err.detail) || res.status;
+              alert('保存失败: ' + msg);
+              return;
+            }
+            // 连接信息已变更，清除过期的测试状态
+            const oldConn = connections.value.find(c => c.id === f.id);
+            if (oldConn) { oldConn.testOk = null; oldConn.testMsg = ''; }
+            editVisible.value = false;
+            await loadConnections();
+          } finally {
+            editSaving.value = false;
+          }
+        };
+
+        const openDeleteConn = (conn) => {
+          deleteTarget.value = conn;
+          deleteVisible.value = true;
+        };
+
+        const confirmDeleteConn = async () => {
+          const c = deleteTarget.value;
+          if (!c) return;
+          deleteSaving.value = true;
+          try {
+            const force = c.usage && c.usage.length ? 'true' : 'false';
+            const res = await fetch(`/api/connections/${c.id}?force=${force}`, { method: 'DELETE' });
+            if (!res.ok) {
+              const err = await res.json().catch(() => ({}));
+              const msg = typeof err.detail === 'string' ? err.detail : (err.detail && err.detail.message) || JSON.stringify(err.detail) || res.status;
+              alert('删除失败: ' + msg);
+              await loadConnections();
+              return;
+            }
+            deleteVisible.value = false;
+            await loadConnections();
+          } finally {
+            deleteSaving.value = false;
           }
         };
 
@@ -471,9 +995,14 @@
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
           connections, tasks, currentTask, currentRuns,
+          sourceConns, targetConns, connRows, expandedConns, isConnExpanded, toggleConn,
+          toggleConnEnabled,
+          editVisible, editSaving, editForm, deleteVisible, deleteSaving, deleteTarget,
+          createVisible, createSaving, createForm, openCreateConn, onTypeChange, saveCreateConn,
           loadAll, loadTasks, loadConnections, loadRuns,
           getConnName, statusBadge, statusText, openTask,
-          toggleTable, testConnection, triggerSync, copyCurl
+          toggleTable, testConnection, triggerSync, copyCurl,
+          openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn
         };
       }
     }).mount('#app');

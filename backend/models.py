@@ -20,7 +20,8 @@ def init_db():
         role TEXT NOT NULL,          -- 'source' | 'target'
         type TEXT NOT NULL,          -- 'mysql' | 'mssql' | 'postgres'
         dsn TEXT NOT NULL,           -- 支持 ${ENV_VAR} 占位符
-        schema_name TEXT DEFAULT ''
+        schema_name TEXT DEFAULT '',
+        env_prefix TEXT DEFAULT ''   -- 环境变量前缀，如 MYSQL / MSSQL_DW2
     );
 
     -- 2. 同步任务表（一个任务绑定 1 个源库 + 1 个目标库）
@@ -73,9 +74,13 @@ def init_db():
         error_msg TEXT DEFAULT ''
     );
     """)
-    try:
-        cur.execute("ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1")
-    except sqlite3.OperationalError:
-        pass  # 字段已存在时直接跳过
+    for ddl in (
+        "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
+        "ALTER TABLE connections ADD COLUMN env_prefix TEXT DEFAULT ''",
+    ):
+        try:
+            cur.execute(ddl)
+        except sqlite3.OperationalError:
+            pass  # 字段已存在时直接跳过
     conn.commit()
     conn.close()
