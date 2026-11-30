@@ -1,0 +1,132 @@
+# AGENTS.md — 项目开发备忘（续接上下文用）
+
+> 供 AI 会话 / 开发者快速恢复上下文。最近一次状态快照：2026-11-30，commit `001d052`。
+> 新会话续接开发时：先读本文件 → `git log --oneline` 看演进 → `docker ps` 确认服务在跑。
+
+## 1. 项目简介
+
+基于 **DuckDB** 的轻量级 ETL / 数据同步服务：
+用 DuckDB 联邦查询（ATTACH 外部数据库）把 **MySQL 源库**同步到 **MSSQL / PostgreSQL 目标数仓**，
+提供 FastAPI 管理 API + 单页 Web 控制台，支持外部 **Rust 调度平台**通过 HTTP 触发同步。
+
+## 2. 技术栈
+
+- Python 3.11 + FastAPI + Uvicorn（`--reload` 热重载）
+- DuckDB（扩展：mysql_scanner / postgres_scanner / mssql，预置于 `extensions/`，挂载到容器 `~/.duckdb/extensions`）
+- SQLite 元数据库 `data/meta.db`（连接/任务/表配置/运行历史）
+- 前端：单文件 Vue3 + Tailwind CDN（`backend/static/index.html`，无构建）
+- 部署：docker-compose 单容器 `duckdb-engine`，端口 **8111**，代码目录整体挂载（改代码即生效）
+
+## 3. 目录结构
+
+| 文件 | 说明 |
+|---|---|
+| `backend/main.py` | FastAPI 全部接口 + PrettyJSON 中间件 |
+| `backend/engine.py` | 核心同步引擎 `run_task()` |
+| `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
+| `backend/static/index.html` | Web 控制台（任务管理 / 连接管理 / 弹窗表单） |
+| `init_from_yaml.py` | 把 config.yaml 导入 meta.db（初始化工具） |
+| `sync.py` | ⚠ 遗留的第一版 CLI 同步脚本，与 engine.py 逻辑重复，仅作参考 |
+| `config.yaml` | 初始同步配置（源/目标/表），由 init_from_yaml 导入 |
+| `.env` | 连接凭据（gitignore，由 API 创建连接时自动回写；**root 所有**） |
+| `extensions/` | 预编译 DuckDB 扩展（避免容器重建重复下载） |
+
+## 4. 核心同步机制（engine.py）
+
+1. DuckDB `ATTACH` 源库（只读）与目标库，全部在内存联邦查询
+2. 目标表自动建表，附审计字段 `duckengine_createtime` / `duckengine_updatetime`
+3. **full** 模式：事务内 TRUNCATE + INSERT
+4. **incremental** 模式：目标表 `MAX(cursor_col)` 水位线 − 回溯分钟 → 抽增量到临时表 →
+   写目标库 `stg_` 中转表 → 事务内 DELETE + INSERT（Upsert，保留原 createtime）
+5. 每次运行写 `task_runs`（批次）+ `task_run_details`（单表明细）
+6. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
+   其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`
+
+## 5. 环境与注意事项（重要）
+
+- 服务跑在 Docker 容器 `duckdb-engine` 里（`docker ps` 可见），uvicorn `--reload`，**改代码无需重启**
+- 容器内进程是 root，`data/meta.db`、`.env` 归 root 所有：
+  **宿主机 python 写不了 meta.db**，清理测试数据要 `docker exec -i duckdb-engine python3 -c "..."`
+- 系统 python3 没装 fastapi/duckdb，本地调试后端逻辑用 `docker exec`
+- `.env` 已 gitignore，不要提交；连接密码只存 .env，SQLite 里只有 `${PREFIX_XXX}` 占位符模板
+- 前端页面默认 110% 显示比例（`html { font-size: 17.5px }`，Tailwind 全 rem 布局）
+- 测试后记得清理测试任务/连接（meta.db 有残留会污染界面）；连接删除 API 会自动清理 .env 变量
+
+## 6. 元数据库表（meta.db）
+
+- `connections`：连接（role=source/target、type、dsn 占位符模板、schema_name、env_prefix、enabled）
+- `tasks`：任务（name、description、source_id、target_id、last_status、last_run_at）
+- `task_tables`：表配置（src/dst_table、mode、pk_cols JSON、cursor_col、lookback_minutes、columns JSON、description、enabled）
+- `task_runs` / `task_run_details`：运行批次与单表明细（含日志、水位线、行数、耗时、错误）
+
+## 7. API 一览
+
+**连接**：GET `/api/connections`（含解析后展示信息 + 关联任务）、POST（新建，回写 .env）、
+PUT `/api/connections/{id}`（编辑）、DELETE（被任务引用 409 拦截，force 强删，清理 .env）、
+PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
+**元数据发现**：GET `/api/connections/{id}/tables`、GET `/api/connections/{id}/columns?table=`
+**任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
+POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
+**表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
+**通用**：任意接口带 `?pretty=true` → JSON 缩进格式化输出（调度平台日志可读），默认紧凑
+
+> 注意：暂无 DELETE tasks / task-tables 接口（表配置可用 enabled 开关停用）；如需要可补。
+
+## 8. 功能现状（已完成）
+
+- **连接管理**：源库/目标库分列按行对齐、折叠卡片（基本信息/展开全量）、新建/编辑/删除（带关联任务提醒）、
+  启用开关、连接测试、标题旁任务数徽标
+- **同步任务**：列表 Task ID 列、名称/描述内联编辑、表描述列、同步字段行内折叠（2 个 + 展开）、
+  新增表 / 编辑表（模式/主键/游标/回溯/字段/描述）、新建任务全流程（源库→源表搜索→同步规则→目标库→表名前缀）、
+  字段选择器搜索式懒加载（同步字段默认"全部字段"态）
+- **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史、逐表结果返回、`?pretty` 格式化
+
+## 9. 已知技术债 / 待办
+
+1. `sync.py` 与 `engine.py` 双实现并存，建议后续删除 sync.py 或明确归档
+2. 表名/列名全部 f-string 拼 SQL，无标识符引号与注入防护（内部系统风险低，改表名配置时留意）
+3. 增量水位线取目标表 MAX(cursor)，非严格 CDC，依赖 lookback 兜底；迟到数据极端情况可能丢
+4. 并发无锁：两任务同时跑可能冲突（stg 表按目标表名固定）
+5. DuckDB 扩展 INSTALL 未锁版本；`mssql` 扩展来自 community 仓库
+6. 任务/表配置无删除接口（见 API 备注）
+7. 前端无单元测试；改动后靠浏览器实测（见下）
+
+## 10. 开发与验证流程
+
+1. 改代码 → 容器热重载 → `curl` 冒烟接口（如 `curl -s localhost:8111/api/tasks?pretty=true`）
+2. 前端改动用浏览器实测：任务列表 / 配置 / 连接管理 / 各弹窗（注意窄窗口与全屏差异）
+3. 涉及真实同步的验证用 `POST /api/tasks/1/run?wait=true&pretty=true`（增量同步，幂等 upsert）
+4. 测试产生的临时任务/连接清理：`docker exec -i duckdb-engine python3 -c "import sqlite3; ..."`
+5. 提交前 `git status` 确认无测试残留（meta.db 里的临时行也要清）
+
+## 11. Git 提交规范（前缀清单，必读）
+
+| 前缀 | 适用场景 |
+|---|---|
+| `[init]` | 初始化项目：项目创建、结构搭建或引入初始依赖 |
+| `[feat]` | 引入新的功能或特性 |
+| `[fix]` | 修复 bug 或问题 |
+| `[refactor]` | 重构代码，不改变功能 |
+| `[style]` | 调整代码格式、样式 |
+| `[docs]` | 更新或添加文档 |
+| `[chore]` | 常规的工作或任务，如构建、版本控制、配置文件等 |
+| `[test]` | 添加、更新或修复测试代码 |
+| `[optimize]` | 优化代码性能、效率 |
+| `[revert]` | 撤销之前的提交 |
+| `[merge]` | 合并分支或解决冲突 |
+| `[release]` | 发布一个版本 |
+| `[hotfix]` | 发布紧急修补补丁 |
+| `[build]` | 构建过程或工具相关的更改 |
+| `[ci]` | 与持续集成（CI）相关的更改 |
+| `[config]` | 配置文件的更改 |
+| `[data]` | 与数据相关的更改，如数据库操作、数据结构等 |
+| `[migration]` | 数据库迁移或数据迁移相关的更改 |
+| `[perf]` | 性能优化相关的更改 |
+| `[security]` | 与安全性相关的更改 |
+| `[i18n]` | 国际化（i18n）相关的更改 |
+| `[log]` | 日志相关的更改 |
+| `[restyle]` | 调整样式或外观相关的更改 |
+| `[vendor]` | 更新或修改依赖的第三方库或模块 |
+
+- 提交信息格式：`[前缀] 主题描述`，正文分模块写清改动点（中文）
+- 远程：`Duckdb-ETL`（Gitea http://192.168.152.171:3000/BigData/Duckdb-ETL.git），开发完成后推送
