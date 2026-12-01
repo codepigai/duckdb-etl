@@ -18,6 +18,54 @@
 <body class="bg-slate-50 dark:bg-slate-950 text-slate-800 dark:text-slate-200 antialiased transition-colors duration-200">
   <div id="app" v-cloak class="min-h-screen flex">
 
+    <!-- ==================== 加载中 ==================== -->
+    <div v-if="!authChecked" class="w-full min-h-screen flex items-center justify-center bg-slate-50 dark:bg-slate-950">
+      <div class="text-slate-400 text-sm">加载中...</div>
+    </div>
+
+    <!-- ==================== 登录 / 首次初始化 ==================== -->
+    <div v-else-if="!authed" class="w-full min-h-screen flex items-center justify-center bg-slate-100 dark:bg-slate-950 p-6">
+      <div class="w-full max-w-sm bg-white dark:bg-slate-900 rounded-2xl border border-slate-200 dark:border-slate-800 shadow-lg p-8">
+        <div class="flex flex-col items-center mb-6">
+          <div class="w-12 h-12 rounded-xl bg-indigo-500 flex items-center justify-center text-white text-lg font-bold mb-3">DB</div>
+          <h1 class="text-lg font-bold text-slate-900 dark:text-white">DuckDB Engine</h1>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+            {{ authInitialized ? '登录以访问同步控制台' : '首次访问，请设置管理员账号' }}
+          </p>
+        </div>
+        <form @submit.prevent="submitAuth" class="space-y-4">
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">用户名</label>
+            <input v-model.trim="authForm.username" type="text" autocomplete="username"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">密码</label>
+            <input v-model="authForm.password" type="password"
+              :autocomplete="authInitialized ? 'current-password' : 'new-password'"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div v-if="!authInitialized">
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">确认密码</label>
+            <input v-model="authForm.passwordConfirm" type="password" autocomplete="new-password"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div v-if="authError"
+            class="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg px-3 py-2">
+            {{ authError }}
+          </div>
+          <button type="submit" :disabled="authBusy"
+            class="w-full py-2.5 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-semibold rounded-lg transition">
+            {{ authBusy ? '请稍候...' : (authInitialized ? '登 录' : '初始化并登录') }}
+          </button>
+        </form>
+        <p v-if="!authInitialized" class="text-[11px] text-slate-400 dark:text-slate-500 mt-4 text-center leading-relaxed">
+          系统仅有一个管理员账号，密码在首次登录时设置（至少 6 位），请妥善保管。
+        </p>
+      </div>
+    </div>
+
+    <template v-else>
     <!-- 左侧导航栏 -->
     <aside class="w-60 bg-slate-900 dark:bg-slate-900 border-r border-slate-800 text-slate-300 flex flex-col shrink-0">
       <div class="h-16 flex items-center px-5 border-b border-slate-800 gap-2.5">
@@ -43,8 +91,23 @@
         </button>
       </nav>
 
-      <!-- 底部深色模式切换 -->
+      <!-- 底部用户信息 / 深色模式切换 -->
       <div class="p-4 border-t border-slate-800 space-y-3">
+        <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-800/60">
+          <div class="min-w-0">
+            <div class="text-[10px] text-slate-400">当前用户</div>
+            <div class="text-xs text-white font-medium truncate">👤 {{ authUser }}</div>
+          </div>
+          <button @click="logout"
+            class="text-xs text-slate-400 hover:text-rose-400 transition shrink-0">
+            退出登录
+          </button>
+        </div>
+        <button @click="openPwdDialog"
+          class="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
+          <span>🔑 修改密码</span>
+          <span class="text-slate-400">修改</span>
+        </button>
         <button @click="toggleDark"
           class="w-full flex items-center justify-between px-3 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-medium text-slate-200 transition">
           <span>{{ isDark ? '🌙 深色模式' : '☀️ 浅色模式' }}</span>
@@ -963,6 +1026,52 @@
         </div>
       </div>
     </div>
+
+    <!-- ==================== 修改密码弹窗 ==================== -->
+    <div v-if="pwdVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="pwdVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">修改密码</h3>
+          <button @click="pwdVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="p-6 space-y-4">
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">原密码</label>
+            <input v-model="pwdForm.oldPassword" type="password" autocomplete="current-password"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">新密码（至少 6 位）</label>
+            <input v-model="pwdForm.newPassword" type="password" autocomplete="new-password"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">确认新密码</label>
+            <input v-model="pwdForm.confirmPassword" type="password" autocomplete="new-password"
+              class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div v-if="pwdError"
+            class="text-xs text-rose-600 dark:text-rose-400 bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-900 rounded-lg px-3 py-2">
+            {{ pwdError }}
+          </div>
+          <p class="text-[11px] text-slate-400 dark:text-slate-500 leading-relaxed">
+            修改成功后，其他已登录的会话将全部失效。
+          </p>
+        </div>
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+          <button @click="pwdVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
+            取消
+          </button>
+          <button @click="savePassword" :disabled="pwdSaving"
+            class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+            {{ pwdSaving ? '保存中...' : '确认修改' }}
+          </button>
+        </div>
+      </div>
+    </div>
+    </template>
   </div>
 
   <script>
@@ -978,6 +1087,124 @@
         const tasks = ref([]);
         const currentRuns = ref([]);
         let pollTimer = null;
+
+        // --- 登录认证（仅门禁控制台页面，业务 API 调用保持不变） ---
+        const authChecked = ref(false);
+        const authed = ref(false);
+        const authInitialized = ref(false);
+        const authUser = ref('');
+        const authBusy = ref(false);
+        const authError = ref('');
+        const authForm = ref({ username: 'admin', password: '', passwordConfirm: '' });
+
+        const checkAuth = async () => {
+          try {
+            const res = await fetch('/api/auth/status');
+            const data = await res.json();
+            authInitialized.value = !!data.initialized;
+            authed.value = !!data.logged_in;
+            authUser.value = data.username || '';
+          } catch (e) {
+            authError.value = '无法连接服务，请稍后重试';
+          } finally {
+            authChecked.value = true;
+            if (authed.value) loadAll();
+          }
+        };
+
+        const submitAuth = async () => {
+          authError.value = '';
+          const f = authForm.value;
+          if (!f.username || !f.password) {
+            authError.value = '请输入用户名和密码';
+            return;
+          }
+          const isSetup = !authInitialized.value;
+          if (isSetup && f.password.length < 6) {
+            authError.value = '密码至少 6 位';
+            return;
+          }
+          if (isSetup && f.password !== f.passwordConfirm) {
+            authError.value = '两次输入的密码不一致';
+            return;
+          }
+          authBusy.value = true;
+          try {
+            const res = await fetch(isSetup ? '/api/auth/setup' : '/api/auth/login', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(isSetup
+                ? { username: f.username, password: f.password, password_confirm: f.passwordConfirm }
+                : { username: f.username, password: f.password }),
+            });
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              authError.value = data.detail || (isSetup ? '初始化失败，请重试' : '用户名或密码错误');
+              return;
+            }
+            const data = await res.json();
+            authUser.value = data.username;
+            authed.value = true;
+            authInitialized.value = true;
+            authForm.value = { username: data.username, password: '', passwordConfirm: '' };
+            loadAll();
+          } catch (e) {
+            authError.value = '网络异常，请稍后重试';
+          } finally {
+            authBusy.value = false;
+          }
+        };
+
+        const logout = async () => {
+          try { await fetch('/api/auth/logout', { method: 'POST' }); } catch (e) { /* 忽略 */ }
+          window.location.reload();
+        };
+
+        // --- 修改密码弹窗 ---
+        const pwdVisible = ref(false);
+        const pwdSaving = ref(false);
+        const pwdError = ref('');
+        const pwdForm = ref({ oldPassword: '', newPassword: '', confirmPassword: '' });
+        const openPwdDialog = () => {
+          pwdForm.value = { oldPassword: '', newPassword: '', confirmPassword: '' };
+          pwdError.value = '';
+          pwdVisible.value = true;
+        };
+        const savePassword = async () => {
+          pwdError.value = '';
+          const f = pwdForm.value;
+          if (!f.oldPassword || !f.newPassword) {
+            pwdError.value = '请填写原密码和新密码';
+            return;
+          }
+          if (f.newPassword.length < 6) {
+            pwdError.value = '新密码至少 6 位';
+            return;
+          }
+          if (f.newPassword !== f.confirmPassword) {
+            pwdError.value = '两次输入的新密码不一致';
+            return;
+          }
+          pwdSaving.value = true;
+          try {
+            const res = await fetch('/api/auth/password', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ old_password: f.oldPassword, new_password: f.newPassword }),
+            });
+            if (!res.ok) {
+              const data = await res.json().catch(() => ({}));
+              pwdError.value = data.detail || '修改失败，请重试';
+              return;
+            }
+            pwdVisible.value = false;
+            alert('密码修改成功，其他登录会话已失效');
+          } catch (e) {
+            pwdError.value = '网络异常，请稍后重试';
+          } finally {
+            pwdSaving.value = false;
+          }
+        };
 
         // --- 连接编辑/删除弹窗状态 ---
         const editVisible = ref(false);
@@ -1642,11 +1869,14 @@
 
         onMounted(() => {
           applyTheme();
-          loadAll();
+          checkAuth();
         });
 
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
+          authChecked, authed, authInitialized, authUser, authBusy, authError, authForm,
+          submitAuth, logout,
+          pwdVisible, pwdSaving, pwdError, pwdForm, openPwdDialog, savePassword,
           connections, tasks, currentTask, currentRuns,
           sourceConns, targetConns, connRows, expandedConns, isConnExpanded, toggleConn,
           toggleConnEnabled,

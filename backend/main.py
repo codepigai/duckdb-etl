@@ -1,11 +1,11 @@
 import json
-from fastapi import FastAPI, BackgroundTasks, HTTPException, Request
-from fastapi.responses import FileResponse, Response
+from fastapi import FastAPI, BackgroundTasks, Cookie, HTTPException, Request, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
 from backend.engine import run_task
-import time, duckdb
+import hashlib, hmac, secrets, time, duckdb
 from backend.engine import render_env
 import re
 from dotenv import set_key, unset_key, load_dotenv
@@ -141,6 +141,171 @@ def on_startup():
 @app.get("/")
 def index():
     return FileResponse("backend/static/index.html")
+
+# --- 登录认证 API（仅保护 Web 控制台页面，业务 API 保持无鉴权供外部调度平台调用） ---
+AUTH_COOKIE = "duckdb_engine_session"
+SESSION_TTL = 7 * 24 * 3600      # 会话有效期 7 天
+PBKDF2_ITERATIONS = 120_000
+MIN_PWD_LEN = 6
+
+
+def hash_password(password: str) -> str:
+    salt = secrets.token_hex(16)
+    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS)
+    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest.hex()}"
+
+
+def verify_password(password: str, stored: str) -> bool:
+    try:
+        algo, iters, salt, digest = stored.split("$")
+        if algo != "pbkdf2_sha256":
+            return False
+        calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iters))
+        return hmac.compare_digest(calc.hex(), digest)
+    except Exception:
+        return False
+
+
+def create_session() -> str:
+    """创建登录会话，返回明文令牌（仅通过 HttpOnly Cookie 下发，库里只存哈希）"""
+    token = secrets.token_urlsafe(32)
+    now = int(time.time())
+    db = get_db()
+    db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
+    db.execute("INSERT INTO auth_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
+               (hashlib.sha256(token.encode("utf-8")).hexdigest(), now, now + SESSION_TTL))
+    db.commit()
+    db.close()
+    return token
+
+
+def session_user(token: str) -> str | None:
+    """校验会话令牌，有效返回登录用户名，无效/过期返回 None"""
+    if not token:
+        return None
+    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
+    db = get_db()
+    row = db.execute("SELECT expires_at FROM auth_sessions WHERE token_hash = ?", (token_hash,)).fetchone()
+    if not row or row["expires_at"] <= int(time.time()):
+        db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
+        db.commit()
+        db.close()
+        return None
+    admin = db.execute("SELECT username FROM admin_user WHERE id = 1").fetchone()
+    db.close()
+    return admin["username"] if admin else None
+
+
+def set_session_cookie(response: Response, token: str):
+    response.set_cookie(AUTH_COOKIE, token, max_age=SESSION_TTL, httponly=True,
+                        samesite="lax", path="/")
+
+
+class SetupReq(BaseModel):
+    username: str = "admin"
+    password: str
+    password_confirm: str = ""
+
+
+class LoginReq(BaseModel):
+    username: str
+    password: str
+
+
+class ChangePwdReq(BaseModel):
+    old_password: str
+    new_password: str
+
+
+@app.get("/api/auth/status")
+def auth_status(session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """登录状态（前端启动时调用）：是否已初始化管理员、当前是否已登录"""
+    db = get_db()
+    admin = db.execute("SELECT username FROM admin_user WHERE id = 1").fetchone()
+    db.close()
+    user = session_user(session)
+    return {
+        "initialized": admin is not None,
+        "logged_in": user is not None,
+        "username": user or (admin["username"] if admin else ""),
+    }
+
+
+@app.post("/api/auth/setup")
+def auth_setup(req: SetupReq, response: Response):
+    """首次登录初始化唯一管理员账号，并直接建立会话"""
+    db = get_db()
+    if db.execute("SELECT id FROM admin_user WHERE id = 1").fetchone():
+        db.close()
+        raise HTTPException(status_code=409, detail="管理员账号已初始化，请直接登录")
+    username = (req.username or "").strip()
+    if not username:
+        db.close()
+        raise HTTPException(status_code=400, detail="用户名不能为空")
+    if len(req.password) < MIN_PWD_LEN:
+        db.close()
+        raise HTTPException(status_code=400, detail=f"密码至少 {MIN_PWD_LEN} 位")
+    if req.password != req.password_confirm:
+        db.close()
+        raise HTTPException(status_code=400, detail="两次输入的密码不一致")
+    now = time.strftime("%Y-%m-%d %H:%M:%S")
+    db.execute("INSERT INTO admin_user (id, username, password_hash, created_at, updated_at) VALUES (1, ?, ?, ?, ?)",
+               (username, hash_password(req.password), now, now))
+    db.commit()
+    db.close()
+    set_session_cookie(response, create_session())
+    return {"username": username}
+
+
+@app.post("/api/auth/login")
+def auth_login(req: LoginReq, response: Response):
+    """管理员登录，成功后下发会话 Cookie"""
+    db = get_db()
+    admin = db.execute("SELECT username, password_hash FROM admin_user WHERE id = 1").fetchone()
+    db.close()
+    ok = (admin is not None
+          and hmac.compare_digest(req.username.strip(), admin["username"])
+          and verify_password(req.password, admin["password_hash"]))
+    if not ok:
+        time.sleep(0.5)  # 简单防暴力破解
+        raise HTTPException(status_code=401, detail="用户名或密码错误")
+    set_session_cookie(response, create_session())
+    return {"username": admin["username"]}
+
+
+@app.post("/api/auth/logout")
+def auth_logout(response: Response, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """退出登录，删除会话并清 Cookie"""
+    if session:
+        db = get_db()
+        db.execute("DELETE FROM auth_sessions WHERE token_hash = ?",
+                   (hashlib.sha256(session.encode("utf-8")).hexdigest(),))
+        db.commit()
+        db.close()
+    response.delete_cookie(AUTH_COOKIE, path="/")
+    return {"ok": True}
+
+
+@app.post("/api/auth/password")
+def auth_change_password(req: ChangePwdReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """修改管理员密码（需验证原密码），修改后其他会话全部失效"""
+    if not session_user(session):
+        raise HTTPException(status_code=401, detail="未登录")
+    if len(req.new_password) < MIN_PWD_LEN:
+        raise HTTPException(status_code=400, detail=f"新密码至少 {MIN_PWD_LEN} 位")
+    db = get_db()
+    admin = db.execute("SELECT password_hash FROM admin_user WHERE id = 1").fetchone()
+    if not admin or not verify_password(req.old_password, admin["password_hash"]):
+        db.close()
+        raise HTTPException(status_code=400, detail="原密码不正确")
+    db.execute("UPDATE admin_user SET password_hash = ?, updated_at = ? WHERE id = 1",
+               (hash_password(req.new_password), time.strftime("%Y-%m-%d %H:%M:%S")))
+    # 保留当前会话，其余会话作废
+    cur_hash = hashlib.sha256(session.encode("utf-8")).hexdigest()
+    db.execute("DELETE FROM auth_sessions WHERE token_hash != ?", (cur_hash,))
+    db.commit()
+    db.close()
+    return {"ok": True}
 
 # --- 连接管理 API ---
 @app.get("/api/connections")

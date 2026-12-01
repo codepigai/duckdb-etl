@@ -75,6 +75,22 @@ def init_db():
         status TEXT NOT NULL,
         error_msg TEXT DEFAULT ''
     );
+
+    -- 6. 管理员账号（唯一一行，首次登录时初始化）
+    CREATE TABLE IF NOT EXISTS admin_user (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        username TEXT NOT NULL,
+        password_hash TEXT NOT NULL,   -- pbkdf2_sha256$迭代次数$salt$hash
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    -- 7. 登录会话（Web 控制台使用，不影响业务 API）
+    CREATE TABLE IF NOT EXISTS auth_sessions (
+        token_hash TEXT PRIMARY KEY,   -- 会话令牌的 SHA-256（不存明文）
+        created_at INTEGER NOT NULL,
+        expires_at INTEGER NOT NULL
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
