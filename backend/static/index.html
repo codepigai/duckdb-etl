@@ -274,10 +274,16 @@
               历史同步日志 ({{ currentRuns.length }})
             </button>
           </div>
-          <button v-if="taskTab === 'streams'" @click="openAddTable"
-            class="mb-2 px-3.5 py-1.5 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg shadow-sm transition">
-            ＋ 新增表
-          </button>
+          <div class="flex items-center gap-2">
+            <button v-if="taskTab === 'history' && currentRuns.length" @click="clearRunHistory"
+              class="mb-2 px-3.5 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-xs font-medium rounded-lg shadow-sm transition">
+              🗑 清空历史
+            </button>
+            <button v-if="taskTab === 'streams'" @click="openAddTable"
+              class="mb-2 px-3.5 py-1.5 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg shadow-sm transition">
+              ＋ 新增表
+            </button>
+          </div>
         </div>
 
         <!-- Tab 1: 多表配置 -->
@@ -382,6 +388,10 @@
                   <div class="font-medium text-slate-900 dark:text-white">{{ (run.total_rows || 0).toLocaleString() }} 行</div>
                   <div class="text-xs text-slate-400">耗时 {{ run.duration }}s</div>
                 </div>
+                <button @click.stop="deleteRun(run)" :disabled="run.status === 'RUNNING'"
+                  class="px-2.5 py-1 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 disabled:opacity-40 rounded-md text-xs font-medium transition">
+                  删除
+                </button>
                 <span class="text-slate-400 text-xs">{{ run.expanded ? '▲ 收起' : '▼ 详情' }}</span>
               </div>
             </div>
@@ -1292,6 +1302,27 @@
         };
 
         const currentTask = computed(() => tasks.value.find(t => t.id === selectedTaskId.value));
+
+        // --- 同步历史删除 ---
+        const deleteRun = async (run) => {
+          if (!confirm(`确认删除批次 #${run.id} 的同步历史？`)) return;
+          const res = await fetch(`/api/tasks/${currentTask.value.id}/runs/${run.id}`, { method: 'DELETE' });
+          if (!res.ok) {
+            alert('删除失败: ' + await errText(res));
+            return;
+          }
+          await loadRuns(currentTask.value.id);
+        };
+
+        const clearRunHistory = async () => {
+          if (!confirm('确认清空该任务的全部同步历史？（正在执行中的批次会保留）')) return;
+          const res = await fetch(`/api/tasks/${currentTask.value.id}/runs`, { method: 'DELETE' });
+          if (!res.ok) {
+            alert('清空失败: ' + await errText(res));
+            return;
+          }
+          await loadRuns(currentTask.value.id);
+        };
         const getConnName = (id) => connections.value.find(c => c.id === id)?.name || `#${id}`;
 
         const statusBadge = (s) => ({
@@ -1892,7 +1923,7 @@
           ensureColumns, togglePk, removePk, pickCursor, clearCursor, isColChecked, toggleCol, selectMatchedCols,
           onSourceChange, pickTable, syncDstFromPrefix,
           openCreateTask, openAddTable, openEditTable, saveCfg,
-          loadAll, loadTasks, loadConnections, loadRuns,
+          loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           getConnName, statusBadge, statusText, openTask,
           toggleTable, testConnection, triggerSync, copyCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn

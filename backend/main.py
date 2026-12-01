@@ -385,6 +385,39 @@ def list_runs(task_id: int, limit: int = 20):
     db.close()
     return runs
 
+
+@app.delete("/api/tasks/{task_id}/runs/{run_id}")
+def delete_run(task_id: int, run_id: int):
+    """删除单条同步历史（含单表明细），便于开发阶段清理测试日志"""
+    db = get_db()
+    row = db.execute("SELECT status FROM task_runs WHERE id = ? AND task_id = ?", (run_id, task_id)).fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="同步历史不存在")
+    if row["status"] == "RUNNING":
+        db.close()
+        raise HTTPException(status_code=409, detail="该批次正在执行中，无法删除")
+    db.execute("DELETE FROM task_run_details WHERE run_id = ?", (run_id,))
+    db.execute("DELETE FROM task_runs WHERE id = ?", (run_id,))
+    db.commit()
+    db.close()
+    return {"ok": True, "deleted": 1}
+
+
+@app.delete("/api/tasks/{task_id}/runs")
+def clear_runs(task_id: int):
+    """清空任务的全部同步历史（正在执行中的批次保留）"""
+    db = get_db()
+    rows = db.execute("SELECT id FROM task_runs WHERE task_id = ? AND status != 'RUNNING'", (task_id,)).fetchall()
+    ids = [r["id"] for r in rows]
+    if ids:
+        marks = ",".join("?" * len(ids))
+        db.execute(f"DELETE FROM task_run_details WHERE run_id IN ({marks})", ids)
+        db.execute(f"DELETE FROM task_runs WHERE id IN ({marks})", ids)
+    db.commit()
+    db.close()
+    return {"ok": True, "deleted": len(ids)}
+
 class CreateConnReq(BaseModel):
     name: str
     role: str            # 'source' | 'target'

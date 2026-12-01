@@ -134,4 +134,5 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 | `[vendor]` | 更新或修改依赖的第三方库或模块 |
 
 - 提交信息格式：`[前缀] 主题描述`，正文分模块写清改动点（中文）
-- 远程：`Duckdb-ETL`（Gitea http://192.168.152.171:3000/BigData/Duckdb-ETL.git），开发完成后推送
+- 远程：`Duckdb-ETL`（Gitea http://192.168.152.171:3000/BigData/Duckdb-ETL.git）
+- ⚠ **不要自动 git commit / push**：一次开发内容可能不止一处，只有用户明确提出提交时才执行提交与推送
