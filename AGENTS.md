@@ -58,6 +58,7 @@
 - `tasks`：任务（name、description、source_id、target_id、last_status、last_run_at）
 - `task_tables`：表配置（src/dst_table、mode、pk_cols JSON、cursor_col、lookback_minutes、columns JSON、description、enabled）
 - `task_runs` / `task_run_details`：运行批次与单表明细（含日志、水位线、行数、耗时、错误）
+- `admin_user` / `auth_sessions`：登录认证（唯一管理员 PBKDF2 哈希、会话令牌哈希），见 API 一览"登录认证"
 
 ## 7. API 一览
 
@@ -68,6 +69,8 @@ PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
 POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
+**登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
+POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **通用**：任意接口带 `?pretty=true` → JSON 缩进格式化输出（调度平台日志可读），默认紧凑
 
 > 注意：暂无 DELETE tasks / task-tables 接口（表配置可用 enabled 开关停用）；如需要可补。
@@ -80,6 +83,8 @@ POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/
   新增表 / 编辑表（模式/主键/游标/回溯/字段/描述）、新建任务全流程（源库→源表搜索→同步规则→目标库→表名前缀）、
   字段选择器搜索式懒加载（同步字段默认"全部字段"态）
 - **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史、逐表结果返回、`?pretty` 格式化
+- **登录**：默认需登录才能进控制台，唯一管理员账号密码在首次登录时设置（≥6 位，PBKDF2 加盐存储），
+  支持登出与修改密码（改密后其他会话失效）；仅门禁页面，业务 API 保持无鉴权供调度平台调用
 
 ## 9. 已知技术债 / 待办
 
