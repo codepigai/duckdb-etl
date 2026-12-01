@@ -6,8 +6,23 @@ import duckdb
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 from backend.models import get_db
+from backend.mssql_ddl import (
+    ddl_connect,
+    ensure_indexes,
+    normalize_index_key_columns,
+    resolve_pk_cols,
+    drop_table_clean,
+    reorganize_cci,
+    mssql_table_exists,
+    index_exists,
+    cci_name,
+)
 
 ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
+
+
+def _log(logs: list, msg: str, level: str = "INFO"):
+    logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] {level}  {msg}")
 
 def render_env(text: str) -> str:
     load_dotenv(override=True)
@@ -53,7 +68,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cur = db.execute(
-        "INSERT INTO task_runs (task_id, trigger_by, status, started_at) VALUES (?, ?, 'RUNNING', ?)",
+        "INSERT INTO task_runs (task_id, kind, trigger_by, status, started_at) VALUES (?, 'SYNC', ?, 'RUNNING', ?)",
         (task_id, trigger_by, now_str),
     )
     run_id = cur.lastrowid
@@ -67,6 +82,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
     tables_result = []   # 逐表执行结果（返回给调用方）
 
     con = duckdb.connect()
+    ddl_con = None   # SQL Server DDL 直连（建索引 / 干净删表），仅 mssql 目标库
     try:
         # 1. 挂载源库
         src_dsn = render_env(src_conn["dsn"])
@@ -81,11 +97,14 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         if dst_conn["type"] == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
             con.execute(f"ATTACH '{dst_dsn}' AS dst (TYPE mssql);")
+            ddl_con = ddl_connect(dst_dsn)
         elif dst_conn["type"] == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
             con.execute(f"ATTACH '{dst_dsn}' AS dst (TYPE POSTGRES);")
 
         logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] INFO  源库与目标库挂载成功")
+        if ddl_con:
+            logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] INFO  SQL Server DDL 通道就绪（索引维护 / 干净删表）")
 
         # 3. 逐表同步
         for tbl in tables:
@@ -95,7 +114,10 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
             full_dst = f"dst.{dst_schema}.{dst_t}"
             full_stg = f"dst.{dst_schema}.stg_{dst_t}"
             cols = json.loads(tbl["columns"])
+            pk_list = json.loads(tbl["pk_cols"])
             cols_str = ", ".join(cols)
+            create_cci = bool(tbl["create_cci"])
+            create_pk_idx = bool(tbl["create_pk_index"])
             # 附带审计字段的写入列
             sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             dst_cols_with_audit = f"{cols_str}, duckengine_createtime, duckengine_updatetime"
@@ -108,20 +130,47 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                 exists = table_exists(con, full_dst)
 
                 if not exists:
-                    # 首次新建表：自动带上 duckengine_createtime & duckengine_updatetime
-                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql};")
-                    rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
-                    tag = f"INIT-{mode.upper()}"
-                elif mode == "full":
-                    con.execute("BEGIN TRANSACTION;")
-                    con.execute(f"TRUNCATE TABLE {full_dst};")
+                    # 首次同步（full/incremental 相同）：① 建表 → ② 键列归一化（空表秒级）→ ③ 写入初始全量 → ④ 建索引
+                    init_tag = f"INIT-{mode.upper()}"
+                    step_log = lambda lv, msg: _log(logs, f"[{init_tag}] {msg}", lv)  # noqa: E731
+                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql} WHERE 1 = 0;")
+                    _log(logs, f"[{init_tag}] 建表 {full_dst}（含审计字段 duckengine_createtime / duckengine_updatetime）")
+                    if ddl_con and create_pk_idx:
+                        normalize_index_key_columns(ddl_con, dst_schema, dst_t,
+                                                    resolve_pk_cols(cols, pk_list), log=step_log)
                     con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
-                    con.execute("COMMIT;")
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
+                    _log(logs, f"[{init_tag}] 写入初始全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
+                    if ddl_con:
+                        ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
+                                       log=step_log)
+                    tag = init_tag
+                elif mode == "full":
+                    if ddl_con:
+                        # SQL Server：干净删表重建，连同索引一起删除，数据页回收不留残留
+                        step_log = lambda lv, msg: _log(logs, f"[FULL] {msg}", lv)  # noqa: E731
+                        drop_table_clean(ddl_con, dst_schema, dst_t)
+                        _log(logs, f"[FULL] DROP TABLE {full_dst}（含索引，数据页已回收）")
+                        con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql} WHERE 1 = 0;")
+                        _log(logs, f"[FULL] 建表 {full_dst}（含审计字段）")
+                        if create_pk_idx:
+                            normalize_index_key_columns(ddl_con, dst_schema, dst_t,
+                                                        resolve_pk_cols(cols, pk_list), log=step_log)
+                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
+                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
+                        _log(logs, f"[FULL] 写入全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
+                        ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
+                                       log=step_log)
+                    else:
+                        # PG 目标库保持原有 TRUNCATE + INSERT 流程（后续再优化）
+                        con.execute("BEGIN TRANSACTION;")
+                        con.execute(f"TRUNCATE TABLE {full_dst};")
+                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
+                        con.execute("COMMIT;")
+                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     tag = "FULL"
                 else:
                     # 增量同步：保留已有记录的 duckengine_createtime，仅刷新 duckengine_updatetime
-                    pk_list = json.loads(tbl["pk_cols"])
                     pk_str = ", ".join(pk_list)
                     cursor_col = tbl["cursor_col"]
                     lookback = tbl["lookback_minutes"]
@@ -141,6 +190,11 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
                     tag = "INCR"
+
+                    # 幂等索引检查：缺失自动补建（覆盖存量表迁移场景）
+                    if ddl_con:
+                        ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
+                                       log=lambda lv, msg: _log(logs, f"[INCR] {msg}", lv))
 
                     if rows_cnt > 0:
                         join_cond = " AND ".join([f"t.{k} = s.{k}" for k in pk_list])
@@ -226,6 +280,11 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] FATAL 任务初始化失败: {e}")
     finally:
         con.close()
+        if ddl_con:
+            try:
+                ddl_con.close()
+            except Exception:
+                pass
 
     total_dur = round(time.time() - start_total, 2)
     final_status = "SUCCESS" if failed_cnt == 0 else ("FAILED" if failed_cnt == len(tables) else "PARTIAL_FAILED")
@@ -244,6 +303,122 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         "run_id": run_id,
         "status": final_status,
         "total_rows": total_rows,
+        "duration": total_dur,
+        "tables": tables_result,
+    }
+
+
+def run_reorg(task_id: int, trigger_by: str = "API", table_id: int = None) -> dict:
+    """CCI 索引重组子任务（仅 SQL Server 目标库）。
+
+    对启用 CCI 的同步表逐个执行 ALTER INDEX cci_xxx ON schema.t REORGANIZE，
+    合并增量 DELETE 产生的 delta store / 删除标记碎片。
+    独立运行批次：task_runs.kind = 'REORG'，可单独调用、单独看日志。
+    """
+    db = get_db()
+    task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if not task:
+        db.close()
+        raise ValueError(f"任务 ID={task_id} 不存在")
+    dst_conn = db.execute("SELECT * FROM connections WHERE id = ?", (task["target_id"],)).fetchone()
+    if dst_conn["type"] != "mssql":
+        db.close()
+        raise ValueError("CCI 索引重组仅支持 SQL Server 目标库")
+
+    sql = "SELECT * FROM task_tables WHERE task_id = ? AND enabled = 1 AND create_cci = 1"
+    params = [task_id]
+    if table_id:
+        sql += " AND id = ?"
+        params.append(table_id)
+    tables = db.execute(sql, params).fetchall()
+
+    now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    cur = db.execute(
+        "INSERT INTO task_runs (task_id, kind, trigger_by, status, started_at) VALUES (?, 'REORG', ?, 'RUNNING', ?)",
+        (task_id, trigger_by, now_str),
+    )
+    run_id = cur.lastrowid
+    db.commit()
+
+    logs = [f"[{now_str}] INFO  开始执行 CCI 索引重组子任务 #{task_id} ({task['name']})，触发方式: {trigger_by}"]
+    start_total = time.time()
+    failed_cnt = 0
+    tables_result = []
+
+    if not tables:
+        _log(logs, "本任务没有启用 CCI 的同步表，无须重组")
+    else:
+        dst_schema = render_env(dst_conn["schema_name"])
+        conn = None
+        try:
+            conn = ddl_connect(render_env(dst_conn["dsn"]))
+            for tbl in tables:
+                t_start = time.time()
+                dst_t = tbl["dst_table"]
+                full_dst = f"{dst_schema}.{dst_t}"
+                cci = cci_name(dst_t)
+                status = "SUCCESS"
+                err = ""
+                try:
+                    if not mssql_table_exists(conn, dst_schema, dst_t):
+                        status = "SKIPPED"
+                        _log(logs, f"跳过 {full_dst}：目标表不存在", "WARN")
+                    elif not index_exists(conn, dst_schema, dst_t, cci):
+                        status = "SKIPPED"
+                        _log(logs, f"跳过 {full_dst}：不存在 CCI 索引 {cci}（下次同步会自动补建）", "WARN")
+                    else:
+                        reorganize_cci(conn, dst_schema, dst_t, cci)
+                        t_dur = round(time.time() - t_start, 2)
+                        _log(logs, f"[REORG] ALTER INDEX {cci} ON {full_dst} REORGANIZE ({t_dur}s)")
+                except Exception as e:
+                    status = "FAILED"
+                    err = str(e)
+                    failed_cnt += 1
+                    _log(logs, f"{full_dst} CCI 重组失败: {err}", "ERROR")
+
+                t_dur = round(time.time() - t_start, 2)
+                db.execute(
+                    "INSERT INTO task_run_details (run_id, table_name, mode, watermark, rows_count, duration, status, error_msg) VALUES (?, ?, 'REORG', '', 0, ?, ?, ?)",
+                    (run_id, full_dst, t_dur, status, err),
+                )
+                db.commit()
+                tables_result.append({
+                    "src_table": tbl["src_table"],
+                    "dst_table": dst_t,
+                    "mode": "REORG",
+                    "rows_count": 0,
+                    "duration": t_dur,
+                    "watermark": "",
+                    "status": status,
+                    "error": err,
+                })
+        except Exception as e:
+            failed_cnt = len(tables) or 1
+            _log(logs, f"重组子任务初始化失败: {e}", "FATAL")
+        finally:
+            if conn:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+
+    total_dur = round(time.time() - start_total, 2)
+    final_status = "SUCCESS" if failed_cnt == 0 else ("FAILED" if failed_cnt == len(tables) else "PARTIAL_FAILED")
+    fin_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    _log(logs, f"重组子任务结束，状态: {final_status}，总耗时: {total_dur}s")
+
+    db.execute(
+        "UPDATE task_runs SET status=?, finished_at=?, duration=?, total_rows=?, logs=? WHERE id=?",
+        (final_status, fin_str, total_dur, 0, "\n".join(logs), run_id),
+    )
+    db.commit()
+    db.close()
+
+    return {
+        "run_id": run_id,
+        "kind": "REORG",
+        "status": final_status,
+        "total_rows": 0,
         "duration": total_dur,
         "tables": tables_result,
     }

@@ -35,11 +35,14 @@
 
 1. DuckDB `ATTACH` 源库（只读）与目标库，全部在内存联邦查询
 2. 目标表自动建表，附审计字段 `duckengine_createtime` / `duckengine_updatetime`
-3. **full** 模式：事务内 TRUNCATE + INSERT
+3. **full** 模式：mssql 目标库为 DROP 干净删表 → 重建 → 写全量 → 建索引；PG 仍是事务内 TRUNCATE + INSERT
 4. **incremental** 模式：目标表 `MAX(cursor_col)` 水位线 − 回溯分钟 → 抽增量到临时表 →
    写目标库 `stg_` 中转表 → 事务内 DELETE + INSERT（Upsert，保留原 createtime）
-5. 每次运行写 `task_runs`（批次）+ `task_run_details`（单表明细）
-6. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
+5. 首次建表（两种模式相同）：建表 → 写初始全量 → 建索引，逐步日志
+6. mssql 目标库每次同步幂等检查索引并补建（含键列 nvarchar(max) → NVARCHAR(450) 归一化），
+   DDL 经 pymssql 直连执行（backend/mssql_ddl.py），DML 仍走 DuckDB 联邦
+7. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
+8. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
    其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`
 
 ## 5. 环境与注意事项（重要）
@@ -68,6 +71,7 @@ PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
 **元数据发现**：GET `/api/connections/{id}/tables`、GET `/api/connections/{id}/columns?table=`
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
 POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
+**CCI 重组子任务**：POST `/api/tasks/{id}/reorg?wait=true&table_id=`（仅 mssql 目标库；独立 kind='REORG' 批次与日志）
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
@@ -82,7 +86,14 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 - **同步任务**：列表 Task ID 列、名称/描述内联编辑、表描述列、同步字段行内折叠（2 个 + 展开）、
   新增表 / 编辑表（模式/主键/游标/回溯/字段/描述）、新建任务全流程（源库→源表搜索→同步规则→目标库→表名前缀）、
   字段选择器搜索式懒加载（同步字段默认"全部字段"态）
-- **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史、逐表结果返回、`?pretty` 格式化
+- **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史（kind 徽标区分同步/重组）、逐表结果返回、`?pretty` 格式化
+- **SQL Server 索引策略（2026-12 新增，仅 mssql 目标库）**：
+  表配置可选「聚集列存储索引 CCI」+「主键唯一非聚集索引 IX」（默认全开，PG 目标库自动隐藏/忽略）；
+  首次同步顺序 建表 → 写初始全量 → 建索引（逐步日志）；全量同步 DROP 干净删表重建（页回收不留残留）；
+  每次同步幂等检查并补建缺失索引（存量表迁移）；建 IX 前自动把 nvarchar(max) 键列归一化为 NVARCHAR(450)。
+  索引命名 `cci_{dst_table}` / `ix_{dst_table}_{pk用_连接}`，DDL 走 pymssql 直连（backend/mssql_ddl.py）。
+- **CCI 重组子任务**：`POST /api/tasks/{id}/reorg`（`?wait=true&table_id=`），task_runs.kind='REORG' 独立批次与日志，
+  界面"维护子任务"Tab 单独触发/复制调度命令/看记录；定期重组由 Rust 调度平台按周期调用
 - **登录**：默认需登录才能进控制台，唯一管理员账号密码在首次登录时设置（≥6 位，PBKDF2 加盐存储），
   支持登出与修改密码（改密后其他会话失效）；仅门禁页面，业务 API 保持无鉴权供调度平台调用
 

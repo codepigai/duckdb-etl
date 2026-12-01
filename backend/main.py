@@ -4,7 +4,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
-from backend.engine import run_task
+from backend.engine import run_task, run_reorg
 import hashlib, hmac, secrets, time, duckdb
 from backend.engine import render_env
 import re
@@ -342,6 +342,8 @@ def list_tasks():
                 "pk": json.loads(x["pk_cols"]),
                 "columns": json.loads(x["columns"]),
                 "enabled": bool(x["enabled"]),
+                "create_cci": bool(x["create_cci"]),
+                "create_pk_index": bool(x["create_pk_index"]),
             }
             for x in tbls
         ]
@@ -368,6 +370,36 @@ def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = F
         # 异步模式：给 Web 页面点击“立即同步”用
         background_tasks.add_task(run_task, task_id, trigger_by="MANUAL")
         return {"message": f"Task #{task_id} started in background"}
+
+
+# --- CCI 索引重组子任务（仅 SQL Server 目标库，可单独调用 / 单独看日志） ---
+@app.post("/api/tasks/{task_id}/reorg")
+def trigger_reorg(task_id: int, background_tasks: BackgroundTasks,
+                  wait: bool = False, trigger: str = "API", table_id: int | None = None):
+    db = get_db()
+    row = db.execute(
+        "SELECT c.type AS target_type FROM tasks t JOIN connections c ON c.id = t.target_id WHERE t.id = ?",
+        (task_id,),
+    ).fetchone()
+    db.close()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
+    if row["target_type"] != "mssql":
+        raise HTTPException(status_code=400, detail="CCI 索引重组仅支持 SQL Server 目标库")
+
+    if wait:
+        # 阻塞模式：给 Rust 调度平台用
+        try:
+            res = run_reorg(task_id, trigger_by=trigger, table_id=table_id)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=str(e))
+        if res["status"] != "SUCCESS":
+            raise HTTPException(status_code=500, detail=res)
+        return res
+    else:
+        # 异步模式：给 Web 页面“执行重组”按钮用
+        background_tasks.add_task(run_reorg, task_id, trigger_by="MANUAL", table_id=table_id)
+        return {"message": f"Task #{task_id} CCI reorg started in background"}
 
 # --- 历史日志查询 API ---
 @app.get("/api/tasks/{task_id}/runs")
@@ -717,6 +749,8 @@ class TableConfigReq(BaseModel):
     lookback_minutes: int = 10
     columns: list[str] = []
     description: str = ""
+    create_cci: bool = True        # SQL Server: 建聚集列存储索引（PG 目标库忽略）
+    create_pk_index: bool = True   # SQL Server: 建主键唯一非聚集索引（PG 目标库忽略）
 
 
 def validate_table_cfg(req: TableConfigReq):
@@ -793,11 +827,13 @@ def add_task_table(task_id: int, req: TableConfigReq):
         raise HTTPException(status_code=400, detail="该源表/目标表配置已存在于本任务中")
     cur = db.execute(
         """INSERT INTO task_tables
-           (task_id, src_table, dst_table, mode, pk_cols, cursor_col, lookback_minutes, columns, description, enabled)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+           (task_id, src_table, dst_table, mode, pk_cols, cursor_col, lookback_minutes, columns, description,
+            create_cci, create_pk_index, enabled)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (task_id, req.src_table.strip(), req.dst_table.strip(), req.mode,
          json.dumps(req.pk), req.cursor_col.strip(), req.lookback_minutes,
-         json.dumps(req.columns), req.description.strip()),
+         json.dumps(req.columns), req.description.strip(),
+         1 if req.create_cci else 0, 1 if req.create_pk_index else 0),
     )
     new_id = cur.lastrowid
     db.commit()
@@ -812,11 +848,13 @@ def update_task_table(table_id: int, req: TableConfigReq):
     cur = db.execute(
         """UPDATE task_tables
            SET src_table = ?, dst_table = ?, mode = ?, pk_cols = ?, cursor_col = ?,
-               lookback_minutes = ?, columns = ?, description = ?
+               lookback_minutes = ?, columns = ?, description = ?,
+               create_cci = ?, create_pk_index = ?
            WHERE id = ?""",
         (req.src_table.strip(), req.dst_table.strip(), req.mode, json.dumps(req.pk),
          req.cursor_col.strip(), req.lookback_minutes, json.dumps(req.columns),
-         req.description.strip(), table_id),
+         req.description.strip(),
+         1 if req.create_cci else 0, 1 if req.create_pk_index else 0, table_id),
     )
     db.commit()
     db.close()

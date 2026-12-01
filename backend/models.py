@@ -47,13 +47,16 @@ def init_db():
         lookback_minutes INTEGER DEFAULT 10,
         columns TEXT NOT NULL,       -- JSON 数组，如 '["id","amount","updated_at"]'
         description TEXT DEFAULT '', -- 表的中文描述
-        enabled INTEGER DEFAULT 1
+        enabled INTEGER DEFAULT 1,
+        create_cci INTEGER DEFAULT 1,       -- SQL Server: 建聚集列存储索引 cci_{dst_table}
+        create_pk_index INTEGER DEFAULT 1   -- SQL Server: 建主键唯一非聚集索引 ix_{dst_table}_id
     );
 
     -- 4. 任务执行批次记录
     CREATE TABLE IF NOT EXISTS task_runs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         task_id INTEGER NOT NULL,
+        kind TEXT DEFAULT 'SYNC',    -- 'SYNC' 同步 | 'REORG' CCI 索引重组子任务
         trigger_by TEXT NOT NULL,    -- 'API' | 'MANUAL'
         status TEXT NOT NULL,        -- 'RUNNING' | 'SUCCESS' | 'PARTIAL_FAILED' | 'FAILED'
         started_at TEXT NOT NULL,
@@ -97,6 +100,9 @@ def init_db():
         "ALTER TABLE connections ADD COLUMN env_prefix TEXT DEFAULT ''",
         "ALTER TABLE task_tables ADD COLUMN description TEXT DEFAULT ''",
         "ALTER TABLE tasks ADD COLUMN description TEXT DEFAULT ''",
+        "ALTER TABLE task_tables ADD COLUMN create_cci INTEGER DEFAULT 1",
+        "ALTER TABLE task_tables ADD COLUMN create_pk_index INTEGER DEFAULT 1",
+        "ALTER TABLE task_runs ADD COLUMN kind TEXT DEFAULT 'SYNC'",
     ):
         try:
             cur.execute(ddl)
