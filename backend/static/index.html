@@ -89,6 +89,11 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🔌</span> 连接管理 (Connections)
         </button>
+        <button @click="activeMenu = 'engine'; loadEngineInfo()"
+          :class="activeMenu === 'engine' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>⚙️</span> 引擎管理 (Engine)
+        </button>
       </nav>
 
       <!-- 底部用户信息 / 深色模式切换 -->
@@ -648,6 +653,122 @@
               </div>
             </div>
           </template>
+        </div>
+      </div>
+
+      <!-- ==================== 视图 4：引擎管理 ==================== -->
+      <div v-if="activeMenu === 'engine'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6 flex items-center justify-between">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">引擎管理</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">DuckDB 内核、数据库扩展与 Python 依赖的版本信息</p>
+          </div>
+          <button @click="loadEngineInfo"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-sm font-medium rounded-lg shadow-sm transition">
+            ↻ 刷新
+          </button>
+        </div>
+
+        <template v-if="engineInfo">
+          <!-- 顶部概览卡片 -->
+          <div class="grid grid-cols-3 gap-4 mb-6">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400 mb-1">DuckDB 内核</div>
+              <div class="text-2xl font-bold text-slate-900 dark:text-white font-mono">v{{ engineInfo.duckdb_version }}</div>
+              <div class="text-xs text-slate-400 mt-1">查询引擎核心版本</div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400 mb-1">Python 运行时</div>
+              <div class="text-2xl font-bold text-slate-900 dark:text-white font-mono">v{{ engineInfo.python_version }}</div>
+              <div class="text-xs text-slate-400 mt-1">{{ engineInfo.os }}</div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400 mb-1">数据库扩展</div>
+              <div class="text-2xl font-bold text-slate-900 dark:text-white font-mono">{{ engineInfo.extensions.length }} 个</div>
+              <div class="text-xs text-slate-400 mt-1">含静态内置与仓库安装</div>
+            </div>
+          </div>
+
+          <!-- 扩展 / 依赖 两栏 -->
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-6">
+            <!-- 数据库扩展 -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                <span class="text-lg">🧩</span>
+                <h3 class="font-semibold text-slate-900 dark:text-white text-sm">数据库扩展</h3>
+                <span class="text-xs text-slate-400">DuckDB Extensions</span>
+              </div>
+              <table class="w-full text-left text-sm">
+                <thead>
+                  <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 uppercase">
+                    <th class="py-2.5 px-5">扩展名</th>
+                    <th class="py-2.5 px-3">版本</th>
+                    <th class="py-2.5 px-5 text-right">安装方式</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tr v-for="e in engineInfo.extensions" :key="e.name" class="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                    <td class="py-2.5 px-5 font-mono text-xs text-slate-800 dark:text-slate-200">
+                      {{ e.name }}
+                      <span v-if="['mssql','mysql_scanner','postgres_scanner'].includes(e.name)"
+                        class="ml-1.5 px-1.5 py-0.5 bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-800 rounded text-[10px] font-medium">
+                        连接器
+                      </span>
+                    </td>
+                    <td class="py-2.5 px-3 font-mono text-xs text-slate-600 dark:text-slate-300">{{ e.version }}</td>
+                    <td class="py-2.5 px-5 text-right">
+                      <span :class="e.mode === '静态内置'
+                        ? 'bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 border-slate-200 dark:border-slate-700'
+                        : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'"
+                        class="px-1.5 py-0.5 border rounded text-[10px] font-medium">
+                        {{ e.mode }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- Python 依赖 -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+              <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+                <span class="text-lg">🐍</span>
+                <h3 class="font-semibold text-slate-900 dark:text-white text-sm">Python 依赖</h3>
+                <span class="text-xs text-slate-400">Runtime Packages</span>
+              </div>
+              <table class="w-full text-left text-sm">
+                <thead>
+                  <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 uppercase">
+                    <th class="py-2.5 px-5">包名</th>
+                    <th class="py-2.5 px-5 text-right">版本</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tr v-for="p in engineInfo.packages" :key="p.name" class="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                    <td class="py-2.5 px-5 font-mono text-xs text-slate-800 dark:text-slate-200">
+                      {{ p.name }}
+                      <span v-if="p.name === 'duckdb'"
+                        class="ml-1.5 px-1.5 py-0.5 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded text-[10px] font-medium">
+                        内核
+                      </span>
+                    </td>
+                    <td class="py-2.5 px-5 text-right font-mono text-xs"
+                      :class="p.version === '未安装' ? 'text-slate-400' : 'text-slate-600 dark:text-slate-300'">
+                      {{ p.version }}
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+
+          <div class="mt-6 p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-lg text-[11px] text-slate-500 dark:text-slate-400">
+            扩展预置于仓库 extensions/ 目录挂载至容器，避免重建时重复下载；版本升级后需同步更新该目录并重建镜像。
+          </div>
+        </template>
+
+        <div v-else class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-10 text-center text-slate-400 text-sm">
+          正在加载引擎信息...
         </div>
       </div>
 
@@ -1382,6 +1503,15 @@
         };
         const toggleDark = () => { isDark.value = !isDark.value; applyTheme(); };
 
+        // --- 引擎管理（版本信息） ---
+        const engineInfo = ref(null);
+        const loadEngineInfo = async () => {
+          try {
+            const res = await fetch('/api/engine/info');
+            if (res.ok) engineInfo.value = await res.json();
+          } catch (e) { /* 加载失败保持原状 */ }
+        };
+
         const loadConnections = async () => {
           const res = await fetch('/api/connections');
           const data = await res.json();
@@ -2102,6 +2232,7 @@
           onSourceChange, pickTable, syncDstFromPrefix,
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
+          engineInfo, loadEngineInfo,
           getConnName, statusBadge, statusText, openTask,
           toggleTable, testConnection, triggerSync, copyCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn

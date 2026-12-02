@@ -701,6 +701,42 @@ def test_connection(conn_id: int):
         con.close()
 
 
+# --- 引擎管理 API（版本信息） ---
+@app.get("/api/engine/info")
+def engine_info():
+    """引擎运行环境信息：DuckDB / 数据库扩展 / Python 依赖包版本"""
+    import platform
+    from importlib.metadata import version as pkg_version, PackageNotFoundError
+
+    con = duckdb.connect()
+    try:
+        ext_rows = con.execute(
+            "SELECT extension_name, extension_version, install_mode "
+            "FROM duckdb_extensions() WHERE installed ORDER BY extension_name"
+        ).fetchall()
+    finally:
+        con.close()
+
+    packages = []
+    for p in ("fastapi", "uvicorn", "duckdb", "python-dotenv", "pymssql", "pydantic"):
+        try:
+            packages.append({"name": p, "version": pkg_version(p)})
+        except PackageNotFoundError:
+            packages.append({"name": p, "version": "未安装"})
+
+    return {
+        "duckdb_version": duckdb.__version__,
+        "python_version": platform.python_version(),
+        "os": f"{platform.system()} {platform.release()}",
+        "extensions": [
+            {"name": n, "version": v,
+             "mode": "静态内置" if m == "STATICALLY_LINKED" else "仓库安装"}
+            for n, v, m in ext_rows
+        ],
+        "packages": packages,
+    }
+
+
 # --- 源库元数据发现 API（表/字段选择用） ---
 @app.get("/api/connections/{conn_id}/tables")
 def list_source_tables(conn_id: int):
