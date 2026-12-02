@@ -54,7 +54,10 @@
    但解码发生在目标库（2019）不受影响。已验证 InvData_view_For_IIIM 全量 27.9 万行解码正确
 9. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
 10. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
-   其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`
+   其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`。
+   **引擎拼 SQL 时所有标识符（表/列/游标/主键）统一双引号引用**（engine.py 的 qid/qname），
+   兼容 `group`/`type`/`user` 等保留字列名；配置里历史遗留的 MySQL 反引号包裹名
+   （如 `` `position` ``）由 norm_ident 自动剥除，语义不变
 
 ## 5. 环境与注意事项（重要）
 
@@ -111,7 +114,9 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 ## 9. 已知技术债 / 待办
 
 1. `sync.py` 与 `engine.py` 双实现并存，建议后续删除 sync.py 或明确归档
-2. 表名/列名全部 f-string 拼 SQL，无标识符引号与注入防护（内部系统风险低，改表名配置时留意）
+2. ~~表名/列名全部 f-string 拼 SQL，无标识符引号~~ **已修复（2026-12）**：标识符统一双引号引用
+   （qid/qname + norm_ident），保留字列名（group/type/user 等）不再炸解析器；
+   剩余：字面量值（时间戳、水位线数值）仍 f-string 拼接，无注入防护（内部系统风险低）
 3. 增量水位线取目标表 MAX(cursor)，非严格 CDC，依赖 lookback 兜底；迟到数据极端情况可能丢
 4. 并发无锁：两任务同时跑可能冲突（stg 表按目标表名固定）
 5. DuckDB 扩展 INSTALL 未锁版本；`mssql` 扩展来自 community 仓库

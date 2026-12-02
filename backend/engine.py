@@ -46,12 +46,32 @@ def table_exists(con: duckdb.DuckDBPyConnection, full_dst: str) -> bool:
             return False
         raise
 
+def norm_ident(name: str) -> str:
+    """归一化标识符：剥掉历史配置里 MySQL 风格的反引号包裹（如 `position`）。
+    旧版引擎把反引号当引号解析（语义即 position），剥除后语义不变"""
+    s = str(name)
+    if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+        s = s[1:-1].replace("``", "`")
+    return s
+
+
+def qid(name: str) -> str:
+    """DuckDB 标识符引用（双引号）：兼容 group/type/user 等保留字列名。
+    DuckDB 引号标识符匹配不区分大小写（仅保留大小写），对既有配置无影响"""
+    return '"' + norm_ident(name).replace('"', '""') + '"'
+
+
+def qname(*parts: str) -> str:
+    """多段限定名的 SQL 引用：('dst', 'dbo', 't') -> "dst"."dbo"."t\""""
+    return ".".join(qid(p) for p in parts)
+
+
 def src_ref(src_t: str) -> str:
     """源表 SQL 引用：支持 schema.table 限定名（非默认 schema 的表），裸表名保持原行为"""
     if "." in src_t:
         schema, tbl = src_t.split(".", 1)
-        return f'src."{schema}"."{tbl}"'
-    return f"src.{src_t}"
+        return f"src.{qid(schema)}.{qid(tbl)}"
+    return f"src.{qid(src_t)}"
 
 
 def _is_non_unicode(ty: str) -> bool:
@@ -170,9 +190,9 @@ def decode_select_expr(col: str, need_decode: bool) -> str:
 def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
                       non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
     """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存"""
-    stg_bin = f"dst.{dst_schema}.stg_bin_{dst_t}"
+    stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
     blob_proj = ", ".join(
-        f'{mojibake_blob_expr(c)} AS "{c}"' if c in non_uni else f'"{c}"' for c in cols)
+        f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
     con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
     con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_rel};")
     col_list = ", ".join(f"[{c}]" for c in cols)
@@ -252,24 +272,27 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         # 3. 逐表同步
         for tbl in tables:
             t_start = time.time()
-            src_t, dst_t = tbl["src_table"], tbl["dst_table"]
-            full_dst = f"dst.{dst_schema}.{dst_t}"
-            full_stg = f"dst.{dst_schema}.stg_{dst_t}"
-            cols = json.loads(tbl["columns"])
-            pk_list = json.loads(tbl["pk_cols"])
-            cols_str = ", ".join(cols)
+            src_t, dst_t = norm_ident(tbl["src_table"]), norm_ident(tbl["dst_table"])
+            full_dst = f"dst.{dst_schema}.{dst_t}"       # 日志展示用
+            dst_ref = qname("dst", dst_schema, dst_t)    # SQL 引用（引号标识符，兼容保留字/特殊字符）
+            stg_ref = qname("dst", dst_schema, f"stg_{dst_t}")
+            cols = [norm_ident(c) for c in json.loads(tbl["columns"])]
+            pk_list = [norm_ident(c) for c in json.loads(tbl["pk_cols"])]
+            cols_str = ", ".join(qid(c) for c in cols)
             create_cci = bool(tbl["create_cci"])
             create_pk_idx = bool(tbl["create_pk_index"])
             # 附带审计字段的写入列
             sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-            dst_cols_with_audit = f"{cols_str}, duckengine_createtime, duckengine_updatetime"
-            select_with_audit = f"{cols_str}, TIMESTAMP '{sync_ts}' AS duckengine_createtime, TIMESTAMP '{sync_ts}' AS duckengine_updatetime"
+            ct_col, ut_col = qid("duckengine_createtime"), qid("duckengine_updatetime")
+            dst_cols_with_audit = f"{cols_str}, {ct_col}, {ut_col}"
+            select_with_audit = (f"{cols_str}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
+                                 f"TIMESTAMP '{sync_ts}' AS {ut_col}")
             mode = tbl["mode"]
             watermark_str = ""
             rows_cnt = 0
 
             try:
-                exists = table_exists(con, full_dst)
+                exists = table_exists(con, dst_ref)
                 # 源数据关系（mssql 源走 mssql_scan 字节模式，防非 UTF-8 排序规则乱码/坏行报错）
                 src_empty = src_relation(con, src_conn, src_t, cols, "1 = 0")
                 src_full = src_relation(con, src_conn, src_t, cols)
@@ -285,7 +308,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     # 首次同步（full/incremental 相同）：① 建表 → ② 键列归一化（空表秒级）→ ③ 写入初始全量 → ④ 建索引
                     init_tag = f"INIT-{mode.upper()}"
                     step_log = lambda lv, msg: _log(logs, f"[{init_tag}] {msg}", lv)  # noqa: E731
-                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_empty};")
+                    con.execute(f"CREATE TABLE {dst_ref} AS SELECT {select_with_audit} FROM {src_empty};")
                     _log(logs, f"[{init_tag}] 建表 {full_dst}（含审计字段 duckengine_createtime / duckengine_updatetime）")
                     if ddl_con and create_pk_idx:
                         normalize_index_key_columns(ddl_con, dst_schema, dst_t,
@@ -294,8 +317,8 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
                                           src_full, sync_ts, with_audit=True)
                     else:
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
-                    rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                    rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
                     _log(logs, f"[{init_tag}] 写入初始全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
                     if ddl_con:
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
@@ -307,7 +330,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         step_log = lambda lv, msg: _log(logs, f"[FULL] {msg}", lv)  # noqa: E731
                         drop_table_clean(ddl_con, dst_schema, dst_t)
                         _log(logs, f"[FULL] DROP TABLE {full_dst}（含索引，数据页已回收）")
-                        con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_empty};")
+                        con.execute(f"CREATE TABLE {dst_ref} AS SELECT {select_with_audit} FROM {src_empty};")
                         _log(logs, f"[FULL] 建表 {full_dst}（含审计字段）")
                         if create_pk_idx:
                             normalize_index_key_columns(ddl_con, dst_schema, dst_t,
@@ -316,26 +339,26 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                             write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
                                               src_full, sync_ts, with_audit=True)
                         else:
-                            con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
-                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
+                            con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
                         _log(logs, f"[FULL] 写入全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
                                        log=step_log)
                     else:
                         # PG 目标库保持原有 TRUNCATE + INSERT 流程（后续再优化）
                         con.execute("BEGIN TRANSACTION;")
-                        con.execute(f"TRUNCATE TABLE {full_dst};")
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                        con.execute(f"TRUNCATE TABLE {dst_ref};")
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
                         con.execute("COMMIT;")
-                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
+                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
                     tag = "FULL"
                 else:
                     # 增量同步：保留已有记录的 duckengine_createtime，仅刷新 duckengine_updatetime
-                    pk_str = ", ".join(pk_list)
-                    cursor_col = tbl["cursor_col"]
+                    pk_str = ", ".join(qid(k) for k in pk_list)
+                    cursor_col = norm_ident(tbl["cursor_col"])
                     lookback = tbl["lookback_minutes"]
 
-                    max_ts = con.execute(f"SELECT MAX({cursor_col}) FROM {full_dst}").fetchone()[0]
+                    max_ts = con.execute(f"SELECT MAX({qid(cursor_col)}) FROM {dst_ref}").fetchone()[0]
                     # 水位线按游标列类型生成过滤条件（where_sql 不含 WHERE 关键字，随源数据关系下推）：
                     # - 时间戳游标：水位线回退 lookback 分钟，防迟到数据（TIMESTAMP 字面量比较）
                     # - 数值游标（自增键型增量）：直接取 MAX 值，回溯分钟不适用（忽略并告警）
@@ -346,11 +369,11 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     elif isinstance(max_ts, datetime):
                         watermark_str = (max_ts - timedelta(minutes=lookback)).strftime("%Y-%m-%d %H:%M:%S")
                         where_sql = (f"[{cursor_col}] >= '{watermark_str}'" if is_mssql_src
-                                     else f"{cursor_col} >= TIMESTAMP '{watermark_str}'")
+                                     else f"{qid(cursor_col)} >= TIMESTAMP '{watermark_str}'")
                     elif isinstance(max_ts, (int, float)):
                         watermark_str = str(int(max_ts))
                         where_sql = (f"[{cursor_col}] >= {watermark_str}" if is_mssql_src
-                                     else f"{cursor_col} >= {watermark_str}")
+                                     else f"{qid(cursor_col)} >= {watermark_str}")
                         if lookback:
                             _log(logs, f"[INCR] 游标 {cursor_col} 为数值类型（自增键增量），"
                                        f"回溯分钟不适用，本次忽略", "WARN")
@@ -362,12 +385,12 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
 
                     # 1. 从源库抽取业务字段到内存（mssql 源：过滤条件下推到服务端执行）
                     src_delta = src_relation(con, src_conn, src_t, cols, where_sql)
-                    stg_txt = f"dst.{dst_schema}.stg_txt_{dst_t}"
+                    stg_txt = qname("dst", dst_schema, f"stg_txt_{dst_t}")
                     if non_uni:
                         # 乱码列通道：字节暂存 → 服务端 TRY 解码 → duckdb 读取解码后的增量
-                        stg_bin = f"dst.{dst_schema}.stg_bin_{dst_t}"
+                        stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
                         blob_proj = ", ".join(
-                            f'{mojibake_blob_expr(c)} AS "{c}"' if c in non_uni else f'"{c}"' for c in cols)
+                            f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
                         con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
                         con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_delta};")
                         sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
@@ -394,20 +417,20 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                                        log=lambda lv, msg: _log(logs, f"[INCR] {msg}", lv))
 
                     if rows_cnt > 0:
-                        join_cond = " AND ".join([f"t.{k} = s.{k}" for k in pk_list])
-                        join_be = " AND ".join([f"b.{k} = e.{k}" for k in pk_list])
-                        b_cols = ", ".join([f"b.{c}" for c in cols])
+                        join_cond = " AND ".join([f"t.{qid(k)} = s.{qid(k)}" for k in pk_list])
+                        join_be = " AND ".join([f"b.{qid(k)} = e.{qid(k)}" for k in pk_list])
+                        b_cols = ", ".join([f"b.{qid(c)}" for c in cols])
 
                         # 2. 仅将本次增量主键写入目标库中转表
-                        con.execute(f"DROP TABLE IF EXISTS {full_stg};")
-                        con.execute(f"CREATE TABLE {full_stg} AS SELECT {pk_str} FROM delta_batch;")
+                        con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
+                        con.execute(f"CREATE TABLE {stg_ref} AS SELECT {pk_str} FROM delta_batch;")
 
                         # 3. 从目标库精准捞出这批主键原有的 duckengine_createtime
                         con.execute(f"""
                             CREATE OR REPLACE TEMP TABLE existing_ct AS
-                            SELECT {pk_str}, duckengine_createtime
-                            FROM {full_dst} AS t
-                            WHERE EXISTS (SELECT 1 FROM {full_stg} AS s WHERE {join_cond});
+                            SELECT {pk_str}, {ct_col}
+                            FROM {dst_ref} AS t
+                            WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});
                         """)
 
                         # 4. 在 DuckDB 内存合并：老数据保留原 createtime，新数据用当前时间；updatetime 统一刷新
@@ -415,18 +438,18 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                             CREATE OR REPLACE TEMP TABLE delta_final AS
                             SELECT
                                 {b_cols},
-                                COALESCE(e.duckengine_createtime, TIMESTAMP '{sync_ts}') AS duckengine_createtime,
-                                TIMESTAMP '{sync_ts}' AS duckengine_updatetime
+                                COALESCE(e.{ct_col}, TIMESTAMP '{sync_ts}') AS {ct_col},
+                                TIMESTAMP '{sync_ts}' AS {ut_col}
                             FROM delta_batch AS b
                             LEFT JOIN existing_ct AS e ON {join_be};
                         """)
 
                         # 5. 事务内 Delete + Insert
                         con.execute("BEGIN TRANSACTION;")
-                        con.execute(f"DELETE FROM {full_dst} AS t WHERE EXISTS (SELECT 1 FROM {full_stg} AS s WHERE {join_cond});")
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
+                        con.execute(f"DELETE FROM {dst_ref} AS t WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});")
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
                         con.execute("COMMIT;")
-                        con.execute(f"DROP TABLE IF EXISTS {full_stg};")
+                        con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
 
                     # 清理解码暂存（增量 0 行时也可能存在）
                     if non_uni:
