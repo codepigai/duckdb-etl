@@ -4,7 +4,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
-from backend.engine import run_task, run_reorg
+from backend.engine import run_task, run_reorg, attach_mssql_db
 import hashlib, hmac, secrets, time, duckdb
 from backend.engine import render_env
 import re
@@ -72,6 +72,8 @@ def conn_display(row) -> dict:
         "user": resolve_env_var(f"{prefix}_USER"),
         "database": resolve_env_var(f"{prefix}_DB"),
         "schema": safe_render(row["schema_name"]) or resolve_env_var(f"{prefix}_SCHEMA"),
+        # DSN 模板中含 Encrypt=false 表示禁用 TLS（SQL Server 2008 及以下版本兼容模式）
+        "encrypt": "encrypt=false" not in (row["dsn"] or "").lower(),
     }
 
 
@@ -83,14 +85,19 @@ def conn_usage(db, conn_id: int) -> list:
     return [{"id": r["id"], "name": r["name"]} for r in rows]
 
 
-def build_dsn_template(db_type: str, prefix: str) -> str:
-    """按数据库类型生成占位符 DSN 模板（不存明文密码）"""
+def build_dsn_template(db_type: str, prefix: str, encrypt: bool = True) -> str:
+    """按数据库类型生成占位符 DSN 模板（不存明文密码）
+
+    encrypt=False 时写入 Encrypt=false（禁用 TLS）：
+    SQL Server 2008 及以下版本仅支持旧 TLS 协议，现代客户端无法握手，需禁用加密传输。
+    """
     if db_type == "mysql":
         return (f"host=${{{prefix}_HOST}} port=${{{prefix}_PORT}} user=${{{prefix}_USER}} "
                 f"password=${{{prefix}_PASSWORD}} database=${{{prefix}_DB}}")
     if db_type == "mssql":
+        enc = "" if encrypt else "Encrypt=false;"
         return (f"Server=${{{prefix}_HOST}},${{{prefix}_PORT}};Database=${{{prefix}_DB}};"
-                f"User Id=${{{prefix}_USER}};Password=${{{prefix}_PASSWORD}};TrustServerCertificate=true;")
+                f"User Id=${{{prefix}_USER}};Password=${{{prefix}_PASSWORD}};TrustServerCertificate=true;{enc}")
     if db_type == "postgres":
         return (f"host=${{{prefix}_HOST}} port=${{{prefix}_PORT}} user=${{{prefix}_USER}} "
                 f"password=${{{prefix}_PASSWORD}} dbname=${{{prefix}_DB}}")
@@ -116,12 +123,48 @@ def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE MYSQL, READ_ONLY);")
     elif t == "mssql":
         con.execute("INSTALL mssql FROM community; LOAD mssql;")
-        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mssql);")
+        attach_mssql_db(con, dsn, alias)
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES);")
     else:
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {t}")
+
+
+def probe_tables(con: duckdb.DuckDBPyConnection, alias: str) -> list:
+    """表清单 [(schema, table, type)]；duckdb_tables() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA"""
+    try:
+        rows = con.execute(
+            "SELECT schema_name, table_name, 'TABLE' FROM duckdb_tables() "
+            "WHERE database_name = ? ORDER BY schema_name, table_name",
+            (alias,),
+        ).fetchall()
+        if rows:
+            return rows
+    except Exception:
+        pass
+    return con.execute(
+        f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM mssql_scan('{alias}', "
+        f"'SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES "
+        f"ORDER BY TABLE_SCHEMA, TABLE_NAME')"
+    ).fetchall()
+
+
+def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str) -> list:
+    """字段清单 [(schema, column, data_type)]；duckdb_columns() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA"""
+    try:
+        return con.execute(
+            "SELECT schema_name, column_name, data_type FROM duckdb_columns() "
+            "WHERE database_name = ? AND table_name = ? ORDER BY schema_name, column_index",
+            (alias, tbl),
+        ).fetchall()
+    except Exception:
+        esc = tbl.replace("'", "''")
+        return con.execute(
+            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', "
+            f"'SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+            f"WHERE TABLE_NAME = ''{esc}'' ORDER BY TABLE_SCHEMA, ORDINAL_POSITION')"
+        ).fetchall()
 
 
 def default_schema(row) -> str:
@@ -461,6 +504,7 @@ class CreateConnReq(BaseModel):
     password: str
     database: str
     schema_name: str = ""
+    encrypt: bool = True # False 写入 Encrypt=false（SQL Server 2008 及以下版本）
 
 class ToggleConnReq(BaseModel):
     enabled: bool
@@ -503,7 +547,7 @@ def create_connection(req: CreateConnReq):
     load_dotenv(dotenv_path=ENV_PATH, override=True)
 
     # 2. 按数据库类型生成占位符 DSN 模板（不存明文密码）
-    dsn = build_dsn_template(req.type, prefix)
+    dsn = build_dsn_template(req.type, prefix, encrypt=req.encrypt)
     schema_tpl = f"${{{prefix}_SCHEMA}}" if req.schema_name.strip() else ""
 
     # 3. 写入 SQLite
@@ -527,6 +571,7 @@ class UpdateConnReq(BaseModel):
     password: str = ""   # 留空表示不修改原密码
     database: str
     schema_name: str = ""
+    encrypt: bool = True # False 写入 Encrypt=false（SQL Server 2008 及以下版本）
 
 
 @app.put("/api/connections/{conn_id}")
@@ -568,7 +613,7 @@ def update_connection(conn_id: int, req: UpdateConnReq):
     load_dotenv(dotenv_path=ENV_PATH, override=True)
 
     # 2. 重新生成 DSN 模板并更新 SQLite
-    dsn = build_dsn_template(req.type, prefix)
+    dsn = build_dsn_template(req.type, prefix, encrypt=req.encrypt)
     schema_tpl = f"${{{prefix}_SCHEMA}}" if req.schema_name.strip() else ""
     db.execute(
         "UPDATE connections SET name = ?, type = ?, dsn = ?, schema_name = ? WHERE id = ?",
@@ -644,7 +689,7 @@ def test_connection(conn_id: int):
             con.execute(f"ATTACH '{dsn}' AS test_db (TYPE MYSQL, READ_ONLY);")
         elif c_type == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
-            con.execute(f"ATTACH '{dsn}' AS test_db (TYPE mssql);")
+            attach_mssql_db(con, dsn, "test_db")
         elif c_type == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
             con.execute(f"ATTACH '{dsn}' AS test_db (TYPE POSTGRES);")
@@ -663,9 +708,7 @@ def list_source_tables(conn_id: int):
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = con.execute(
-            "SELECT schema_name, table_name FROM duckdb_tables() WHERE database_name = 'srcdb' ORDER BY schema_name, table_name"
-        ).fetchall()
+        rows = probe_tables(con, "srcdb")
     except HTTPException:
         raise
     except Exception as e:
@@ -675,7 +718,7 @@ def list_source_tables(conn_id: int):
 
     ds = default_schema(row)
     out = []
-    for schema, table in rows:
+    for schema, table, *_ in rows:
         if schema in ("information_schema", "pg_catalog"):
             continue
         out.append({
@@ -699,11 +742,7 @@ def list_source_columns(conn_id: int, table: str):
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = con.execute(
-            "SELECT schema_name, column_name FROM duckdb_columns() "
-            "WHERE database_name = 'srcdb' AND table_name = ? ORDER BY schema_name, column_index",
-            (tbl,),
-        ).fetchall()
+        rows = probe_columns(con, "srcdb", tbl)
     except HTTPException:
         raise
     except Exception as e:
@@ -712,7 +751,7 @@ def list_source_columns(conn_id: int, table: str):
         con.close()
 
     by_schema: dict = {}
-    for s, c in rows:
+    for s, c, *_ in rows:
         by_schema.setdefault(s, []).append(c)
 
     if schema is not None:
@@ -733,6 +772,7 @@ class CreateTaskReq(BaseModel):
     source_id: int
     target_id: int
     description: str = ""
+    dst_prefix: str = "ods_"       # 目标表名前缀（后续添加表时自动拼接）
 
 
 class UpdateTaskReq(BaseModel):
@@ -779,8 +819,9 @@ def create_task(req: CreateTaskReq):
             db.close()
             raise HTTPException(status_code=400, detail=f"{label}连接不存在")
     cur = db.execute(
-        "INSERT INTO tasks (name, description, source_id, target_id) VALUES (?, ?, ?, ?)",
-        (req.name.strip(), req.description.strip(), req.source_id, req.target_id),
+        "INSERT INTO tasks (name, description, source_id, target_id, dst_prefix) VALUES (?, ?, ?, ?, ?)",
+        (req.name.strip(), req.description.strip(), req.source_id, req.target_id,
+         req.dst_prefix.strip() or "ods_"),
     )
     new_id = cur.lastrowid
     db.commit()

@@ -54,6 +54,143 @@ def src_ref(src_t: str) -> str:
     return f"src.{src_t}"
 
 
+def _is_non_unicode(ty: str) -> bool:
+    base = ty.upper().split("(")[0].strip()
+    return base in ("VARCHAR", "CHAR", "TEXT",
+                    "MSSQL_VARCHAR", "MSSQL_CHAR", "MSSQL_TEXT")
+
+
+def attach_mssql_db(con, dsn: str, alias: str, read_only: bool = False):
+    """挂载 mssql。SQL Server 2008 的 ATTACH 启动校验查询含 THROW 语法（2012+）会失败，
+    自动降级 lazy_validation 跳过启动校验（不影响数据读写）"""
+    ro = ", READ_ONLY" if read_only else ""
+    try:
+        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mssql{ro});")
+    except Exception as e:
+        msg = str(e)
+        if "THROW" not in msg and "Incorrect syntax" not in msg:
+            raise
+        con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mssql{ro}, lazy_validation true);")
+
+
+def mssql_columns_meta(con, alias: str, tbl: str):
+    """源表列元数据 (schema, {列名: 类型})。
+
+    duckdb_columns() 的元数据查询含 THROW 语法（SQL Server 2012+），2008 及以下会失败，
+    失败时回退 INFORMATION_SCHEMA（2008 兼容）。
+    """
+    short = tbl.split(".", 1)[-1]
+    explicit_schema = tbl.split(".", 1)[0] if "." in tbl else ""
+    try:
+        rows = con.execute(
+            "SELECT schema_name, column_name, data_type FROM duckdb_columns() "
+            "WHERE database_name = ? AND table_name = ?",
+            (alias, short),
+        ).fetchall()
+    except Exception:
+        esc = short.replace("'", "''")
+        rows = con.execute(
+            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', "
+            f"'SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+            f"WHERE TABLE_NAME = ''{esc}'' ORDER BY ORDINAL_POSITION')"
+        ).fetchall()
+    schema = explicit_schema
+    if not schema:
+        schemas = {r[0] for r in rows}
+        schema = schemas.pop() if len(schemas) == 1 else "dbo"
+    return schema, {r[1]: r[2] for r in rows}
+
+
+def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "") -> str:
+    """生成 FROM 子句中的源数据关系，where_sql 为不含 WHERE 关键字的过滤条件。
+
+    - mysql / postgres：`src.表` 引用，过滤条件下推由 DuckDB 处理
+    - mssql：走 `mssql_scan('src', '<T-SQL>')`，非 Unicode 字符列在服务端
+      CONVERT(NVARCHAR(MAX)) 后返回——mssql 扩展对非 UTF-8 排序规则（如
+      Chinese_PRC/GBK）的 varchar 列按字节原样返回，直接扫描会乱码；
+      过滤条件必须写进内层 T-SQL，保证在 SQL Server 端执行
+    """
+    if src_conn["type"] != "mssql":
+        ref = src_ref(src_t)
+        return f"{ref} WHERE {where_sql}" if where_sql else ref
+
+    tbl = src_t.split(".", 1)[-1]
+    # 识别非 Unicode 字符列（需转换），同时解析裸表名所在 schema（2008 兼容回退）
+    schema, ty_map = mssql_columns_meta(con, "src", src_t)
+    non_uni = [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
+    proj = []
+    for c in cols:
+        if c in non_uni:
+            proj.append(f"CONVERT(NVARCHAR(MAX), [{c}]) AS [{c}]")
+        else:
+            proj.append(f"[{c}]")
+    # 注意：WHERE 中不可出现 varchar 列谓词——那会触发扩展的“解码模式”
+    # （对非法字节行报提供程序 7339 错误）。字节模式返回 GBK 乱码（可逆），
+    # 由调用方经 BLOB 还原 + 服务端 TRY_CONVERT 解码（见 run_task）。
+    inner = f"SELECT {', '.join(proj)} FROM [{schema}].[{tbl}]"
+    if where_sql:
+        inner += f" WHERE {where_sql}"
+    return f"mssql_scan('src', '{inner.replace(chr(39), chr(39) * 2)}')"
+
+
+def non_uni_columns(con, src_t: str, cols: list) -> list:
+    """mssql 源表配置字段中属于非 Unicode 字符列（varchar/char/text）的部分"""
+    _, ty_map = mssql_columns_meta(con, "src", src_t)
+    return [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
+
+
+# CP1252 逆映射：字节模式乱码 = 原始字节按 CP1252 展开（0x80-0x9F 区映射到特殊字符，
+# 如 0x94→U+201D、0x8E→U+017D），还原时必须按此表折回字节，否则 GBK1 区生僻字损坏
+_CP1252_INV = {
+    8364: 128, 8218: 130, 402: 131, 8222: 132, 8230: 133, 8224: 134, 8225: 135,
+    8240: 136, 8249: 137, 338: 140, 381: 142, 8216: 145, 8217: 146, 8220: 147,
+    8221: 148, 8226: 149, 8211: 150, 8212: 151, 8482: 153, 8250: 154, 339: 156,
+    382: 158, 376: 159,
+}
+
+
+def mojibake_blob_expr(col: str) -> str:
+    """字节模式乱码（原始字节按 CP1252 展开的字符串）→ 原始字节 BLOB，可逆无损"""
+    q = col.replace('"', '""')
+    when_sql = " ".join(f"WHEN {cp} THEN {b}" for cp, b in _CP1252_INV.items())
+    byte_expr = (f"CASE ord(x) {when_sql} "
+                 f"ELSE (CASE WHEN ord(x) > 255 THEN 63 ELSE ord(x) END) END")
+    return (f"unhex(array_to_string(list_transform(string_split(\"{q}\", ''), "
+            f"lambda x: lpad(hex({byte_expr}), 2, '0')), ''))")
+
+
+def decode_select_expr(col: str, need_decode: bool) -> str:
+    """服务端解码表达式：原始字节 → VARCHAR（按库默认代码页 GBK 解释）→ TRY 转 Unicode，
+    非法字节行优雅降级为 NULL"""
+    if need_decode:
+        return f"TRY_CONVERT(NVARCHAR(MAX), CAST([{col}] AS VARCHAR(MAX))) AS [{col}]"
+    return f"[{col}]"
+
+
+def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
+                      non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
+    """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存"""
+    stg_bin = f"dst.{dst_schema}.stg_bin_{dst_t}"
+    blob_proj = ", ".join(
+        f'{mojibake_blob_expr(c)} AS "{c}"' if c in non_uni else f'"{c}"' for c in cols)
+    con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+    con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_rel};")
+    col_list = ", ".join(f"[{c}]" for c in cols)
+    sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
+    if with_audit:
+        col_list += ", [duckengine_createtime], [duckengine_updatetime]"
+        sel += f", '{sync_ts}', '{sync_ts}'"
+    cur = ddl_con.cursor()
+    try:
+        cur.execute(
+            f"INSERT INTO [{dst_schema}].[{dst_t}] ({col_list}) "
+            f"SELECT {sel} FROM [{dst_schema}].[stg_bin_{dst_t}]"
+        )
+    finally:
+        cur.close()
+    con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+
+
 def run_task(task_id: int, trigger_by: str = "API") -> dict:
     db = get_db()
     task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -84,19 +221,25 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
     con = duckdb.connect()
     ddl_con = None   # SQL Server DDL 直连（建索引 / 干净删表），仅 mssql 目标库
     try:
-        # 1. 挂载源库
+        # 1. 挂载源库（mysql / mssql / postgres 均支持，只读）
         src_dsn = render_env(src_conn["dsn"])
         if src_conn["type"] == "mysql":
             con.execute("INSTALL mysql; LOAD mysql;")
             con.execute("SET mysql_tinyint1_as_boolean = false;")
             con.execute(f"ATTACH '{src_dsn}' AS src (TYPE MYSQL, READ_ONLY);")
+        elif src_conn["type"] == "mssql":
+            con.execute("INSTALL mssql FROM community; LOAD mssql;")
+            attach_mssql_db(con, src_dsn, "src", read_only=True)
+        elif src_conn["type"] == "postgres":
+            con.execute("INSTALL postgres; LOAD postgres;")
+            con.execute(f"ATTACH '{src_dsn}' AS src (TYPE POSTGRES, READ_ONLY);")
 
         # 2. 挂载目标库
         dst_dsn = render_env(dst_conn["dsn"])
         dst_schema = render_env(dst_conn["schema_name"])
         if dst_conn["type"] == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
-            con.execute(f"ATTACH '{dst_dsn}' AS dst (TYPE mssql);")
+            attach_mssql_db(con, dst_dsn, "dst")
             ddl_con = ddl_connect(dst_dsn)
         elif dst_conn["type"] == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
@@ -110,7 +253,6 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
         for tbl in tables:
             t_start = time.time()
             src_t, dst_t = tbl["src_table"], tbl["dst_table"]
-            src_sql = src_ref(src_t)
             full_dst = f"dst.{dst_schema}.{dst_t}"
             full_stg = f"dst.{dst_schema}.stg_{dst_t}"
             cols = json.loads(tbl["columns"])
@@ -128,17 +270,31 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
 
             try:
                 exists = table_exists(con, full_dst)
+                # 源数据关系（mssql 源走 mssql_scan 字节模式，防非 UTF-8 排序规则乱码/坏行报错）
+                src_empty = src_relation(con, src_conn, src_t, cols, "1 = 0")
+                src_full = src_relation(con, src_conn, src_t, cols)
+                # mssql 源的非 Unicode 字符列：字节暂存 + 服务端 TRY 解码通道
+                non_uni = non_uni_columns(con, src_t, cols) if src_conn["type"] == "mssql" else []
+                if non_uni and not ddl_con:
+                    raise ValueError(
+                        "MSSQL 源含非 Unicode 字符列（GBK 等排序规则），暂仅支持 SQL Server 目标库"
+                        "（需要目标库侧的服务端解码通道）"
+                    )
 
                 if not exists:
                     # 首次同步（full/incremental 相同）：① 建表 → ② 键列归一化（空表秒级）→ ③ 写入初始全量 → ④ 建索引
                     init_tag = f"INIT-{mode.upper()}"
                     step_log = lambda lv, msg: _log(logs, f"[{init_tag}] {msg}", lv)  # noqa: E731
-                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql} WHERE 1 = 0;")
+                    con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_empty};")
                     _log(logs, f"[{init_tag}] 建表 {full_dst}（含审计字段 duckengine_createtime / duckengine_updatetime）")
                     if ddl_con and create_pk_idx:
                         normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                     resolve_pk_cols(cols, pk_list), log=step_log)
-                    con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
+                    if non_uni:
+                        write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
+                                          src_full, sync_ts, with_audit=True)
+                    else:
+                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     _log(logs, f"[{init_tag}] 写入初始全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
                     if ddl_con:
@@ -151,12 +307,16 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         step_log = lambda lv, msg: _log(logs, f"[FULL] {msg}", lv)  # noqa: E731
                         drop_table_clean(ddl_con, dst_schema, dst_t)
                         _log(logs, f"[FULL] DROP TABLE {full_dst}（含索引，数据页已回收）")
-                        con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_sql} WHERE 1 = 0;")
+                        con.execute(f"CREATE TABLE {full_dst} AS SELECT {select_with_audit} FROM {src_empty};")
                         _log(logs, f"[FULL] 建表 {full_dst}（含审计字段）")
                         if create_pk_idx:
                             normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                         resolve_pk_cols(cols, pk_list), log=step_log)
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
+                        if non_uni:
+                            write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
+                                              src_full, sync_ts, with_audit=True)
+                        else:
+                            con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
                         rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                         _log(logs, f"[FULL] 写入全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
@@ -165,7 +325,7 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         # PG 目标库保持原有 TRUNCATE + INSERT 流程（后续再优化）
                         con.execute("BEGIN TRANSACTION;")
                         con.execute(f"TRUNCATE TABLE {full_dst};")
-                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_sql};")
+                        con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
                         con.execute("COMMIT;")
                         rows_cnt = con.execute(f"SELECT COUNT(*) FROM {full_dst};").fetchone()[0]
                     tag = "FULL"
@@ -176,18 +336,55 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                     lookback = tbl["lookback_minutes"]
 
                     max_ts = con.execute(f"SELECT MAX({cursor_col}) FROM {full_dst}").fetchone()[0]
-                    watermark_str = (
-                        "1970-01-01 00:00:00"
-                        if max_ts is None
-                        else (max_ts - timedelta(minutes=lookback)).strftime("%Y-%m-%d %H:%M:%S")
-                    )
+                    # 水位线按游标列类型生成过滤条件（where_sql 不含 WHERE 关键字，随源数据关系下推）：
+                    # - 时间戳游标：水位线回退 lookback 分钟，防迟到数据（TIMESTAMP 字面量比较）
+                    # - 数值游标（自增键型增量）：直接取 MAX 值，回溯分钟不适用（忽略并告警）
+                    is_mssql_src = src_conn["type"] == "mssql"
+                    if max_ts is None:
+                        watermark_str = ""
+                        where_sql = ""
+                    elif isinstance(max_ts, datetime):
+                        watermark_str = (max_ts - timedelta(minutes=lookback)).strftime("%Y-%m-%d %H:%M:%S")
+                        where_sql = (f"[{cursor_col}] >= '{watermark_str}'" if is_mssql_src
+                                     else f"{cursor_col} >= TIMESTAMP '{watermark_str}'")
+                    elif isinstance(max_ts, (int, float)):
+                        watermark_str = str(int(max_ts))
+                        where_sql = (f"[{cursor_col}] >= {watermark_str}" if is_mssql_src
+                                     else f"{cursor_col} >= {watermark_str}")
+                        if lookback:
+                            _log(logs, f"[INCR] 游标 {cursor_col} 为数值类型（自增键增量），"
+                                       f"回溯分钟不适用，本次忽略", "WARN")
+                    else:
+                        raise ValueError(
+                            f"游标列 {cursor_col} 类型不支持（{type(max_ts).__name__}），"
+                            f"请改用时间戳列或数值型自增键列"
+                        )
 
-                    # 1. 从 MySQL 抽取业务字段到内存
-                    con.execute(f"""
-                        CREATE OR REPLACE TEMP TABLE delta_batch AS
-                        SELECT {cols_str} FROM {src_sql}
-                        WHERE {cursor_col} >= TIMESTAMP '{watermark_str}';
-                    """)
+                    # 1. 从源库抽取业务字段到内存（mssql 源：过滤条件下推到服务端执行）
+                    src_delta = src_relation(con, src_conn, src_t, cols, where_sql)
+                    stg_txt = f"dst.{dst_schema}.stg_txt_{dst_t}"
+                    if non_uni:
+                        # 乱码列通道：字节暂存 → 服务端 TRY 解码 → duckdb 读取解码后的增量
+                        stg_bin = f"dst.{dst_schema}.stg_bin_{dst_t}"
+                        blob_proj = ", ".join(
+                            f'{mojibake_blob_expr(c)} AS "{c}"' if c in non_uni else f'"{c}"' for c in cols)
+                        con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+                        con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_delta};")
+                        sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
+                        cur = ddl_con.cursor()
+                        try:
+                            cur.execute(f"DROP TABLE IF EXISTS [{dst_schema}].[stg_txt_{dst_t}];"
+                                        f"SELECT {sel} INTO [{dst_schema}].[stg_txt_{dst_t}] "
+                                        f"FROM [{dst_schema}].[stg_bin_{dst_t}];")
+                        finally:
+                            cur.close()
+                        con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+                        con.execute(f"CREATE OR REPLACE TEMP TABLE delta_batch AS SELECT {cols_str} FROM {stg_txt};")
+                    else:
+                        con.execute(f"""
+                            CREATE OR REPLACE TEMP TABLE delta_batch AS
+                            SELECT {cols_str} FROM {src_delta};
+                        """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
                     tag = "INCR"
 
@@ -230,6 +427,10 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         con.execute(f"INSERT INTO {full_dst} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
                         con.execute("COMMIT;")
                         con.execute(f"DROP TABLE IF EXISTS {full_stg};")
+
+                    # 清理解码暂存（增量 0 行时也可能存在）
+                    if non_uni:
+                        con.execute(f"DROP TABLE IF EXISTS {stg_txt};")
 
                 t_dur = round(time.time() - t_start, 2)
                 total_rows += rows_cnt

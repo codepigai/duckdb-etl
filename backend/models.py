@@ -31,6 +31,7 @@ def init_db():
         description TEXT DEFAULT '',  -- 任务描述
         source_id INTEGER NOT NULL,
         target_id INTEGER NOT NULL,
+        dst_prefix TEXT DEFAULT 'ods_', -- 目标表名前缀（添加表时自动拼接）
         last_status TEXT DEFAULT 'IDLE',
         last_run_at TEXT DEFAULT ''
     );
@@ -103,6 +104,7 @@ def init_db():
         "ALTER TABLE task_tables ADD COLUMN create_cci INTEGER DEFAULT 1",
         "ALTER TABLE task_tables ADD COLUMN create_pk_index INTEGER DEFAULT 1",
         "ALTER TABLE task_runs ADD COLUMN kind TEXT DEFAULT 'SYNC'",
+        "ALTER TABLE tasks ADD COLUMN dst_prefix TEXT DEFAULT 'ods_'",
     ):
         try:
             cur.execute(ddl)

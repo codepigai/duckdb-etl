@@ -41,8 +41,19 @@
 5. 首次建表（两种模式相同）：建表 → 写初始全量 → 建索引，逐步日志
 6. mssql 目标库每次同步幂等检查索引并补建（含键列 nvarchar(max) → NVARCHAR(450) 归一化），
    DDL 经 pymssql 直连执行（backend/mssql_ddl.py），DML 仍走 DuckDB 联邦
-7. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
-8. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
+7. **mssql 源的字符编码通道（重要）**：mssql 扩展对非 UTF-8 排序规则（GBK/Chinese_PRC）的
+   varchar 列在"字节模式"下按 Latin-1 展开字节（可逆乱码），在"解码模式"（WHERE 含 varchar
+   列谓词）下对非法字节行报提供程序 7339。故引擎锁死字节模式取数 → DuckDB 还原原始字节
+   （string_split + ord + unhex）→ 目标库 stg_bin 字节暂存 → 服务端
+   TRY_CONVERT(NVARCHAR, CAST(b AS VARCHAR)) 解码入库（坏行优雅 NULL/'?'）。
+   增量路径经 stg_txt 解码暂存再进 Upsert 合并。详见 engine.py 的 mojibake_blob_expr
+8. **SQL Server 2008 兼容（连接串加 Encrypt=false）**：2008 仅支持 TLS 1.0，扩展内置
+   OpenSSL 3.x 拒绝握手 → 连接配置勾选"Encrypt 加密传输"取消（DSN 写 Encrypt=false）；
+   2008 元数据查询含 THROW 语法（2012+）→ duckdb_columns/duckdb_tables 失败时引擎回退
+   INFORMATION_SCHEMA（attach_mssql_db 自动降级 lazy_validation）；2008 无 TRY_CONVERT
+   但解码发生在目标库（2019）不受影响。已验证 InvData_view_For_IIIM 全量 27.9 万行解码正确
+9. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
+10. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
    其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`
 
 ## 5. 环境与注意事项（重要）
@@ -106,6 +117,14 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 5. DuckDB 扩展 INSTALL 未锁版本；`mssql` 扩展来自 community 仓库
 6. 任务/表配置无删除接口（见 API 备注）
 7. 前端无单元测试；改动后靠浏览器实测（见下）
+8. **跨库类型映射体系（待做）**：mysql/mssql/pgsql 互转时的字段类型、字符集、长度语义
+   对应关系需系统梳理（varchar(n) 字节语义 vs nvarchar(n) 字符语义、GBK/UTF-8、
+   非法字节行策略等）；当前 mssql 源非 Unicode 列仅支持 mssql 目标库（服务端解码依赖）。
+   **核心事实：mssql 扩展字节模式的乱码 = 原始字节按 CP1252 展开**（0x94→U+201D、
+   0x8E→U+017D 等 23 个特殊映射），严格双射可逆——还原必须走 CP1252 逆映射
+   （见 engine.py 的 _CP1252_INV），按码点直接拆字节会损坏 GBK1 区生僻字（如 數/庫）。
+   已知取数通道缺陷实例：DrawingDB_MO_ORDER_CHECK_View_For_Rate 的 MO_text
+   MO_ID 298697 尾字节在字节模式取数时丢失（末字缺 1 字节，18 万行仅此 1 行）
 
 ## 10. 开发与验证流程
 

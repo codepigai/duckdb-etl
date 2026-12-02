@@ -693,7 +693,7 @@
         </div>
 
         <div class="p-6 space-y-5 max-h-[70vh] overflow-y-auto">
-          <!-- 一、任务信息（仅新建任务） -->
+          <!-- 一、任务信息（仅新建任务：只填任务主要信息，保存后进入任务配置添加表） -->
           <div v-if="cfgMode === 'task'" class="space-y-4">
             <div>
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">任务名称</label>
@@ -707,7 +707,7 @@
             </div>
             <div class="grid grid-cols-2 gap-4">
               <div>
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">① 选择源库</label>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">源库</label>
                 <select v-model="cfgForm.source_id" @change="onSourceChange"
                   class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
                   <option :value="null" disabled>请选择源库</option>
@@ -715,7 +715,7 @@
                 </select>
               </div>
               <div>
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">④ 选择目标库</label>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">目标库</label>
                 <select v-model="cfgForm.target_id"
                   class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
                   <option :value="null" disabled>请选择目标库</option>
@@ -724,18 +724,22 @@
               </div>
             </div>
             <div>
-              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">⑤ 目标表名前缀</label>
-              <input v-model="cfgForm.dst_prefix" @input="syncDstFromPrefix" placeholder="如 ods_"
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">目标表名前缀</label>
+              <input v-model="cfgForm.dst_prefix" placeholder="如 ods_"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
-              <div class="mt-1 text-[10px] text-slate-400">目标表名 = 前缀 + 源表名，可在下方手动调整</div>
-            </div>
-            <div class="pt-4 border-t border-slate-100 dark:border-slate-800">
-              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">② 选择源表并配置同步规则</div>
+              <div class="mt-1 text-[10px] text-slate-400">保存后进入任务配置添加同步表，目标表名将按「前缀 + 源表名」自动生成，可逐表调整</div>
             </div>
           </div>
 
-          <!-- 二、表配置（三种模式共用） -->
-          <div class="space-y-4">
+          <!-- 二、表配置（新增表 / 编辑表） -->
+          <div v-if="cfgMode === 'table'" class="space-y-4">
+            <!-- 目标表名前缀（新增表时自动拼接，取任务级配置） -->
+            <div v-if="!cfgEditId" class="flex items-center gap-2">
+              <label class="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">目标表名前缀</label>
+              <input v-model="cfgForm.dst_prefix" @input="syncDstFromPrefix" placeholder="如 ods_"
+                class="w-32 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div class="text-[10px] text-slate-400">目标表名 = 前缀 + 源表名（选择源表时自动生成，可手动调整）</div>
+            </div>
             <!-- 源表选择（可搜索下拉） -->
             <div class="relative">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">源表（输入表名匹配搜索）</label>
@@ -773,7 +777,7 @@
 
             <div class="grid grid-cols-2 gap-4">
               <div>
-                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">③ 同步模式</label>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">同步模式</label>
                 <div class="grid grid-cols-2 gap-2">
                   <button type="button" @click="cfgTable.mode = 'incremental'" :class="modeBtnClass('incremental')">
                     Incremental 增量
@@ -875,7 +879,7 @@
 
             <!-- SQL Server 索引策略（仅目标库为 mssql 时显示） -->
             <div v-if="cfgTargetIsMssql" class="pt-4 border-t border-slate-100 dark:border-slate-800">
-              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">⑥ SQL Server 索引策略</div>
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1.5">SQL Server 索引策略</div>
               <div class="grid grid-cols-2 gap-2">
                 <label class="flex items-start gap-2 px-3 py-2 border rounded-lg cursor-pointer transition"
                   :class="cfgTable.create_cci ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/40' : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'">
@@ -999,6 +1003,20 @@
                 :placeholder="createForm.role === 'target' ? '如 dbo / raw_mysql，必填' : '源库可留空'"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
+            <div v-if="createForm.type === 'mssql'" class="col-span-2">
+              <label class="flex items-start gap-2 px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
+                :class="!createForm.encrypt && 'border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/40'">
+                <input type="checkbox" v-model="createForm.encrypt" class="mt-0.5 accent-indigo-600" />
+                <div>
+                  <div class="text-xs font-medium text-slate-800 dark:text-slate-200">
+                    Encrypt 加密传输（Encrypt=false 为禁用）
+                  </div>
+                  <div class="text-[10px] text-slate-400 mt-0.5">
+                    连接 SQL Server 2008 及以下版本时需<b class="text-amber-600 dark:text-amber-400">取消勾选</b>（旧版本仅支持过时 TLS 协议，无法完成加密握手）
+                  </div>
+                </div>
+              </label>
+            </div>
           </div>
 
           <div class="p-2.5 bg-slate-50 dark:bg-slate-950 border border-slate-100 dark:border-slate-800 rounded-lg text-[11px] text-slate-500 dark:text-slate-400">
@@ -1089,6 +1107,20 @@
               </label>
               <input v-model="editForm.schema_name" placeholder="如 dbo / raw_mysql"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div v-if="editForm.type === 'mssql'" class="col-span-2">
+              <label class="flex items-start gap-2 px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
+                :class="!editForm.encrypt && 'border-amber-300 dark:border-amber-700 bg-amber-50/60 dark:bg-amber-950/40'">
+                <input type="checkbox" v-model="editForm.encrypt" class="mt-0.5 accent-indigo-600" />
+                <div>
+                  <div class="text-xs font-medium text-slate-800 dark:text-slate-200">
+                    Encrypt 加密传输（Encrypt=false 为禁用）
+                  </div>
+                  <div class="text-[10px] text-slate-400 mt-0.5">
+                    连接 SQL Server 2008 及以下版本时需<b class="text-amber-600 dark:text-amber-400">取消勾选</b>（旧版本仅支持过时 TLS 协议，无法完成加密握手）
+                  </div>
+                </div>
+              </label>
             </div>
           </div>
         </div>
@@ -1486,6 +1518,7 @@
             password: '',
             database: '',
             schema_name: '',
+            encrypt: true,
           };
           createVisible.value = true;
         };
@@ -1523,6 +1556,7 @@
                 password: f.password,
                 database: f.database.trim(),
                 schema_name: f.schema_name.trim(),
+                encrypt: f.type === 'mssql' ? f.encrypt !== false : true,
               }),
             });
             if (!res.ok) {
@@ -1552,6 +1586,7 @@
             password: '',
             database: conn.database || '',
             schema_name: conn.schema || '',
+            encrypt: conn.encrypt !== false,
             usage: conn.usage || [],
           };
           editVisible.value = true;
@@ -1573,6 +1608,7 @@
                 password: f.password,
                 database: f.database,
                 schema_name: f.schema_name,
+                encrypt: f.type === 'mssql' ? f.encrypt !== false : true,
               }),
             });
             if (!res.ok) {
@@ -1821,7 +1857,7 @@
         const openAddTable = async () => {
           cfgMode.value = 'table';
           cfgEditId.value = null;
-          cfgForm.value = { dst_prefix: 'ods_' };
+          cfgForm.value = { dst_prefix: (currentTask.value && currentTask.value.dst_prefix) || 'ods_' };
           cfgTable.value = emptyTableCfg();
           tableQuery.value = ''; colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
           srcColumns.value = [];
@@ -1832,7 +1868,7 @@
         const openEditTable = async (tbl) => {
           cfgMode.value = 'table';
           cfgEditId.value = tbl.id;
-          cfgForm.value = { dst_prefix: 'ods_' };
+          cfgForm.value = { dst_prefix: (currentTask.value && currentTask.value.dst_prefix) || 'ods_' };
           cfgTable.value = {
             src_table: tbl.src_table,
             dst_table: tbl.dst_table,
@@ -1855,9 +1891,11 @@
         const validateCfg = () => {
           const t = cfgTable.value;
           if (cfgMode.value === 'task') {
+            // 新建任务：只校验任务主要信息，保存后进入任务配置再添加表
             if (!cfgForm.value.name.trim()) return '请填写任务名称';
             if (!cfgForm.value.source_id) return '请选择源库';
             if (!cfgForm.value.target_id) return '请选择目标库';
+            return '';
           }
           if (!t.src_table) return '请选择源表';
           if (!t.dst_table || !t.dst_table.trim()) return '请填写目标表名';
@@ -1874,6 +1912,27 @@
           if (err) return alert(err);
           cfgSaving.value = true;
           try {
+            // 新建任务：只保存任务主要信息，随后进入任务配置逐张添加表
+            if (cfgMode.value === 'task') {
+              const res = await fetch('/api/tasks', {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({
+                  name: cfgForm.value.name.trim(),
+                  description: (cfgForm.value.description || '').trim(),
+                  source_id: cfgForm.value.source_id,
+                  target_id: cfgForm.value.target_id,
+                  dst_prefix: (cfgForm.value.dst_prefix || '').trim() || 'ods_',
+                }),
+              });
+              if (!res.ok) { alert('创建失败: ' + await errText(res)); return; }
+              const task = await res.json();
+              cfgVisible.value = false;
+              await loadTasks();
+              await openTask(task.id);
+              return;
+            }
+
             const t = cfgTable.value;
             // columns=null（全部字段）时保存前解析为完整字段列表
             let cols = t.columns;
@@ -1898,25 +1957,7 @@
               create_pk_index: t.create_pk_index !== false,
             };
             let res;
-            if (cfgMode.value === 'task') {
-              res = await fetch('/api/tasks', {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({
-                  name: cfgForm.value.name.trim(),
-                  description: (cfgForm.value.description || '').trim(),
-                  source_id: cfgForm.value.source_id,
-                  target_id: cfgForm.value.target_id,
-                }),
-              });
-              if (!res.ok) { alert('创建失败: ' + await errText(res)); return; }
-              const task = await res.json();
-              res = await fetch(`/api/tasks/${task.id}/tables`, {
-                method: 'POST',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify(body),
-              });
-            } else if (cfgEditId.value) {
+            if (cfgEditId.value) {
               res = await fetch(`/api/task-tables/${cfgEditId.value}`, {
                 method: 'PUT',
                 headers: { 'Content-Type': 'application/json' },
