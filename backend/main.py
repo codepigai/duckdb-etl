@@ -1,11 +1,12 @@
 import json
 from fastapi import FastAPI, BackgroundTasks, Cookie, HTTPException, Request, Response
 from fastapi.responses import FileResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
 from backend.engine import run_task, run_reorg, attach_mssql_db
-import hashlib, hmac, secrets, time, duckdb
+import hashlib, hmac, os, secrets, threading, time, duckdb
 from backend.engine import render_env
 import re
 from dotenv import set_key, unset_key, load_dotenv
@@ -37,6 +38,8 @@ class PrettyJSONMiddleware(BaseHTTPMiddleware):
 
 app = FastAPI(title="DuckDB Sync Engine")
 app.add_middleware(PrettyJSONMiddleware)
+# 静态资源（前端 vendor 依赖：Vue / Tailwind，本地化后不依赖外网 CDN）
+app.mount("/static", StaticFiles(directory="backend/static"), name="static")
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
@@ -393,9 +396,59 @@ def list_tasks():
     db.close()
     return tasks
 
+# --- 触发限流 / 并发保护（防调度风暴） ---
+# 规则：
+#   1. 并发保护（始终生效，force 也不绕过）：同一任务同一时刻只允许一个运行实例，
+#      防止多实例抢同一个 stg_ 中转表导致 CTAS 冲突（run / reorg 共用同一槽位）；
+#   2. 冷却限流（force=true 可绕过）：上一次运行成功后 10 分钟内不允许再次触发，返回 429；
+#      上一次运行失败则允许立即重试（不占用冷却额度）。
+# 状态存内存（uvicorn 单进程），进程重启后自动清零。
+TRIGGER_RATE_LIMIT_SECONDS = int(os.getenv("TRIGGER_RATE_LIMIT_SECONDS", "600"))
+
+_trigger_lock = threading.Lock()
+_trigger_state: dict = {}  # task_id -> {"in_flight": bool, "last_accept_ts": float, "last_outcome": str|None}
+
+
+def _trigger_guard(task_id: int, force: bool):
+    """触发前原子检查并占位；不满足条件抛 429。返回该任务的触发状态字典（供 _run_guarded 回写）。"""
+    now = time.time()
+    with _trigger_lock:
+        st = _trigger_state.setdefault(
+            task_id, {"in_flight": False, "last_accept_ts": 0.0, "last_outcome": None}
+        )
+        if st["in_flight"]:
+            raise HTTPException(
+                status_code=429,
+                detail=f"任务 #{task_id} 正在执行中，同一任务不允许并发运行，请稍后再试",
+            )
+        if not force and st["last_outcome"] == "SUCCESS" and now - st["last_accept_ts"] < TRIGGER_RATE_LIMIT_SECONDS:
+            wait_sec = int(TRIGGER_RATE_LIMIT_SECONDS - (now - st["last_accept_ts"])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"触发过于频繁：任务 #{task_id} {TRIGGER_RATE_LIMIT_SECONDS // 60} 分钟内只允许触发一次，约 {wait_sec} 秒后可再次触发",
+            )
+        st["in_flight"] = True
+        st["last_accept_ts"] = now
+        st["last_outcome"] = None  # 运行中
+        return st
+
+
+def _run_guarded(func, task_id: int, st: dict, **kwargs):
+    """执行运行函数并回写触发状态：成功 → 进入冷却；失败 → 允许立即重试"""
+    outcome = "FAILED"
+    try:
+        res = func(task_id, **kwargs)
+        outcome = "SUCCESS" if isinstance(res, dict) and res.get("status") == "SUCCESS" else "FAILED"
+        return res
+    finally:
+        with _trigger_lock:
+            st["in_flight"] = False
+            st["last_outcome"] = outcome
+
+
 # --- 触发同步 API（供 Rust 调度平台 & Web 手动触发） ---
 @app.post("/api/tasks/{task_id}/run")
-def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API"):
+def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API", force: bool = False):
     # 前置校验任务存在（两种触发模式统一）
     db = get_db()
     exists = db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -403,22 +456,24 @@ def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = F
     if not exists:
         raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
 
+    st = _trigger_guard(task_id, force)  # 限流检查 + 并发占位（原子）
+
     if wait:
         # 阻塞模式：给 Rust 调度平台用
-        res = run_task(task_id, trigger_by=trigger)
+        res = _run_guarded(run_task, task_id, st, trigger_by=trigger)
         if res["status"] != "SUCCESS":
             raise HTTPException(status_code=500, detail=res)
         return res
     else:
         # 异步模式：给 Web 页面点击“立即同步”用
-        background_tasks.add_task(run_task, task_id, trigger_by="MANUAL")
+        background_tasks.add_task(_run_guarded, run_task, task_id, st, trigger_by="MANUAL")
         return {"message": f"Task #{task_id} started in background"}
 
 
 # --- CCI 索引重组子任务（仅 SQL Server 目标库，可单独调用 / 单独看日志） ---
 @app.post("/api/tasks/{task_id}/reorg")
 def trigger_reorg(task_id: int, background_tasks: BackgroundTasks,
-                  wait: bool = False, trigger: str = "API", table_id: int | None = None):
+                  wait: bool = False, trigger: str = "API", table_id: int | None = None, force: bool = False):
     db = get_db()
     row = db.execute(
         "SELECT c.type AS target_type FROM tasks t JOIN connections c ON c.id = t.target_id WHERE t.id = ?",
@@ -430,10 +485,12 @@ def trigger_reorg(task_id: int, background_tasks: BackgroundTasks,
     if row["target_type"] != "mssql":
         raise HTTPException(status_code=400, detail="CCI 索引重组仅支持 SQL Server 目标库")
 
+    st = _trigger_guard(task_id, force)  # 限流检查 + 并发占位（原子，与 run 共用槽位）
+
     if wait:
         # 阻塞模式：给 Rust 调度平台用
         try:
-            res = run_reorg(task_id, trigger_by=trigger, table_id=table_id)
+            res = _run_guarded(run_reorg, task_id, st, trigger_by=trigger, table_id=table_id)
         except ValueError as e:
             raise HTTPException(status_code=400, detail=str(e))
         if res["status"] != "SUCCESS":
@@ -441,7 +498,7 @@ def trigger_reorg(task_id: int, background_tasks: BackgroundTasks,
         return res
     else:
         # 异步模式：给 Web 页面“执行重组”按钮用
-        background_tasks.add_task(run_reorg, task_id, trigger_by="MANUAL", table_id=table_id)
+        background_tasks.add_task(_run_guarded, run_reorg, task_id, st, trigger_by="MANUAL", table_id=table_id)
         return {"message": f"Task #{task_id} CCI reorg started in background"}
 
 # --- 历史日志查询 API ---

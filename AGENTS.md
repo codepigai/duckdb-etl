@@ -86,6 +86,10 @@ PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
 POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
 **CCI 重组子任务**：POST `/api/tasks/{id}/reorg?wait=true&table_id=`（仅 mssql 目标库；独立 kind='REORG' 批次与日志）
+**触发限流（防调度风暴）**：`/run` 与 `/reorg` 共用每任务触发槽位——同一任务同时刻只允许 1 个运行实例
+（`force` 也不绕过，返回 429，防 stg_ 中转表并发冲突）；上次运行**成功**后 10 分钟内重复触发返回 429
+（冷却秒数可用环境变量 `TRIGGER_RATE_LIMIT_SECONDS` 调整，默认 600）；上次运行**失败**允许立即重试；
+`?force=true` 绕过冷却（Web 手动触发默认携带；调度平台 curl 模板**不带**，保持严格限流）。限流状态存内存，进程重启清零
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
@@ -100,7 +104,8 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 - **同步任务**：列表 Task ID 列、名称/描述内联编辑、表描述列、同步字段行内折叠（2 个 + 展开）、
   新增表 / 编辑表（模式/主键/游标/回溯/字段/描述）、新建任务全流程（源库→源表搜索→同步规则→目标库→表名前缀）、
   字段选择器搜索式懒加载（同步字段默认"全部字段"态）
-- **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史（kind 徽标区分同步/重组）、逐表结果返回、`?pretty` 格式化
+- **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史（kind 徽标区分同步/重组）、逐表结果返回、`?pretty` 格式化；
+  触发限流/并发保护（429 + force 逃生口，见 API 一览"触发限流"）
 - **SQL Server 索引策略（2026-12 新增，仅 mssql 目标库）**：
   表配置可选「聚集列存储索引 CCI」+「主键唯一非聚集索引 IX」（默认全开，PG 目标库自动隐藏/忽略）；
   首次同步顺序 建表 → 写初始全量 → 建索引（逐步日志）；全量同步 DROP 干净删表重建（页回收不留残留）；
@@ -118,7 +123,8 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
    （qid/qname + norm_ident），保留字列名（group/type/user 等）不再炸解析器；
    剩余：字面量值（时间戳、水位线数值）仍 f-string 拼接，无注入防护（内部系统风险低）
 3. 增量水位线取目标表 MAX(cursor)，非严格 CDC，依赖 lookback 兜底；迟到数据极端情况可能丢
-4. 并发无锁：两任务同时跑可能冲突（stg 表按目标表名固定）
+4. 并发无锁：~~同任务并发~~ 已由 API 触发限流/并发保护挡住（2026-12，见 API 一览"触发限流"）；
+   剩余风险：**两任务**同时跑写同一目标表仍可能冲突（stg 表按目标表名固定）
 5. DuckDB 扩展 INSTALL 未锁版本；`mssql` 扩展来自 community 仓库
 6. 任务/表配置无删除接口（见 API 备注）
 7. 前端无单元测试；改动后靠浏览器实测（见下）

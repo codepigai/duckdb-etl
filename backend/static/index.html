@@ -4,11 +4,13 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DuckDB Sync Engine - 配置管理</title>
-  <script src="https://cdn.tailwindcss.com"></script>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236366f1'/%3E%3Ctext x='16' y='21' font-family='Arial,sans-serif' font-size='13' font-weight='bold' fill='%23fff' text-anchor='middle'%3EDB%3C/text%3E%3C/svg%3E" />
+  <!-- 依赖本地 vendor 化（离线可用，不再依赖外网 CDN） -->
+  <script src="/static/vendor/tailwind.js"></script>
   <script>
     tailwind.config = { darkMode: 'class' }
   </script>
-  <script src="https://unpkg.com/vue@3/dist/vue.global.prod.js"></script>
+  <script src="/static/vendor/vue.global.prod.js"></script>
   <style>
     /* 页面默认缩放 110%（等效浏览器 110% 缩放，Tailwind rem 布局随根字号整体缩放） */
     html { font-size: 17.5px; }
@@ -2124,8 +2126,14 @@
         };
 
         const triggerSync = async (task) => {
+          // 手动触发带 force=true 绕过 10 分钟冷却限流（并发保护仍然生效）
+          const res = await fetch(`/api/tasks/${task.id}/run?wait=false&trigger=MANUAL&force=true`, { method: 'POST' });
+          if (!res.ok) {
+            alert('触发失败: ' + await errText(res));
+            await loadTasks(); // 还原真实任务状态（不误显示运行中）
+            return;
+          }
           task.last_status = 'RUNNING';
-          await fetch(`/api/tasks/${task.id}/run?wait=false&trigger=MANUAL`, { method: 'POST' });
           if (selectedTaskId.value === task.id) {
             taskTab.value = 'history';
             await loadRuns(task.id);
@@ -2138,7 +2146,7 @@
           const task = currentTask.value;
           if (!task) return;
           taskTab.value = 'history';
-          const res = await fetch(`/api/tasks/${task.id}/reorg?wait=false&trigger=MANUAL`, { method: 'POST' });
+          const res = await fetch(`/api/tasks/${task.id}/reorg?wait=false&trigger=MANUAL&force=true`, { method: 'POST' });
           if (!res.ok) { alert('触发失败: ' + await errText(res)); return; }
           await loadRuns(task.id);
           startPolling(task.id);
