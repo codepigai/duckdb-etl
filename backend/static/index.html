@@ -86,10 +86,15 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🔄</span> 同步任务 (Tasks)
         </button>
-        <button @click="activeMenu = 'connections'; loadConnections()"
-          :class="activeMenu === 'connections' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+        <button @click="activeMenu = 'sources'; loadConnections()"
+          :class="activeMenu === 'sources' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
-          <span>🔌</span> 连接管理 (Connections)
+          <span>📥</span> 源库管理 (Sources)
+        </button>
+        <button @click="activeMenu = 'targets'; loadConnections()"
+          :class="activeMenu === 'targets' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>📤</span> 目标库管理 (Targets)
         </button>
         <button @click="activeMenu = 'engine'; loadEngineInfo()"
           :class="activeMenu === 'engine' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
@@ -170,13 +175,17 @@
                 </td>
                 <td class="py-4 px-5">
                   <div class="flex items-center gap-2">
-                    <span class="px-2 py-0.5 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded text-xs font-medium">
+                    <button type="button" @click.stop="gotoConn(task.source_id)"
+                      title="点击进入源库管理并定位该连接"
+                      class="px-2 py-0.5 bg-amber-50 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 border border-amber-200 dark:border-amber-800 rounded text-xs font-medium cursor-pointer hover:border-amber-400 dark:hover:border-amber-500 hover:shadow-sm transition">
                       {{ getConnName(task.source_id) }}
-                    </span>
+                    </button>
                     <span class="text-slate-400">→</span>
-                    <span class="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded text-xs font-medium">
+                    <button type="button" @click.stop="gotoConn(task.target_id)"
+                      title="点击进入目标库管理并定位该连接"
+                      class="px-2 py-0.5 bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 rounded text-xs font-medium cursor-pointer hover:border-blue-400 dark:hover:border-blue-500 hover:shadow-sm transition">
                       {{ getConnName(task.target_id) }}
-                    </span>
+                    </button>
                   </div>
                 </td>
                 <td class="py-4 px-5 text-slate-600 dark:text-slate-300">
@@ -236,9 +245,15 @@
               </span>
             </div>
             <div class="text-xs text-slate-500 dark:text-slate-400 mt-1.5 flex items-center gap-2">
-              <span>{{ getConnName(currentTask.source_id) }}</span>
+              <button type="button" @click="gotoConn(currentTask.source_id)" title="点击进入源库管理并定位该连接"
+                class="cursor-pointer hover:text-amber-600 dark:hover:text-amber-400 hover:underline transition">
+                {{ getConnName(currentTask.source_id) }}
+              </button>
               <span>→</span>
-              <span>{{ getConnName(currentTask.target_id) }}</span>
+              <button type="button" @click="gotoConn(currentTask.target_id)" title="点击进入目标库管理并定位该连接"
+                class="cursor-pointer hover:text-blue-600 dark:hover:text-blue-400 hover:underline transition">
+                {{ getConnName(currentTask.target_id) }}
+              </button>
             </div>
           </div>
           <div class="flex items-center gap-3">
@@ -517,36 +532,30 @@
         </div>
       </div>
 
-      <!-- ==================== 视图 3：连接管理 ==================== -->
-      <div v-if="activeMenu === 'connections'" class="p-8 max-w-[1400px] w-full mx-auto">
+      <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
+      <div v-if="activeMenu === 'sources' || activeMenu === 'targets'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
           <div>
-            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">连接管理</h1>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">{{ activeMenu === 'sources' ? '源库管理' : '目标库管理' }}</h1>
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">敏感信息由容器 .env 环境变量注入，此处展示已解析的连接信息</p>
           </div>
-          <button @click="openCreateConn()"
+          <button @click="openCreateConn(activeMenu === 'sources' ? 'source' : 'target')"
             class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
-            ＋ 新建连接
+            ＋ 新建{{ activeMenu === 'sources' ? '源库' : '目标库' }}
           </button>
         </div>
 
-        <!-- 源库/目标库按行配对，保证两列逐行对齐 -->
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4 items-start">
-          <div class="flex items-center gap-2">
-            <span class="w-2.5 h-2.5 rounded-full bg-amber-400"></span>
-            <h2 class="font-semibold text-slate-900 dark:text-white">源库连接 (Source)</h2>
-            <span class="text-xs text-slate-400">{{ sourceConns.length }} 个连接</span>
-          </div>
-          <div class="flex items-center gap-2">
-            <span class="w-2.5 h-2.5 rounded-full bg-blue-400"></span>
-            <h2 class="font-semibold text-slate-900 dark:text-white">目标库连接 (Target)</h2>
-            <span class="text-xs text-slate-400">{{ targetConns.length }} 个连接</span>
-          </div>
+        <div class="flex items-center gap-2 mb-4">
+          <span class="w-2.5 h-2.5 rounded-full" :class="activeMenu === 'sources' ? 'bg-amber-400' : 'bg-blue-400'"></span>
+          <h2 class="font-semibold text-slate-900 dark:text-white">{{ activeMenu === 'sources' ? '源库连接 (Source)' : '目标库连接 (Target)' }}</h2>
+          <span class="text-xs text-slate-400">{{ roleConns.length }} 个连接</span>
+        </div>
 
-          <template v-for="(row, idx) in connRows" :key="idx">
-            <div v-for="(conn, ci) in row" :key="conn ? conn.id : 'empty-' + idx + '-' + ci">
+        <!-- 连接卡片（两列网格） -->
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-x-6 gap-y-4 items-start">
+          <div v-for="conn in roleConns" :key="conn.id" :id="'conn-card-' + conn.id">
               <!-- 连接卡片（折叠式） -->
-              <div v-if="conn"
+              <div
                 class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
                 <!-- 头部：基本信息（点击展开/收起） -->
                 <div @click="toggleConn(conn)" @keydown.enter="toggleConn(conn)" tabindex="0"
@@ -647,14 +656,11 @@
                   </div>
                 </div>
               </div>
-
-              <!-- 空占位（保持两列对齐） -->
-              <div v-else
-                class="border border-dashed border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center text-sm text-slate-400">
-                暂无{{ ci === 0 ? '源库' : '目标库' }}连接
-              </div>
-            </div>
-          </template>
+          </div>
+        </div>
+        <div v-if="!roleConns.length"
+          class="border border-dashed border-slate-200 dark:border-slate-800 rounded-xl p-6 text-center text-sm text-slate-400">
+          暂无{{ activeMenu === 'sources' ? '源库' : '目标库' }}连接
         </div>
       </div>
 
@@ -1352,7 +1358,7 @@
   </div>
 
   <script>
-    const { createApp, ref, computed, onMounted } = Vue;
+    const { createApp, ref, computed, onMounted, nextTick } = Vue;
 
     createApp({
       setup() {
@@ -1493,12 +1499,9 @@
 
         const sourceConns = computed(() => connections.value.filter(c => c.role === 'source'));
         const targetConns = computed(() => connections.value.filter(c => c.role === 'target'));
+        // 当前连接页展示的连接（源库管理页 = 源库列表，目标库管理页 = 目标库列表）
+        const roleConns = computed(() => activeMenu.value === 'targets' ? targetConns.value : sourceConns.value);
         // 源库/目标库按行配对，保证两列逐行对齐
-        const connRows = computed(() => {
-          const n = Math.max(sourceConns.value.length, targetConns.value.length, 1);
-          return Array.from({ length: n }, (_, i) => [sourceConns.value[i] || null, targetConns.value[i] || null]);
-        });
-
         // --- 连接卡片折叠/展开 ---
         const expandedConns = ref([]);
         const isConnExpanded = (conn) => expandedConns.value.includes(conn.id);
@@ -1508,6 +1511,20 @@
           } else {
             expandedConns.value = [...expandedConns.value, conn.id];
           }
+        };
+
+        // --- 从任务"数据流向"跳转到对应连接页并定位展开该连接 ---
+        const gotoConn = async (connId) => {
+          const conn = connections.value.find(c => c.id === connId);
+          if (!conn) return;
+          activeMenu.value = conn.role === 'target' ? 'targets' : 'sources';
+          await loadConnections();
+          if (!expandedConns.value.includes(connId)) {
+            expandedConns.value = [...expandedConns.value, connId];
+          }
+          await nextTick();
+          const el = document.getElementById('conn-card-' + connId);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
         };
 
         const applyTheme = () => {
@@ -2274,7 +2291,7 @@
           submitAuth, logout,
           pwdVisible, pwdSaving, pwdError, pwdForm, openPwdDialog, savePassword,
           connections, tasks, currentTask, currentRuns,
-          sourceConns, targetConns, connRows, expandedConns, isConnExpanded, toggleConn,
+          sourceConns, targetConns, roleConns, expandedConns, isConnExpanded, toggleConn,
           toggleConnEnabled,
           editVisible, editSaving, editForm, deleteVisible, deleteSaving, deleteTarget,
           createVisible, createSaving, createForm, openCreateConn, onTypeChange, saveCreateConn,
@@ -2292,7 +2309,7 @@
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
-          getConnName, statusBadge, statusText, openTask,
+          getConnName, gotoConn, statusBadge, statusText, openTask,
           toggleTable, testConnection, triggerSync, copyCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn
         };
