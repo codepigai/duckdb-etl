@@ -80,7 +80,7 @@
         </div>
       </div>
 
-      <nav class="flex-1 p-3 space-y-1">
+      <nav class="flex-1 p-3 flex flex-col gap-1">
         <button @click="activeMenu = 'tasks'; selectedTaskId = null; loadTasks()"
           :class="activeMenu === 'tasks' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
@@ -96,11 +96,19 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>📤</span> 目标库管理 (Targets)
         </button>
-        <button @click="activeMenu = 'engine'; loadEngineInfo()"
-          :class="activeMenu === 'engine' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
-          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
-          <span>⚙️</span> 引擎管理 (Engine)
-        </button>
+        <!-- 管理类入口沉底，与日常操作区分 -->
+        <div class="mt-auto pt-3 border-t border-slate-800 flex flex-col gap-1">
+          <button @click="activeMenu = 'system'"
+            :class="activeMenu === 'system' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+            class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+            <span>🗄</span> 系统管理 (System)
+          </button>
+          <button @click="activeMenu = 'engine'; loadEngineInfo()"
+            :class="activeMenu === 'engine' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+            class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+            <span>⚙️</span> 引擎管理 (Engine)
+          </button>
+        </div>
       </nav>
 
       <!-- 底部用户信息 / 深色模式切换 -->
@@ -679,7 +687,98 @@
         </div>
       </div>
 
-      <!-- ==================== 视图 4：引擎管理 ==================== -->
+      <!-- ==================== 视图 4：系统管理（配置备份 / 恢复） ==================== -->
+      <div v-if="activeMenu === 'system'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6">
+          <h1 class="text-2xl font-bold text-slate-900 dark:text-white">系统管理</h1>
+          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">应用配置数据的备份与恢复（运行日志不随备份；恢复为整体覆盖操作）</p>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+          <!-- 配置备份 -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+            <h2 class="font-semibold text-slate-900 dark:text-white">📤 配置备份</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">选择备份范围，导出为 JSON 文件（可用于容灾迁移或日后恢复还原）</p>
+            <div class="space-y-2.5">
+              <label class="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" v-model="backupSources" class="w-4 h-4 accent-indigo-600 rounded" />
+                源库连接 <span class="text-xs text-slate-400">({{ sourceConns.length }} 个)</span>
+              </label>
+              <label class="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" v-model="backupTargets" class="w-4 h-4 accent-indigo-600 rounded" />
+                目标库连接 <span class="text-xs text-slate-400">({{ targetConns.length }} 个)</span>
+              </label>
+              <label class="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" v-model="backupTasks" class="w-4 h-4 accent-indigo-600 rounded" />
+                同步任务（含表配置） <span class="text-xs text-slate-400">({{ tasks.length }} 个任务)</span>
+              </label>
+              <label class="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer pt-3 mt-1 border-t border-slate-100 dark:border-slate-800">
+                <input type="checkbox" v-model="backupSecrets" class="w-4 h-4 mt-0.5 accent-amber-500 rounded" />
+                <span>
+                  包含连接凭据（.env 密码等敏感信息）
+                  <span class="block text-xs text-amber-600 dark:text-amber-400 mt-0.5">备份文件将含明文密码，恢复到新环境可直接连库，请妥善保管</span>
+                </span>
+              </label>
+            </div>
+            <button @click="doExport"
+              class="mt-4 px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
+              导出备份文件
+            </button>
+          </div>
+
+          <!-- 配置恢复 -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+            <h2 class="font-semibold text-slate-900 dark:text-white">📥 配置恢复</h2>
+            <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">从备份文件恢复配置：先校验后执行，校验不通过不做任何修改</p>
+            <input type="file" accept=".json,application/json" @change="onRestoreFile"
+              class="block w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:bg-slate-100 dark:file:bg-slate-800 file:text-slate-700 dark:file:text-slate-200 file:font-medium file:cursor-pointer" />
+
+            <div v-if="restoreSummary" class="mt-4 space-y-2.5">
+              <div class="grid grid-cols-2 gap-2">
+                <div class="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                  <div class="text-[10px] text-slate-400">备份时间</div>
+                  <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5">{{ restoreSummary.exported_at }}（v{{ restoreSummary.version }}）</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                  <div class="text-[10px] text-slate-400">备份文件</div>
+                  <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5 truncate" :title="restoreSummary.file">{{ restoreSummary.file }}</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                  <div class="text-[10px] text-slate-400">连接</div>
+                  <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5">源库 {{ restoreSummary.sources }} 个 · 目标库 {{ restoreSummary.targets }} 个</div>
+                </div>
+                <div class="p-2.5 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                  <div class="text-[10px] text-slate-400">同步任务</div>
+                  <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5">{{ restoreSummary.tasks }} 个任务 · {{ restoreSummary.tables }} 张表</div>
+                </div>
+              </div>
+              <div class="text-xs">
+                <span v-if="restoreSummary.with_secrets"
+                  class="px-2 py-0.5 rounded bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300 font-medium">含连接凭据</span>
+                <span v-else
+                  class="px-2 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400">不含凭据（恢复到新环境需手工补 .env）</span>
+              </div>
+              <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-700 dark:text-amber-300">
+                ⚠ 恢复将<b>整体覆盖</b>当前配置：不在备份中的连接/任务将被删除（含其运行历史），此操作不可撤销。
+              </div>
+            </div>
+
+            <div v-if="restoreResult" class="mt-3 p-3 rounded-lg text-xs whitespace-pre-wrap"
+              :class="restoreResult.ok
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
+                : 'bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'">
+              {{ restoreResult.text }}
+            </div>
+
+            <button @click="doRestore" :disabled="!restoreFile || restoring"
+              class="mt-4 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium rounded-lg shadow-sm transition disabled:opacity-40 disabled:cursor-not-allowed">
+              {{ restoring ? '恢复中...' : '恢复覆盖配置' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- ==================== 视图 5：引擎管理 ==================== -->
       <div v-if="activeMenu === 'engine'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-center justify-between">
           <div>
@@ -1561,6 +1660,94 @@
           } catch (e) { /* 加载失败保持原状 */ }
         };
 
+        // --- 系统管理：配置备份 / 恢复 ---
+        const backupSources = ref(true);
+        const backupTargets = ref(true);
+        const backupTasks = ref(true);
+        const backupSecrets = ref(true);      // 默认携带 .env 凭据（容灾直连）
+        const restoreFile = ref(null);        // 解析后的备份 JSON
+        const restoreSummary = ref(null);     // 文件摘要（恢复前展示）
+        const restoreResult = ref(null);      // 恢复结果
+        const restoring = ref(false);
+
+        const doExport = async () => {
+          if (!backupSources.value && !backupTargets.value && !backupTasks.value) {
+            return alert('请至少选择一个备份范围');
+          }
+          const q = new URLSearchParams({
+            sources: backupSources.value, targets: backupTargets.value,
+            tasks: backupTasks.value, with_secrets: backupSecrets.value,
+          });
+          const res = await fetch(`/api/backup/export?${q}`);
+          if (!res.ok) return alert('导出失败: ' + await errText(res));
+          const cd = res.headers.get('Content-Disposition') || '';
+          const m = cd.match(/filename="?([^";]+)"?/);
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(await res.blob());
+          a.download = m ? m[1] : `duckdb-engine-backup-${new Date().toISOString().slice(0, 19).replace(/[-:T]/g, '')}.json`;
+          a.click();
+          URL.revokeObjectURL(a.href);
+        };
+
+        const onRestoreFile = async (e) => {
+          const file = e.target.files && e.target.files[0];
+          restoreFile.value = null; restoreSummary.value = null; restoreResult.value = null;
+          if (!file) return;
+          try {
+            const data = JSON.parse(await file.text());
+            if (data.format !== 'duckdb-engine-backup') return alert('不是有效的备份文件');
+            const conns = data.connections || [];
+            const tasksIn = data.tasks || [];
+            restoreFile.value = data;
+            restoreSummary.value = {
+              file: file.name,
+              exported_at: data.exported_at || '未知',
+              version: data.version,
+              sources: conns.filter(c => c.role === 'source').length,
+              targets: conns.filter(c => c.role === 'target').length,
+              tasks: tasksIn.length,
+              tables: tasksIn.reduce((n, t) => n + ((t.tables || []).length), 0),
+              with_secrets: !!(data.env && Object.keys(data.env).length),
+            };
+          } catch (err) {
+            alert('备份文件解析失败: ' + err.message);
+          }
+        };
+
+        const doRestore = async () => {
+          if (!restoreFile.value || restoring.value) return;
+          const s = restoreSummary.value;
+          if (!confirm(`确认恢复覆盖配置？\n\n文件：${s.file}（${s.exported_at}）\n源库 ${s.sources} 个 / 目标库 ${s.targets} 个 / 任务 ${s.tasks} 个（${s.tables} 张表）\n\n不在备份中的连接/任务将被删除（含运行历史），此操作不可撤销！`)) return;
+          restoring.value = true;
+          try {
+            const res = await fetch('/api/backup/restore', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(restoreFile.value),
+            });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const d = data.detail;
+              const msg = typeof d === 'string' ? d : (d && d.message) || ('HTTP ' + res.status);
+              const problems = (d && d.problems) ? '\n- ' + d.problems.join('\n- ') : '';
+              restoreResult.value = { ok: false, text: msg + problems };
+              return;
+            }
+            restoreResult.value = {
+              ok: true,
+              text: `✓ ${data.message}：连接 删除 ${data.connections.deleted} / 写入 ${data.connections.inserted}；`
+                  + `任务 删除 ${data.tasks.deleted} / 写入 ${data.tasks.inserted}（表 ${data.tasks.tables} 张）；`
+                  + `.env 写入 ${data.env_written} 项、清理 ${data.env_cleaned} 项`,
+            };
+            await loadConnections();
+            await loadTasks();
+          } catch (err) {
+            restoreResult.value = { ok: false, text: '恢复请求失败: ' + err.message };
+          } finally {
+            restoring.value = false;
+          }
+        };
+
         const loadConnections = async () => {
           const res = await fetch('/api/connections');
           const data = await res.json();
@@ -2351,6 +2538,9 @@
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
+          backupSources, backupTargets, backupTasks, backupSecrets,
+          restoreFile, restoreSummary, restoreResult, restoring,
+          doExport, onRestoreFile, doRestore,
           getConnName, gotoConn, statusBadge, statusText, openTask,
           triggerOneTable, copyTableCurl,
           toggleTable, testConnection, triggerSync, copyCurl,

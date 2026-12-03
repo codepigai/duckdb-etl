@@ -9,7 +9,7 @@ from backend.engine import run_task, run_reorg, attach_mssql_db
 import hashlib, hmac, os, secrets, threading, time, duckdb
 from backend.engine import render_env, qts, tsql_literal, split_src_name
 import re
-from dotenv import set_key, unset_key, load_dotenv
+from dotenv import set_key, unset_key, load_dotenv, dotenv_values
 
 
 class PrettyJSONMiddleware(BaseHTTPMiddleware):
@@ -826,6 +826,236 @@ def engine_info():
         ],
         "packages": packages,
     }
+
+
+# --- 系统管理 API：配置备份 / 恢复（Web 登录会话鉴权，运行日志不随备份） ---
+BACKUP_FORMAT = "duckdb-engine-backup"
+BACKUP_VERSION = 1
+ENV_SUFFIXES = ("HOST", "PORT", "USER", "PASSWORD", "DB", "SCHEMA")
+
+
+def _require_session(session: str) -> str:
+    """备份/恢复属管理操作，校验 Web 登录会话（业务调度 API 保持无鉴权不变）"""
+    user = session_user(session)
+    if not user:
+        raise HTTPException(status_code=401, detail="请先登录后再执行备份/恢复操作")
+    return user
+
+
+def _backup_conn_dict(r) -> dict:
+    return {
+        "id": r["id"], "name": r["name"], "role": r["role"], "type": r["type"],
+        "dsn": r["dsn"], "schema_name": r["schema_name"] or "",
+        "env_prefix": r["env_prefix"] or "", "enabled": int(r["enabled"] or 0),
+    }
+
+
+def _backup_table_dict(t) -> dict:
+    return {
+        "id": t["id"], "src_table": t["src_table"], "dst_table": t["dst_table"],
+        "mode": t["mode"], "pk_cols": json.loads(t["pk_cols"] or "[]"),
+        "cursor_col": t["cursor_col"] or "", "lookback_minutes": int(t["lookback_minutes"] or 0),
+        "columns": json.loads(t["columns"] or "[]"), "description": t["description"] or "",
+        "create_cci": bool(t["create_cci"]), "create_pk_index": bool(t["create_pk_index"]),
+        "enabled": bool(t["enabled"]),
+    }
+
+
+@app.get("/api/backup/export")
+def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True,
+                  with_secrets: bool = True, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """导出配置备份（JSON 文件下载）：可选源库/目标库/同步任务（含表配置），运行日志不随备份。
+    with_secrets=true 时附带各连接的 .env 凭据（备份文件含明文密码，需妥善保管）"""
+    _require_session(session)
+    if not (sources or targets or tasks):
+        raise HTTPException(status_code=400, detail="请至少选择一个备份范围")
+
+    db = get_db()
+    conn_rows = []
+    if sources or targets:
+        roles = [r for r, on in (("source", sources), ("target", targets)) if on]
+        marks = ",".join("?" * len(roles))
+        conn_rows = db.execute(
+            f"SELECT * FROM connections WHERE role IN ({marks}) ORDER BY role, id", roles
+        ).fetchall()
+    task_rows, table_rows = [], []
+    if tasks:
+        task_rows = db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
+        table_rows = db.execute("SELECT * FROM task_tables ORDER BY task_id, id").fetchall()
+    db.close()
+
+    tbls_by_task = {}
+    for t in table_rows:
+        tbls_by_task.setdefault(t["task_id"], []).append(_backup_table_dict(t))
+    payload = {
+        "format": BACKUP_FORMAT,
+        "version": BACKUP_VERSION,
+        "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "scope": {"sources": sources, "targets": targets, "tasks": tasks},
+        "with_secrets": with_secrets,
+        "connections": [_backup_conn_dict(r) for r in conn_rows],
+        "tasks": [
+            {
+                "id": t["id"], "name": t["name"], "description": t["description"] or "",
+                "source_id": t["source_id"], "target_id": t["target_id"],
+                "dst_prefix": t["dst_prefix"] or "ods_",
+                "tables": tbls_by_task.get(t["id"], []),
+            }
+            for t in task_rows
+        ],
+    }
+    if with_secrets and conn_rows:
+        # 连接凭据只存于 .env：按各连接的环境变量前缀收集（备份文件将含明文密码）
+        env_all = dotenv_values(ENV_PATH)
+        env = {}
+        for r in conn_rows:
+            prefix = r["env_prefix"] or infer_env_prefix(r["dsn"])
+            for k, v in env_all.items():
+                if v is not None and prefix and k.startswith(f"{prefix}_"):
+                    env[k] = v
+        payload["env"] = env
+
+    fname = f"duckdb-engine-backup-{time.strftime('%Y%m%d-%H%M%S')}.json"
+    return Response(
+        content=json.dumps(payload, ensure_ascii=False, indent=2),
+        media_type="application/json",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.post("/api/backup/restore")
+def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """恢复配置备份（整体覆盖）：备份文件里含的任务/连接类别将整体替换现有配置；
+    运行日志不随备份，被删除任务的历史日志一并清理（保留任务的日志跟随 ID 保留）。
+    校验不通过时整体拒绝、不做任何修改（all-or-nothing）"""
+    _require_session(session)
+    if not isinstance(payload, dict) or payload.get("format") != BACKUP_FORMAT:
+        raise HTTPException(status_code=400, detail="不是有效的备份文件（format 标识不符）")
+    if payload.get("version") != BACKUP_VERSION:
+        raise HTTPException(status_code=400,
+                            detail=f"备份版本 {payload.get('version')} 不受支持（当前支持 v{BACKUP_VERSION}）")
+
+    conns = payload.get("connections") or []
+    tasks_p = payload.get("tasks") or []
+    env_p = payload.get("env") or {}
+    if not conns and not tasks_p:
+        raise HTTPException(status_code=400, detail="备份文件不含可恢复的配置（连接与任务均为空）")
+    roles = {c.get("role") for c in conns}
+    if not roles <= {"source", "target"}:
+        raise HTTPException(status_code=400, detail="备份文件包含非法的连接角色")
+
+    db = get_db()
+    cur_conns = db.execute("SELECT * FROM connections").fetchall()
+    cur_tasks = db.execute("SELECT * FROM tasks").fetchall()
+
+    # --- 恢复前完整性校验（不通过则整体拒绝） ---
+    replaced_roles = roles          # 将被备份内容整体替换的角色
+    final_ids = {
+        r: ({c["id"] for c in conns if c.get("role") == r} if r in replaced_roles
+            else {c["id"] for c in cur_conns if c["role"] == r})
+        for r in ("source", "target")
+    }
+    problems = []
+    if tasks_p:
+        for t in tasks_p:
+            if t.get("source_id") not in final_ids["source"]:
+                problems.append(f"任务「{t.get('name')}」的源库连接 ID={t.get('source_id')} 不在恢复后的连接集合中")
+            if t.get("target_id") not in final_ids["target"]:
+                problems.append(f"任务「{t.get('name')}」的目标库连接 ID={t.get('target_id')} 不在恢复后的连接集合中")
+    elif conns:
+        # 只恢复连接不恢复任务：现有任务不得引用将被删除的连接
+        keep_ids = {c["id"] for c in conns}
+        by_id = {c["id"]: c for c in cur_conns}
+        for t in cur_tasks:
+            for label, cid in (("源库", t["source_id"]), ("目标库", t["target_id"])):
+                row = by_id.get(cid)
+                if row and row["role"] in replaced_roles and cid not in keep_ids:
+                    problems.append(f"现有任务「{t['name']}」引用的{label}连接 ID={cid} 将被删除（备份中不含任务，请连同任务一起恢复）")
+    if problems:
+        db.close()
+        raise HTTPException(status_code=400,
+                            detail={"message": "恢复校验未通过，本次未做任何修改", "problems": problems})
+
+    summary = {"connections": {"deleted": 0, "inserted": 0},
+               "tasks": {"deleted": 0, "inserted": 0, "tables": 0},
+               "env_written": 0, "env_cleaned": 0}
+
+    # --- 1. 任务整体替换（先任务后连接，引用不悬空；日志仅清理被删除任务的） ---
+    if tasks_p:
+        keep_task_ids = {t["id"] for t in tasks_p}
+        del_ids = [t["id"] for t in cur_tasks if t["id"] not in keep_task_ids]
+        if del_ids:
+            marks = ",".join("?" * len(del_ids))
+            db.execute(f"DELETE FROM task_run_details WHERE run_id IN "
+                       f"(SELECT id FROM task_runs WHERE task_id IN ({marks}))", del_ids)
+            db.execute(f"DELETE FROM task_runs WHERE task_id IN ({marks})", del_ids)
+        db.execute("DELETE FROM task_tables")
+        db.execute("DELETE FROM tasks")
+        summary["tasks"]["deleted"] = len(del_ids)
+        for t in tasks_p:
+            db.execute(
+                "INSERT INTO tasks (id, name, description, source_id, target_id, dst_prefix, "
+                "last_status, last_run_at) VALUES (?, ?, ?, ?, ?, ?, 'IDLE', '')",
+                (t["id"], t["name"], t.get("description") or "", t["source_id"], t["target_id"],
+                 t.get("dst_prefix") or "ods_"),
+            )
+            summary["tasks"]["inserted"] += 1
+            for tb in t.get("tables") or []:
+                db.execute(
+                    "INSERT INTO task_tables (id, task_id, src_table, dst_table, mode, pk_cols, "
+                    "cursor_col, lookback_minutes, columns, description, enabled, create_cci, "
+                    "create_pk_index) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (tb["id"], t["id"], tb["src_table"], tb["dst_table"], tb.get("mode") or "full",
+                     json.dumps(tb.get("pk_cols") or []), tb.get("cursor_col") or "",
+                     int(tb.get("lookback_minutes") or 0), json.dumps(tb.get("columns") or []),
+                     tb.get("description") or "", 1 if tb.get("enabled", True) else 0,
+                     1 if tb.get("create_cci", True) else 0, 1 if tb.get("create_pk_index", True) else 0),
+                )
+                summary["tasks"]["tables"] += 1
+
+    # --- 2. 连接按角色整体替换 ---
+    del_conns = []
+    if conns:
+        keep_ids = {c["id"] for c in conns}
+        del_conns = [c for c in cur_conns if c["role"] in replaced_roles and c["id"] not in keep_ids]
+        for r in replaced_roles:
+            db.execute("DELETE FROM connections WHERE role = ?", (r,))
+        summary["connections"]["deleted"] = len(del_conns)
+        for c in conns:
+            db.execute(
+                "INSERT INTO connections (id, name, role, type, dsn, schema_name, env_prefix, enabled) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (c["id"], c["name"], c["role"], c["type"], c["dsn"],
+                 c.get("schema_name") or "", c.get("env_prefix") or "", int(c.get("enabled", 1))),
+            )
+            summary["connections"]["inserted"] += 1
+
+    # --- 3. .env：清理消失连接的变量 + 写入备份凭据 ---
+    if del_conns:
+        kept_prefixes = set()
+        for r in db.execute("SELECT env_prefix, dsn FROM connections").fetchall():
+            p = r["env_prefix"] or infer_env_prefix(r["dsn"])
+            if p:
+                kept_prefixes.add(p)
+        for c in del_conns:
+            prefix = c["env_prefix"] or infer_env_prefix(c["dsn"])
+            if prefix and prefix not in kept_prefixes:
+                for suffix in ENV_SUFFIXES:
+                    try:
+                        unset_key(ENV_PATH, f"{prefix}_{suffix}")
+                        summary["env_cleaned"] += 1
+                    except Exception:
+                        pass
+    if env_p:
+        for k, v in env_p.items():
+            set_key(ENV_PATH, str(k), str(v))
+            summary["env_written"] += 1
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
+
+    db.commit()
+    db.close()
+    summary["message"] = "恢复完成"
+    return summary
 
 
 # --- 源库元数据发现 API（表/字段选择用） ---

@@ -100,6 +100,10 @@ POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
+**系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
+（JSON 附件下载，可选源库/目标库/同步任务（含表配置），运行日志不随备份；with_secrets 默认 true 附带 .env 凭据）；
+POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替换现有配置，先校验后执行、校验不通过整体拒绝，
+被删除任务的运行日志一并清理、保留任务日志跟随 ID 保留）
 **通用**：任意接口带 `?pretty=true` → JSON 缩进格式化输出（调度平台日志可读），默认紧凑
 
 > 注意：暂无 DELETE tasks / task-tables 接口（表配置可用 enabled 开关停用）；如需要可补。
@@ -126,6 +130,9 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
   界面"维护子任务"Tab 单独触发/复制调度命令/看记录；定期重组由 Rust 调度平台按周期调用
 - **登录**：默认需登录才能进控制台，唯一管理员账号密码在首次登录时设置（≥6 位，PBKDF2 加盐存储），
   支持登出与修改密码（改密后其他会话失效）；仅门禁页面，业务 API 保持无鉴权供调度平台调用
+- **系统管理（配置备份/恢复）**：导航新增"系统管理"页——导出可选源库/目标库/同步任务（含表配置）、
+  可选携带 .env 凭据（默认带，容灾直连）；恢复为整体覆盖（先校验引用完整性后执行，不通过零修改），
+  界面恢复前展示备份摘要与覆盖警告；备份/恢复接口需登录会话
 
 ## 9. 已知技术债 / 待办
 
