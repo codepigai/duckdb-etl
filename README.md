@@ -1,0 +1,113 @@
+# DuckDB Sync Engine
+
+> 基于 DuckDB 联邦查询的轻量级 ETL / 数据同步服务
+
+## 简介
+
+把 **MySQL / SQL Server / PostgreSQL** 源库的数据，通过 DuckDB 联邦查询（ATTACH 外部数据库）同步到
+**SQL Server / PostgreSQL** 目标数仓。提供 Web 控制台管理连接、任务与表配置，支持外部调度平台
+（如 Rust 调度器）通过 HTTP 触发同步，支持全量与增量两种同步模式，单容器部署、开箱即用。
+
+## 功能特性
+
+- **连接管理**：源库 / 目标库分页管理，连接测试、启用开关；密码只存 `.env` 环境变量，配置里仅占位符
+- **同步任务**：一个任务多张表，每表独立配置全量 / 增量模式、主键 / 游标 / 回溯分钟、字段裁剪
+- **表级触发**：同一任务的表可按不同 cron 分时调度（`run` 接口 `table_id` 参数）
+- **增量同步**：目标表水位线（`MAX(cursor)`）+ 回溯兜底，幂等 Upsert；全量支持干净删表重建
+- **SQL Server 深度支持**：GBK 中文乱码解码管线、SQL Server 2008 兼容、CCI / IX 索引策略与重组子任务
+- **同实例跨库取表**：mssql 源支持 `库.schema.表` 三段限定名，无需额外配置连接
+- **可靠性**：触发限流 / 并发保护（防调度风暴）、运行日志逐表记录（行数 / 耗时 / 水位线 / 错误）
+- **运行看板**：当日与累计运行统计、每日 / 每月处理量趋势图、耗时 TOP5、资产概览
+- **备份恢复**：连接 / 任务 / 表配置导出 JSON（可选携带凭据），一键覆盖恢复（先校验后执行）
+- **登录认证**：Web 控制台门禁（业务 API 保持无鉴权，供调度平台调用）
+
+## 技术栈
+
+- Python 3.11 + FastAPI + Uvicorn
+- DuckDB（mysql_scanner / postgres_scanner / mssql 扩展，预置于 `extensions/`）
+- SQLite 元数据库（`data/meta.db`，启动自动建表与迁移）
+- 前端：单文件 Vue 3 + Tailwind（依赖本地化，无构建步骤）
+- 部署：Docker Compose 单容器
+
+## 快速部署
+
+### 环境要求
+
+- Docker 与 Docker Compose
+- 服务器能访问源库与目标库网络
+
+### 部署步骤
+
+```bash
+# 1. 获取代码
+git clone <仓库地址>
+cd Duckdb-ETL
+
+# 2. 准备环境变量文件（连接密码由控制台保存时自动回写，初始可为空模板）
+cp .env.example .env
+
+# 3. 构建并启动
+docker compose up -d --build
+
+# 4. 打开控制台（默认端口 8111）
+#    http://<服务器IP>:8111
+```
+
+首次访问按引导**设置管理员账号**，然后在控制台中：
+
+1. **源库管理 / 目标库管理**：新建连接（保存时凭据自动写入 `.env`）
+2. **同步任务**：新建任务 → 添加同步表（选表 / 模式 / 主键 / 游标 / 字段）
+3. **（可选）调度接入**：任务页「复制 Rust 调度命令」或表配置行 📋 复制表级命令，
+   配置到外部调度平台的 cron 即可
+
+> **说明**
+> - `data/meta.db` 由应用启动时自动初始化，无需手工建库；`data/` 目录已含 `.gitkeep`
+> - `.env` 与 `data/` 均已 gitignore，不会进入版本库
+> - `extensions/` 预置 DuckDB 扩展，避免容器重建时重复下载
+
+### 不用 Docker 手动运行
+
+```bash
+pip install -r requirements.txt
+cp .env.example .env
+uvicorn backend.main:app --host 0.0.0.0 --port 8111
+```
+
+## 调度接入（API 示例）
+
+```bash
+# 同步任务全部启用表（阻塞至执行完，返回逐表结果）
+curl -X POST "http://<host>:8111/api/tasks/1/run?wait=true&pretty=true"
+
+# 只同步指定表（按表分时调度）
+curl -X POST "http://<host>:8111/api/tasks/1/run?wait=true&table_id=3"
+
+# CCI 索引重组子任务（仅 SQL Server 目标库）
+curl -X POST "http://<host>:8111/api/tasks/1/reorg?wait=true"
+```
+
+- 不带 `table_id` = 跑全部启用表（向后兼容）；`wait=true` 阻塞返回，适合调度平台
+- 同一任务 10 分钟内只允许触发一次（防调度风暴），手动触发可带 `?force=true` 绕过冷却
+- 任意接口支持 `?pretty=true` 格式化 JSON 输出
+
+## 目录结构
+
+```
+├── backend/
+│   ├── main.py            # FastAPI 接口 + 中间件
+│   ├── engine.py          # 同步引擎（ATTACH / 抽取 / 写入 / 索引）
+│   ├── models.py          # SQLite 元数据模型（启动自动迁移）
+│   ├── mssql_ddl.py       # SQL Server DDL 通道（索引 / 干净删表）
+│   └── static/index.html  # Web 控制台（单文件 Vue3 + Tailwind）
+├── extensions/            # 预编译 DuckDB 扩展
+├── data/                  # 运行元数据（meta.db，gitignore）
+├── docker-compose.yaml
+├── Dockerfile
+└── requirements.txt
+```
+
+## 注意事项
+
+- **SQL Server 2008**：连接配置需禁用 TLS（取消勾选「Encrypt 加密传输」，DSN 带 `Encrypt=false`）
+- **备份文件**：选择「包含连接凭据」时备份 JSON 含明文密码，请妥善保管
+- **运行日志**不随备份导出；恢复为整体覆盖操作，执行前界面会展示摘要并二次确认
