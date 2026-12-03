@@ -66,10 +66,38 @@ def qname(*parts: str) -> str:
     return ".".join(qid(p) for p in parts)
 
 
+def qts(name: str) -> str:
+    """T-SQL 标识符引用（方括号）：转义 ] 防标识符逃逸。
+    拼入 mssql_scan 的 T-SQL 文本前整体过 tsql_literal 转义单引号"""
+    return "[" + norm_ident(name).replace("]", "]]") + "]"
+
+
+def tsql_literal(tsql: str) -> str:
+    """整段 T-SQL 嵌入 mssql_scan('alias', '<T-SQL>') 单引号字符串：单引号翻倍。
+    注意对整段只做一次转义（内部标识符值不要再单独转义）"""
+    return tsql.replace("'", "''")
+
+
+def split_src_name(src_t: str) -> tuple:
+    """拆源表限定名为 (database, schema, table)，空串表示未指定。
+    三段 = 库.schema.表（仅 mssql 源支持跨库）；两段 = schema.表；一段 = 表"""
+    parts = [norm_ident(p) for p in str(src_t).split(".")]
+    if len(parts) == 1:
+        return "", "", parts[0]
+    if len(parts) == 2:
+        return "", parts[0], parts[1]
+    if len(parts) == 3:
+        return parts[0], parts[1], parts[2]
+    raise ValueError(f"源表名不支持超过三段的限定名: {src_t}")
+
+
 def src_ref(src_t: str) -> str:
-    """源表 SQL 引用：支持 schema.table 限定名（非默认 schema 的表），裸表名保持原行为"""
+    """源表 SQL 引用（mysql/postgres）：支持 schema.table 限定名，裸表名保持原行为。
+    三段限定名（库.schema.表）仅 mssql 源支持（走 src_relation 的 T-SQL 通路），此处拒绝"""
     if "." in src_t:
         schema, tbl = src_t.split(".", 1)
+        if "." in tbl:
+            raise ValueError(f"源表名 {src_t} 仅 SQL Server 源支持三段限定名（库.schema.表）")
         return f"src.{qid(schema)}.{qid(tbl)}"
     return f"src.{qid(src_t)}"
 
@@ -96,24 +124,40 @@ def attach_mssql_db(con, dsn: str, alias: str, read_only: bool = False):
 def mssql_columns_meta(con, alias: str, tbl: str):
     """源表列元数据 (schema, {列名: 类型})。
 
+    支持三段限定名（库.schema.表）跨库取元数据：跨库时 duckdb_columns() 看不到其他库，
+    直接查服务端 [{库}].INFORMATION_SCHEMA.COLUMNS。
+
     duckdb_columns() 的元数据查询含 THROW 语法（SQL Server 2012+），2008 及以下会失败，
     失败时回退 INFORMATION_SCHEMA（2008 兼容）。
     """
-    short = tbl.split(".", 1)[-1]
-    explicit_schema = tbl.split(".", 1)[0] if "." in tbl else ""
-    try:
+    db, explicit_schema, short = split_src_name(tbl)
+    if db:
+        where = f"TABLE_NAME = '{short}'"
+        if explicit_schema:
+            where += f" AND TABLE_SCHEMA = '{explicit_schema}'"
+        inner = (f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM {qts(db)}.INFORMATION_SCHEMA.COLUMNS "
+                 f"WHERE {where} ORDER BY ORDINAL_POSITION")
         rows = con.execute(
-            "SELECT schema_name, column_name, data_type FROM duckdb_columns() "
-            "WHERE database_name = ? AND table_name = ?",
-            (alias, short),
+            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
         ).fetchall()
-    except Exception:
-        esc = short.replace("'", "''")
-        rows = con.execute(
-            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', "
-            f"'SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE TABLE_NAME = ''{esc}'' ORDER BY ORDINAL_POSITION')"
-        ).fetchall()
+    else:
+        try:
+            sql = ("SELECT schema_name, column_name, data_type FROM duckdb_columns() "
+                   "WHERE database_name = ? AND table_name = ?")
+            params = [alias, short]
+            if explicit_schema:
+                sql += " AND schema_name = ?"
+                params.append(explicit_schema)
+            rows = con.execute(sql, params).fetchall()
+        except Exception:
+            where = f"TABLE_NAME = '{short}'"
+            if explicit_schema:
+                where += f" AND TABLE_SCHEMA = '{explicit_schema}'"
+            inner = ("SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                     f"WHERE {where} ORDER BY ORDINAL_POSITION")
+            rows = con.execute(
+                f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
+            ).fetchall()
     schema = explicit_schema
     if not schema:
         schemas = {r[0] for r in rows}
@@ -134,23 +178,26 @@ def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "") -> 
         ref = src_ref(src_t)
         return f"{ref} WHERE {where_sql}" if where_sql else ref
 
-    tbl = src_t.split(".", 1)[-1]
-    # 识别非 Unicode 字符列（需转换），同时解析裸表名所在 schema（2008 兼容回退）
-    schema, ty_map = mssql_columns_meta(con, "src", src_t)
+    db, schema, tbl = split_src_name(src_t)
+    # 识别非 Unicode 字符列（需转换），同时解析裸表名所在 schema（2008 兼容回退）；
+    # 三段名（库.schema.表）跨库取数：T-SQL 三段名 [库].[schema].[表]，同连接直读
+    resolved_schema, ty_map = mssql_columns_meta(con, "src", src_t)
+    schema = schema or resolved_schema
     non_uni = [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
     proj = []
     for c in cols:
         if c in non_uni:
-            proj.append(f"CONVERT(NVARCHAR(MAX), [{c}]) AS [{c}]")
+            proj.append(f"CONVERT(NVARCHAR(MAX), {qts(c)}) AS {qts(c)}")
         else:
-            proj.append(f"[{c}]")
+            proj.append(qts(c))
     # 注意：WHERE 中不可出现 varchar 列谓词——那会触发扩展的“解码模式”
     # （对非法字节行报提供程序 7339 错误）。字节模式返回 GBK 乱码（可逆），
     # 由调用方经 BLOB 还原 + 服务端 TRY_CONVERT 解码（见 run_task）。
-    inner = f"SELECT {', '.join(proj)} FROM [{schema}].[{tbl}]"
+    tbl_ref = f"{qts(db)}.{qts(schema)}.{qts(tbl)}" if db else f"{qts(schema)}.{qts(tbl)}"
+    inner = f"SELECT {', '.join(proj)} FROM {tbl_ref}"
     if where_sql:
         inner += f" WHERE {where_sql}"
-    return f"mssql_scan('src', '{inner.replace(chr(39), chr(39) * 2)}')"
+    return f"mssql_scan('src', '{tsql_literal(inner)}')"
 
 
 def non_uni_columns(con, src_t: str, cols: list) -> list:
@@ -368,11 +415,11 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
                         where_sql = ""
                     elif isinstance(max_ts, datetime):
                         watermark_str = (max_ts - timedelta(minutes=lookback)).strftime("%Y-%m-%d %H:%M:%S")
-                        where_sql = (f"[{cursor_col}] >= '{watermark_str}'" if is_mssql_src
+                        where_sql = (f"{qts(cursor_col)} >= '{watermark_str}'" if is_mssql_src
                                      else f"{qid(cursor_col)} >= TIMESTAMP '{watermark_str}'")
                     elif isinstance(max_ts, (int, float)):
                         watermark_str = str(int(max_ts))
-                        where_sql = (f"[{cursor_col}] >= {watermark_str}" if is_mssql_src
+                        where_sql = (f"{qts(cursor_col)} >= {watermark_str}" if is_mssql_src
                                      else f"{qid(cursor_col)} >= {watermark_str}")
                         if lookback:
                             _log(logs, f"[INCR] 游标 {cursor_col} 为数值类型（自增键增量），"

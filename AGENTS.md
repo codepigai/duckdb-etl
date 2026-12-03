@@ -55,6 +55,9 @@
 9. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
 10. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
    其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`。
+   **mssql 源支持同实例跨库**：三段限定名 `库.schema.表`（如 `FSDBA1.dbo.视图`），取数走
+   `mssql_scan` 内层 T-SQL 三段名 `[库].[schema].[表]`（无需额外 ATTACH），跨库元数据查
+   `[{库}].INFORMATION_SCHEMA`，GBK 解码管线跨库同样生效（三段名仅 mssql 源，保存配置时校验段数）。
    **引擎拼 SQL 时所有标识符（表/列/游标/主键）统一双引号引用**（engine.py 的 qid/qname），
    兼容 `group`/`type`/`user` 等保留字列名；配置里历史遗留的 MySQL 反引号包裹名
    （如 `` `position` ``）由 norm_ident 自动剥除，语义不变
@@ -82,7 +85,9 @@
 **连接**：GET `/api/connections`（含解析后展示信息 + 关联任务）、POST（新建，回写 .env）、
 PUT `/api/connections/{id}`（编辑）、DELETE（被任务引用 409 拦截，force 强删，清理 .env）、
 PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
-**元数据发现**：GET `/api/connections/{id}/tables`、GET `/api/connections/{id}/columns?table=`
+**元数据发现**：GET `/api/connections/{id}/tables`、GET `/api/connections/{id}/columns?table=`、
+GET `/api/connections/{id}/databases`（源库数据库清单，mssql 查 sys.databases）；
+`/tables`、`/columns` 均支持 `database=` 参数跨库选表（仅 mssql 源），`columns` 的 `table` 参数收三段名 `库.schema.表`
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
 POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
 **CCI 重组子任务**：POST `/api/tasks/{id}/reorg?wait=true&table_id=`（仅 mssql 目标库；独立 kind='REORG' 批次与日志）
@@ -104,6 +109,8 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 - **同步任务**：列表 Task ID 列、名称/描述内联编辑、表描述列、同步字段行内折叠（2 个 + 展开）、
   新增表 / 编辑表（模式/主键/游标/回溯/字段/描述）、新建任务全流程（源库→源表搜索→同步规则→目标库→表名前缀）、
   字段选择器搜索式懒加载（同步字段默认"全部字段"态）
+- **mssql 源同实例跨库取表**：表配置弹窗"源库数据库"输入（datalist 下拉库清单），切换库重载表清单，
+  选中自动拼「库.schema.表」三段名；全量/增量、GBK 解码管线跨库已实测（FSDBA1 15 万行视图验证）
 - **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史（kind 徽标区分同步/重组）、逐表结果返回、`?pretty` 格式化；
   触发限流/并发保护（429 + force 逃生口，见 API 一览"触发限流"）
 - **SQL Server 索引策略（2026-12 新增，仅 mssql 目标库）**：

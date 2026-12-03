@@ -7,7 +7,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
 from backend.engine import run_task, run_reorg, attach_mssql_db
 import hashlib, hmac, os, secrets, threading, time, duckdb
-from backend.engine import render_env
+from backend.engine import render_env, qts, tsql_literal, split_src_name
 import re
 from dotenv import set_key, unset_key, load_dotenv
 
@@ -134,8 +134,15 @@ def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {t}")
 
 
-def probe_tables(con: duckdb.DuckDBPyConnection, alias: str) -> list:
-    """表清单 [(schema, table, type)]；duckdb_tables() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA"""
+def probe_tables(con: duckdb.DuckDBPyConnection, alias: str, database: str = "") -> list:
+    """表清单 [(schema, table, type)]；duckdb_tables() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA。
+    database 非空时查同实例指定库（[{库}].INFORMATION_SCHEMA.TABLES，仅 mssql 源，含视图）"""
+    if database:
+        inner = (f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM {qts(database)}.INFORMATION_SCHEMA.TABLES "
+                 "ORDER BY TABLE_SCHEMA, TABLE_NAME")
+        return con.execute(
+            f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
+        ).fetchall()
     try:
         rows = con.execute(
             "SELECT schema_name, table_name, 'TABLE' FROM duckdb_tables() "
@@ -153,20 +160,30 @@ def probe_tables(con: duckdb.DuckDBPyConnection, alias: str) -> list:
     ).fetchall()
 
 
-def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str) -> list:
-    """字段清单 [(schema, column, data_type)]；duckdb_columns() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA"""
-    try:
+def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str,
+                  schema: str = "", database: str = "") -> list:
+    """字段清单 [(schema, column, data_type)]；duckdb_columns() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA。
+    schema/database 非空时按限定名精确过滤；跨库（database）只能走服务端 INFORMATION_SCHEMA"""
+    schema_cond = f" AND TABLE_SCHEMA = '{schema}'" if schema else ""
+    if database:
+        inner = (f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM {qts(database)}.INFORMATION_SCHEMA.COLUMNS "
+                 f"WHERE TABLE_NAME = '{tbl}'{schema_cond} ORDER BY ORDINAL_POSITION")
         return con.execute(
-            "SELECT schema_name, column_name, data_type FROM duckdb_columns() "
-            "WHERE database_name = ? AND table_name = ? ORDER BY schema_name, column_index",
-            (alias, tbl),
+            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
         ).fetchall()
+    try:
+        sql = ("SELECT schema_name, column_name, data_type FROM duckdb_columns() "
+               "WHERE database_name = ? AND table_name = ?")
+        params = [alias, tbl]
+        if schema:
+            sql += " AND schema_name = ?"
+            params.append(schema)
+        return con.execute(sql + " ORDER BY schema_name, column_index", params).fetchall()
     except Exception:
-        esc = tbl.replace("'", "''")
+        inner = ("SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
+                 f"WHERE TABLE_NAME = '{tbl}'{schema_cond} ORDER BY ORDINAL_POSITION")
         return con.execute(
-            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', "
-            f"'SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
-            f"WHERE TABLE_NAME = ''{esc}'' ORDER BY TABLE_SCHEMA, ORDINAL_POSITION')"
+            f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
         ).fetchall()
 
 
@@ -178,6 +195,12 @@ def default_schema(row) -> str:
         m = re.search(r"database=([^\s;]+)", dsn, re.IGNORECASE)
         return m.group(1) if m else ""
     return "public" if t == "postgres" else ("dbo" if t == "mssql" else "")
+
+
+def conn_default_db(row) -> str:
+    """连接的默认数据库（{PREFIX}_DB 环境变量，跨库选表的默认值来源）"""
+    prefix = row["env_prefix"] or infer_env_prefix(row["dsn"])
+    return resolve_env_var(f"{prefix}_DB").strip()
 
 @app.on_event("startup")
 def on_startup():
@@ -795,13 +818,40 @@ def engine_info():
 
 
 # --- 源库元数据发现 API（表/字段选择用） ---
-@app.get("/api/connections/{conn_id}/tables")
-def list_source_tables(conn_id: int):
+@app.get("/api/connections/{conn_id}/databases")
+def list_source_databases(conn_id: int):
+    """源库数据库清单（mssql 同实例跨库选表用）；非 mssql 源只返回连接默认库"""
     row = get_conn_row(conn_id)
+    default_db = conn_default_db(row)
+    if row["type"] != "mssql":
+        return {"default": default_db, "databases": [default_db] if default_db else []}
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = probe_tables(con, "srcdb")
+        inner = ("SELECT name FROM sys.databases WHERE state = 0 "
+                 "AND name NOT IN ('master', 'model', 'msdb', 'tempdb') ORDER BY name")
+        rows = con.execute(
+            f"SELECT name FROM mssql_scan('srcdb', '{tsql_literal(inner)}')"
+        ).fetchall()
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"读取数据库清单失败: {e}")
+    finally:
+        con.close()
+    return {"default": default_db, "databases": [r[0] for r in rows]}
+
+
+@app.get("/api/connections/{conn_id}/tables")
+def list_source_tables(conn_id: int, database: str = ""):
+    row = get_conn_row(conn_id)
+    database = database.strip()
+    if database and row["type"] != "mssql":
+        raise HTTPException(status_code=400, detail="指定源数据库仅支持 SQL Server 源连接")
+    con = duckdb.connect()
+    try:
+        attach_probe(con, row)
+        rows = probe_tables(con, "srcdb", database=database)
     except HTTPException:
         raise
     except Exception as e:
@@ -810,32 +860,53 @@ def list_source_tables(conn_id: int):
         con.close()
 
     ds = default_schema(row)
+    default_db = conn_default_db(row)
+    cross_db = bool(database) and database.lower() != default_db.lower()
     out = []
     for schema, table, *_ in rows:
         if schema in ("information_schema", "pg_catalog"):
             continue
+        # 默认 schema 内的表用裸表名（与同步引擎一致），其余用 schema.table 限定名；
+        # 跨库（同实例其他库）必须三段名 库.schema.表（schema 显式化）
+        if cross_db:
+            ref = f"{database}.{schema}.{table}"
+            display = ref
+        else:
+            ref = table if schema == ds else f"{schema}.{table}"
+            display = f"{schema}.{table}"
         out.append({
+            "database": database or default_db,
             "schema": schema,
             "table": table,
-            "display": f"{schema}.{table}",
-            # 默认 schema 内的表用裸表名（与同步引擎一致），其余用 schema.table 限定名
-            "src_ref": table if schema == ds else f"{schema}.{table}",
+            "display": display,
+            "src_ref": ref,
         })
     return out
 
 
 @app.get("/api/connections/{conn_id}/columns")
-def list_source_columns(conn_id: int, table: str):
+def list_source_columns(conn_id: int, table: str, database: str = ""):
     row = get_conn_row(conn_id)
+    # 表名限定名解析：三段 = 库.schema.表（仅 mssql 源）；两段 = schema.表；一段 = 表
     schema = None
     tbl = table
-    if "." in table:
-        schema, tbl = table.split(".", 1)
+    db = database.strip()
+    parts = table.split(".")
+    if len(parts) > 3:
+        raise HTTPException(status_code=400, detail=f"表名不支持超过三段的限定名: {table}")
+    if len(parts) == 3:
+        if row["type"] != "mssql":
+            raise HTTPException(status_code=400, detail="三段限定名（库.schema.表）仅支持 SQL Server 源连接")
+        db, schema, tbl = parts
+    elif len(parts) == 2:
+        schema, tbl = parts
+    if db and row["type"] != "mssql":
+        raise HTTPException(status_code=400, detail="指定源数据库仅支持 SQL Server 源连接")
 
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = probe_columns(con, "srcdb", tbl)
+        rows = probe_columns(con, "srcdb", tbl, schema=schema or "", database=db)
     except HTTPException:
         raise
     except Exception as e:
@@ -886,11 +957,16 @@ class TableConfigReq(BaseModel):
     create_pk_index: bool = True   # SQL Server: 建主键唯一非聚集索引（PG 目标库忽略）
 
 
-def validate_table_cfg(req: TableConfigReq):
+def validate_table_cfg(req: TableConfigReq, src_type: str = ""):
     if not req.src_table.strip():
         raise HTTPException(status_code=400, detail="源表不能为空")
     if not req.dst_table.strip():
         raise HTTPException(status_code=400, detail="目标表名不能为空")
+    seg = req.src_table.strip().split(".")
+    if len(seg) > 3:
+        raise HTTPException(status_code=400, detail="源表名不支持超过三段的限定名（库.schema.表）")
+    if len(seg) == 3 and src_type and src_type != "mssql":
+        raise HTTPException(status_code=400, detail="三段限定名（库.schema.表）仅支持 SQL Server 源连接")
     if req.mode not in ("full", "incremental"):
         raise HTTPException(status_code=400, detail="同步模式只能是 full 或 incremental")
     if not req.columns:
@@ -947,11 +1023,15 @@ def update_task(task_id: int, req: UpdateTaskReq):
 
 @app.post("/api/tasks/{task_id}/tables")
 def add_task_table(task_id: int, req: TableConfigReq):
-    validate_table_cfg(req)
     db = get_db()
-    if not db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone():
+    row = db.execute(
+        "SELECT c.type FROM tasks t JOIN connections c ON c.id = t.source_id WHERE t.id = ?",
+        (task_id,),
+    ).fetchone()
+    if not row:
         db.close()
         raise HTTPException(status_code=404, detail="任务不存在")
+    validate_table_cfg(req, src_type=row["type"])
     dup = db.execute(
         "SELECT 1 FROM task_tables WHERE task_id = ? AND src_table = ? AND dst_table = ?",
         (task_id, req.src_table.strip(), req.dst_table.strip()),
@@ -977,8 +1057,16 @@ def add_task_table(task_id: int, req: TableConfigReq):
 
 @app.put("/api/task-tables/{table_id}")
 def update_task_table(table_id: int, req: TableConfigReq):
-    validate_table_cfg(req)
     db = get_db()
+    row = db.execute(
+        "SELECT c.type FROM task_tables tt JOIN tasks t ON t.id = tt.task_id "
+        "JOIN connections c ON c.id = t.source_id WHERE tt.id = ?",
+        (table_id,),
+    ).fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="表配置不存在")
+    validate_table_cfg(req, src_type=row["type"])
     cur = db.execute(
         """UPDATE task_tables
            SET src_table = ?, dst_table = ?, mode = ?, pk_cols = ?, cursor_col = ?,

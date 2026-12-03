@@ -863,6 +863,17 @@
                 class="w-32 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               <div class="text-[10px] text-slate-400">目标表名 = 前缀 + 源表名（选择源表时自动生成，可手动调整）</div>
             </div>
+            <!-- 源库数据库（mssql 源：同实例跨库选表，读取用「库.schema.表」三段名） -->
+            <div v-if="cfgSourceIsMssql" class="flex items-center gap-2">
+              <label class="text-xs font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">源库数据库</label>
+              <input v-model="srcDatabase" list="src-db-list" @change="onDatabaseChange"
+                :placeholder="srcDefaultDb ? `默认 ${srcDefaultDb}，可切换同实例其他库` : '默认库，可切换同实例其他库'"
+                class="w-64 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <datalist id="src-db-list">
+                <option v-for="d in srcDatabases" :key="d" :value="d"></option>
+              </datalist>
+              <div class="text-[10px] text-slate-400">跨库表按「库.schema.表」三段名读取</div>
+            </div>
             <!-- 源表选择（可搜索下拉） -->
             <div class="relative">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">源表（输入表名匹配搜索）</label>
@@ -1929,10 +1940,39 @@
         const lastReorgRun = computed(() => reorgRuns.value.length ? reorgRuns.value[0] : null);
         const reorgRunning = computed(() => reorgRuns.value.some(r => r.status === 'RUNNING'));
 
+        // --- 源库数据库（mssql 源：同实例跨库选表，读取用「库.schema.表」三段名） ---
+        const srcDatabases = ref([]);       // 可选数据库清单（sys.databases）
+        const srcDatabase = ref('');        // 当前所选数据库（空 = 连接默认库）
+        const srcDefaultDb = ref('');       // 连接默认库名
+        const cfgSourceIsMssql = computed(() => {
+          const sid = cfgMode.value === 'task' ? cfgForm.value.source_id : (currentTask.value && currentTask.value.source_id);
+          const c = connections.value.find(x => x.id === sid);
+          return !!c && c.type === 'mssql';
+        });
+        const loadSourceDatabases = async (connId) => {
+          srcDatabases.value = []; srcDefaultDb.value = '';
+          if (!connId) return;
+          const res = await fetch(`/api/connections/${connId}/databases`);
+          if (res.ok) {
+            const d = await res.json();
+            srcDatabases.value = d.databases || [];
+            srcDefaultDb.value = d.default || '';
+          }
+        };
+        const onDatabaseChange = async () => {
+          // 切换数据库后表清单重载，已选源表引用失效需重选
+          cfgTable.value.src_table = '';
+          tableQuery.value = '';
+          srcColumns.value = [];
+          cfgTable.value.columns = null;
+          await loadSourceTables(cfgMode.value === 'task' ? cfgForm.value.source_id : (currentTask.value && currentTask.value.source_id));
+        };
+
         const loadSourceTables = async (connId) => {
           srcTables.value = [];
           if (!connId) return;
-          const res = await fetch(`/api/connections/${connId}/tables`);
+          const q = srcDatabase.value.trim() ? `?database=${encodeURIComponent(srcDatabase.value.trim())}` : '';
+          const res = await fetch(`/api/connections/${connId}/tables${q}`);
           if (res.ok) srcTables.value = await res.json();
         };
         const loadSourceColumns = async (connId, table) => {
@@ -1946,6 +1986,8 @@
           cfgTable.value = emptyTableCfg();
           tableQuery.value = '';
           srcColumns.value = [];
+          srcDatabase.value = '';
+          await loadSourceDatabases(cfgForm.value.source_id);
           await loadSourceTables(cfgForm.value.source_id);
         };
 
@@ -1982,7 +2024,9 @@
           cfgTable.value = emptyTableCfg();
           tableQuery.value = ''; colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
           srcColumns.value = [];
+          srcDatabase.value = '';
           cfgVisible.value = true;
+          await loadSourceDatabases(cfgForm.value.source_id);
           await loadSourceTables(cfgForm.value.source_id);
         };
 
@@ -1993,7 +2037,9 @@
           cfgTable.value = emptyTableCfg();
           tableQuery.value = ''; colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
           srcColumns.value = [];
+          srcDatabase.value = '';
           cfgVisible.value = true;
+          await loadSourceDatabases(currentTask.value.source_id);
           await loadSourceTables(currentTask.value.source_id);
         };
 
@@ -2016,7 +2062,11 @@
           tableQuery.value = tbl.src_table;
           colFilter.value = ''; pkFilter.value = ''; cursorFilter.value = '';
           srcColumns.value = [];   // 字段元数据按需懒加载
+          // 三段限定名（库.schema.表）预填所选数据库
+          const seg = (tbl.src_table || '').split('.');
+          srcDatabase.value = seg.length === 3 ? seg[0] : '';
           cfgVisible.value = true;
+          await loadSourceDatabases(currentTask.value.source_id);
           await loadSourceTables(currentTask.value.source_id);
         };
 
@@ -2234,6 +2284,7 @@
           expandedColRows, isColsExpanded, toggleColsRow,
           cfgVisible, cfgMode, cfgEditId, cfgSaving, cfgForm, cfgTable,
           srcTables, srcColumns, tableQuery, tableOpen, colFilter, pkFilter, cursorFilter,
+          srcDatabases, srcDatabase, srcDefaultDb, cfgSourceIsMssql, onDatabaseChange,
           filteredTables, pkMatches, cursorMatches, colMatches, colsSummary, modeBtnClass,
           cfgTargetIsMssql, taskTargetIsMssql, cciTables, reorgRuns, lastReorgRun, reorgRunning, triggerReorg,
           ensureColumns, togglePk, removePk, pickCursor, clearCursor, isColChecked, toggleCol, selectMatchedCols,
