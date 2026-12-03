@@ -81,6 +81,11 @@
       </div>
 
       <nav class="flex-1 p-3 flex flex-col gap-1">
+        <button @click="activeMenu = 'dashboard'; loadDashboard()"
+          :class="activeMenu === 'dashboard' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>📊</span> 运行看板 (Dashboard)
+        </button>
         <button @click="activeMenu = 'tasks'; selectedTaskId = null; loadTasks()"
           :class="activeMenu === 'tasks' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
@@ -141,6 +146,264 @@
 
     <!-- 主内容区 -->
     <main class="flex-1 flex flex-col min-w-0">
+
+      <!-- ==================== 视图 0：运行看板 ==================== -->
+      <div v-if="activeMenu === 'dashboard'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6 flex items-start justify-between gap-4">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">运行看板</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">系统实际运行总览：{{ dashboard ? dashboard.date : '' }} 当日运行统计与配置资产概览</p>
+          </div>
+          <button @click="loadDashboard"
+            class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
+            ↻ 刷新
+          </button>
+        </div>
+
+        <template v-if="dashboard">
+          <!-- A. 今日运行 KPI -->
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400">今日运行批次</div>
+              <div class="mt-1 text-3xl font-bold text-slate-900 dark:text-white">{{ dashboard.today.runs_total }}</div>
+              <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                运行中 {{ dashboard.today.running }} · 同步与重组批次
+              </div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400">成功 / 失败</div>
+              <div class="mt-1 flex items-baseline gap-2">
+                <span class="text-3xl font-bold text-emerald-600 dark:text-emerald-400">{{ dashboard.today.success }}</span>
+                <span class="text-xl text-slate-300 dark:text-slate-600">/</span>
+                <span class="text-3xl font-bold text-rose-600 dark:text-rose-400">{{ dashboard.today.failed }}</span>
+              </div>
+              <div class="mt-1.5 text-xs">
+                <span v-if="dashboard.today.partial" class="text-amber-600 dark:text-amber-400">部分失败 {{ dashboard.today.partial }} 批次</span>
+                <span v-else class="text-slate-500 dark:text-slate-400">无部分失败批次</span>
+              </div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400">增量处理</div>
+              <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                {{ fmtRows(dashboard.today.incr.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+              </div>
+              <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {{ fmtDur(dashboard.today.incr.duration) }} · {{ dashboard.today.incr.tables }} 表次
+              </div>
+              <div class="mt-2.5 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div class="h-full rounded-full bg-emerald-500" :style="{ width: barPct('incr') }"></div>
+              </div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400">全量处理</div>
+              <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                {{ fmtRows(dashboard.today.full.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+              </div>
+              <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                {{ fmtDur(dashboard.today.full.duration) }} · {{ dashboard.today.full.tables }} 表次
+              </div>
+              <div class="mt-2.5 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                <div class="h-full rounded-full bg-indigo-500" :style="{ width: barPct('full') }"></div>
+              </div>
+            </div>
+          </div>
+
+          <!-- B. 累计总览（首次运行至今） -->
+          <div class="mt-6">
+            <div class="flex items-center gap-2 mb-3">
+              <h2 class="font-semibold text-slate-900 dark:text-white text-sm">🗃 累计总览</h2>
+              <span class="text-xs text-slate-400">首次运行 {{ dashboard.history.first_run_at || '—' }} 至今</span>
+            </div>
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                <div class="text-xs text-slate-400">累计运行批次</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.history.runs_total }}</div>
+                <div class="mt-1.5 text-xs">
+                  <span class="text-emerald-600 dark:text-emerald-400">成功 {{ dashboard.history.success }}</span>
+                  <span class="text-slate-300 dark:text-slate-600 mx-1">·</span>
+                  <span class="text-rose-600 dark:text-rose-400">失败 {{ dashboard.history.failed }}</span>
+                  <span v-if="dashboard.history.partial">
+                    <span class="text-slate-300 dark:text-slate-600 mx-1">·</span>
+                    <span class="text-amber-600 dark:text-amber-400">部分失败 {{ dashboard.history.partial }}</span>
+                  </span>
+                </div>
+              </div>
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                <div class="text-xs text-slate-400">累计处理行数</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                  {{ fmtRows(dashboard.history.incr.rows + dashboard.history.full.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+                </div>
+                <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  增量 {{ fmtRows(dashboard.history.incr.rows) }} · 全量 {{ fmtRows(dashboard.history.full.rows) }}
+                </div>
+              </div>
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                <div class="text-xs text-slate-400">累计处理耗时</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                  {{ fmtDur(dashboard.history.incr.duration + dashboard.history.full.duration) }}
+                </div>
+                <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
+                  增量 {{ fmtDur(dashboard.history.incr.duration) }} · 全量 {{ fmtDur(dashboard.history.full.duration) }}
+                </div>
+              </div>
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                <div class="text-xs text-slate-400">运行天数</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                  {{ dashboard.history.days }}<span class="text-sm font-normal text-slate-400 ml-1">天</span>
+                </div>
+                <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400 truncate" :title="dashboard.history.first_run_at">
+                  自 {{ (dashboard.history.first_run_at || '—').slice(0, 10) }} 起
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- C. 处理量趋势 -->
+          <div class="mt-6 grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="flex items-baseline justify-between gap-2">
+                <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📈 每日处理量（近 30 天）</h2>
+                <span class="text-xs text-slate-400 truncate" :title="trendPeak(dashboard.trend_daily)">峰值 {{ trendPeak(dashboard.trend_daily) }}</span>
+              </div>
+              <div class="mt-4 flex items-end gap-[2px] h-36">
+                <div v-for="d in dashboard.trend_daily" :key="d.key"
+                  class="flex-1 min-w-[2px] rounded-t-sm transition-all"
+                  :class="d.failed ? 'bg-amber-400 dark:bg-amber-500' : (d.runs ? 'bg-indigo-500' : 'bg-slate-200 dark:bg-slate-700')"
+                  :style="{ height: trendBar(d.rows, dashboard.trend_daily) }"
+                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次' + (d.failed ? ' · 含失败批次' : '')"></div>
+              </div>
+              <div class="mt-1.5 flex justify-between text-[9px] text-slate-400">
+                <span v-for="lbl in dailyAxis(dashboard.trend_daily)" :key="lbl">{{ lbl }}</span>
+              </div>
+              <div class="mt-2 text-[10px] text-slate-400">柱高按当日处理行数；黄色柱表示当日含失败批次</div>
+            </div>
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="flex items-baseline justify-between gap-2">
+                <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📈 每月处理量（近 12 月）</h2>
+                <span class="text-xs text-slate-400 truncate" :title="trendPeak(dashboard.trend_monthly)">峰值 {{ trendPeak(dashboard.trend_monthly) }}</span>
+              </div>
+              <div class="mt-4 flex items-end gap-[3px] h-36">
+                <div v-for="d in dashboard.trend_monthly" :key="d.key"
+                  class="flex-1 min-w-[6px] rounded-t-sm transition-all"
+                  :class="d.failed ? 'bg-amber-400 dark:bg-amber-500' : (d.runs ? 'bg-indigo-500' : 'bg-slate-200 dark:bg-slate-700')"
+                  :style="{ height: trendBar(d.rows, dashboard.trend_monthly) }"
+                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次' + (d.failed ? ' · 含失败批次' : '')"></div>
+              </div>
+              <div class="mt-1.5 flex gap-[3px]">
+                <div v-for="d in dashboard.trend_monthly" :key="d.key"
+                  class="flex-1 min-w-[6px] text-center text-[9px] text-slate-400 whitespace-nowrap overflow-hidden">
+                  {{ d.key.slice(2) }}
+                </div>
+              </div>
+              <div class="mt-2 text-[10px] text-slate-400">柱高按当月处理行数；鼠标悬停查看批次与行数明细</div>
+            </div>
+          </div>
+
+          <!-- D. 耗时最长的运行 TOP 5 -->
+          <div class="mt-6 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+            <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800">
+              <h2 class="font-semibold text-slate-900 dark:text-white text-sm">⏱ 耗时最长的运行 TOP 5</h2>
+              <p class="text-xs text-slate-400 mt-0.5">按当日批次运行耗时降序</p>
+            </div>
+            <div v-if="dashboard.today.top_slow.length" class="overflow-x-auto">
+              <table class="w-full text-left border-collapse text-sm">
+                <thead>
+                  <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
+                    <th class="py-2.5 px-5 w-12">#</th>
+                    <th class="py-2.5 px-5">任务</th>
+                    <th class="py-2.5 px-5">开始时间</th>
+                    <th class="py-2.5 px-5">耗时</th>
+                    <th class="py-2.5 px-5">处理行数</th>
+                    <th class="py-2.5 px-5">状态</th>
+                  </tr>
+                </thead>
+                <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                  <tr v-for="(r, i) in dashboard.today.top_slow" :key="r.run_id"
+                    class="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                    <td class="py-3 px-5 font-mono text-slate-400">{{ i + 1 }}</td>
+                    <td class="py-3 px-5">
+                      <span class="font-medium text-slate-800 dark:text-slate-100">{{ r.task_name }}</span>
+                      <span v-if="r.kind === 'REORG'"
+                        class="ml-1.5 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/50 text-violet-600 dark:text-violet-300 text-[10px] font-medium">REORG</span>
+                    </td>
+                    <td class="py-3 px-5 text-xs font-mono text-slate-500 dark:text-slate-400">{{ r.started_at }}</td>
+                    <td class="py-3 px-5">
+                      <div class="flex items-center gap-2">
+                        <div class="w-24 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                          <div class="h-full rounded-full bg-indigo-500" :style="{ width: topBarPct(r.duration) }"></div>
+                        </div>
+                        <span class="text-xs font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">{{ fmtDur(r.duration) }}</span>
+                      </div>
+                    </td>
+                    <td class="py-3 px-5 text-xs font-mono text-slate-600 dark:text-slate-300">{{ fmtRows(r.total_rows) }}</td>
+                    <td class="py-3 px-5">
+                      <span :class="statusBadge(r.status)" class="px-2 py-0.5 rounded-full text-xs font-medium">
+                        {{ statusText(r.status) }}
+                      </span>
+                    </td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-else class="px-5 py-10 text-center text-sm text-slate-400">今日暂无运行记录</div>
+          </div>
+
+          <!-- E. 资产概览 -->
+          <div class="mt-6 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+            <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📦 配置资产概览</h2>
+            <div class="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-4">
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
+                <div class="text-xs text-slate-400">源库连接</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.assets.sources }}</div>
+              </div>
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
+                <div class="text-xs text-slate-400">目标库连接</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.assets.targets }}</div>
+              </div>
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
+                <div class="text-xs text-slate-400">同步任务</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.assets.tasks }}</div>
+              </div>
+              <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
+                <div class="text-xs text-slate-400">同步表</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                  {{ dashboard.assets.tables }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">启用 {{ dashboard.assets.tables_enabled }}</span>
+                </div>
+              </div>
+            </div>
+            <div class="mt-5 space-y-3.5">
+              <div class="flex items-center gap-3">
+                <span class="w-16 shrink-0 text-xs text-slate-400">源库类型</span>
+                <div class="flex-1 flex items-center gap-x-5 gap-y-2 flex-wrap">
+                  <div v-for="(n, t) in dashboard.assets.source_types" :key="t" class="flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full" :class="typeDot(t)"></span>
+                    <span class="text-xs text-slate-600 dark:text-slate-300">{{ t }}</span>
+                    <span class="text-xs font-semibold text-slate-900 dark:text-white">{{ n }}</span>
+                    <div class="w-16 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div class="h-full rounded-full" :class="typeDot(t)" :style="{ width: distPct(n, dashboard.assets.source_types) }"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="flex items-center gap-3">
+                <span class="w-16 shrink-0 text-xs text-slate-400">表模式</span>
+                <div class="flex-1 flex items-center gap-x-5 gap-y-2 flex-wrap">
+                  <div v-for="(n, m) in dashboard.assets.table_modes" :key="m" class="flex items-center gap-1.5">
+                    <span class="w-2 h-2 rounded-full" :class="modeDot(m)"></span>
+                    <span class="text-xs text-slate-600 dark:text-slate-300">{{ modeLabel(m) }}</span>
+                    <span class="text-xs font-semibold text-slate-900 dark:text-white">{{ n }}</span>
+                    <div class="w-16 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                      <div class="h-full rounded-full" :class="modeDot(m)" :style="{ width: distPct(n, dashboard.assets.table_modes) }"></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </template>
+        <div v-else class="py-20 text-center text-slate-400 text-sm">加载中...</div>
+      </div>
 
       <!-- ==================== 视图 1：任务列表 ==================== -->
       <div v-if="activeMenu === 'tasks' && !selectedTaskId" class="p-8 max-w-[1400px] w-full mx-auto">
@@ -1660,6 +1923,56 @@
           } catch (e) { /* 加载失败保持原状 */ }
         };
 
+        // --- 运行看板 ---
+        const dashboard = ref(null);
+        const loadDashboard = async () => {
+          try {
+            const res = await fetch('/api/dashboard/overview');
+            if (res.ok) dashboard.value = await res.json();
+          } catch (e) { /* 加载失败保持原状 */ }
+        };
+        const fmtRows = (n) => {
+          n = Number(n) || 0;
+          if (n >= 100000000) return (n / 100000000).toFixed(1).replace(/\.0$/, '') + ' 亿';
+          if (n >= 10000) return (n / 10000).toFixed(1).replace(/\.0$/, '') + ' 万';
+          return String(n);
+        };
+        const fmtDur = (s) => {
+          s = Math.round(Number(s) || 0);
+          if (s < 60) return s + ' 秒';
+          const m = Math.floor(s / 60), r = s % 60;
+          if (m < 60) return m + ' 分' + (r ? ' ' + r + ' 秒' : '');
+          return Math.floor(m / 60) + ' 时 ' + (m % 60) + ' 分';
+        };
+        const barPct = (which) => {
+          const t = dashboard.value && dashboard.value.today;
+          if (!t) return '0%';
+          const total = ((t.incr.rows || 0) + (t.full.rows || 0)) || 1;
+          return Math.max(3, Math.round((t[which].rows / total) * 100)) + '%';
+        };
+        const topBarPct = (d) => {
+          const top = (dashboard.value && dashboard.value.today.top_slow) || [];
+          const max = Math.max(...top.map(x => x.duration || 0), 1);
+          return Math.max(3, Math.round(((d || 0) / max) * 100)) + '%';
+        };
+        const distPct = (n, dist) => {
+          const total = Object.values(dist || {}).reduce((x, y) => x + y, 0) || 1;
+          return Math.max(3, Math.round((n / total) * 100)) + '%';
+        };
+        const typeDot = (t) => ({ mssql: 'bg-indigo-500', mysql: 'bg-amber-500', postgres: 'bg-sky-500' }[t] || 'bg-slate-400');
+        const modeDot = (m) => ({ incremental: 'bg-emerald-500', full: 'bg-indigo-500' }[m] || 'bg-slate-400');
+        const modeLabel = (m) => ({ incremental: '增量', full: '全量' }[m] || m);
+        const trendBar = (rows, arr) => {
+          const max = Math.max(...(arr || []).map(x => x.rows || 0), 1);
+          return Math.max((rows || 0) > 0 ? 4 : 2, Math.round(((rows || 0) / max) * 100)) + '%';
+        };
+        const trendPeak = (arr) => {
+          const p = (arr || []).reduce((a, b) => ((b.rows || 0) > (a.rows || 0) ? b : a), { rows: 0, key: '' });
+          return p.rows ? `${p.key}：${fmtRows(p.rows)} 行` : '—';
+        };
+        const dailyAxis = (arr) => [0, 7, 14, 21, 29]
+          .map(i => (arr && arr[i] ? arr[i].key.slice(5).replace('-', '/') : ''));
+
         // --- 系统管理：配置备份 / 恢复 ---
         const backupSources = ref(true);
         const backupTargets = ref(true);
@@ -2538,6 +2851,8 @@
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
+          dashboard, loadDashboard, fmtRows, fmtDur, barPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
+          trendBar, trendPeak, dailyAxis,
           backupSources, backupTargets, backupTasks, backupSecrets,
           restoreFile, restoreSummary, restoreResult, restoring,
           doExport, onRestoreFile, doRestore,

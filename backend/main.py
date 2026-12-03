@@ -7,6 +7,7 @@ from starlette.middleware.base import BaseHTTPMiddleware
 from backend.models import init_db, get_db
 from backend.engine import run_task, run_reorg, attach_mssql_db
 import hashlib, hmac, os, secrets, threading, time, duckdb
+from datetime import datetime, timedelta
 from backend.engine import render_env, qts, tsql_literal, split_src_name
 import re
 from dotenv import set_key, unset_key, load_dotenv, dotenv_values
@@ -1056,6 +1057,156 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
     db.close()
     summary["message"] = "恢复完成"
     return summary
+
+
+# --- 运行看板 API（只读统计） ---
+def _bucket_mode(mode: str):
+    """批次明细的同步模式归桶：'incr' 增量 / 'full' 全量 / None 其他（REORG 等不计）"""
+    m = (mode or "").upper()
+    if "INCR" in m:
+        return "incr"
+    if "FULL" in m:
+        return "full"
+    return None
+
+
+@app.get("/api/dashboard/overview")
+def dashboard_overview(date: str = ""):
+    """运行看板：当日运行统计（批次/成败/增量与全量处理量/耗时 TOP5）
+    + 累计总览（首次运行至今）+ 处理量趋势（近 30 天 / 近 12 月）+ 资产概览（含类型分布）"""
+    day = (date or "").strip() or time.strftime("%Y-%m-%d")
+    db = get_db()
+
+    runs = db.execute(
+        "SELECT r.*, t.name AS task_name FROM task_runs r "
+        "LEFT JOIN tasks t ON t.id = r.task_id "
+        "WHERE substr(r.started_at, 1, 10) = ? ORDER BY r.id",
+        (day,),
+    ).fetchall()
+
+    today = {
+        "runs_total": len(runs), "running": 0, "success": 0, "failed": 0, "partial": 0,
+        "incr": {"rows": 0, "duration": 0.0, "tables": 0},
+        "full": {"rows": 0, "duration": 0.0, "tables": 0},
+    }
+    for r in runs:
+        s = r["status"]
+        if s == "SUCCESS":
+            today["success"] += 1
+        elif s == "FAILED":
+            today["failed"] += 1
+        elif s == "PARTIAL_FAILED":
+            today["partial"] += 1
+        else:
+            today["running"] += 1
+
+    # 增量/全量处理量：按批次明细的同步模式聚合（REORG 等不计）
+    run_ids = [r["id"] for r in runs]
+    if run_ids:
+        marks = ",".join("?" * len(run_ids))
+        for mode, cnt, srows, sdur in db.execute(
+            f"SELECT mode, COUNT(*), COALESCE(SUM(rows_count), 0), COALESCE(SUM(duration), 0) "
+            f"FROM task_run_details WHERE run_id IN ({marks}) GROUP BY mode", run_ids
+        ).fetchall():
+            bucket = _bucket_mode(mode)
+            if not bucket:
+                continue
+            b = today[bucket]
+            b["tables"] += cnt
+            b["rows"] += int(srows or 0)
+            b["duration"] += round(float(sdur or 0), 1)
+
+    # 耗时最长的运行 TOP5
+    top = sorted(runs, key=lambda r: float(r["duration"] or 0), reverse=True)[:5]
+    today["top_slow"] = [
+        {
+            "run_id": r["id"], "task_id": r["task_id"], "task_name": r["task_name"] or f"任务 #{r['task_id']}",
+            "kind": r["kind"] or "SYNC", "trigger_by": r["trigger_by"], "status": r["status"],
+            "started_at": r["started_at"], "duration": round(float(r["duration"] or 0), 1),
+            "total_rows": int(r["total_rows"] or 0),
+        }
+        for r in top
+    ]
+
+    # --- 累计总览（首次运行至今） ---
+    history = {
+        "first_run_at": db.execute("SELECT MIN(started_at) FROM task_runs").fetchone()[0] or "",
+        "days": db.execute("SELECT COUNT(DISTINCT substr(started_at, 1, 10)) FROM task_runs").fetchone()[0],
+        "runs_total": 0, "success": 0, "failed": 0, "partial": 0, "running": 0,
+        "incr": {"rows": 0, "duration": 0.0}, "full": {"rows": 0, "duration": 0.0},
+    }
+    for s, n in db.execute("SELECT status, COUNT(*) FROM task_runs GROUP BY status").fetchall():
+        key = {"SUCCESS": "success", "FAILED": "failed", "PARTIAL_FAILED": "partial"}.get(s, "running")
+        history[key] += n
+        history["runs_total"] += n
+    for mode, cnt, srows, sdur in db.execute(
+        "SELECT mode, COUNT(*), COALESCE(SUM(rows_count), 0), COALESCE(SUM(duration), 0) "
+        "FROM task_run_details GROUP BY mode"
+    ).fetchall():
+        bucket = _bucket_mode(mode)
+        if not bucket:
+            continue
+        b = history[bucket]
+        b["rows"] += int(srows or 0)
+        b["duration"] += round(float(sdur or 0), 1)
+
+    # --- 处理量趋势：近 30 天 / 近 12 月（零值补齐保证时间轴连续） ---
+    day_dt = datetime.strptime(day, "%Y-%m-%d")
+
+    def _trend(group_expr: str, keys: list, start_key: str) -> list:
+        rows = db.execute(
+            f"SELECT {group_expr} g, COUNT(*), COALESCE(SUM(total_rows), 0), COALESCE(SUM(duration), 0), "
+            f"COALESCE(SUM(CASE WHEN status != 'SUCCESS' THEN 1 ELSE 0 END), 0) "
+            f"FROM task_runs WHERE {group_expr} >= ? GROUP BY g ORDER BY g",
+            (start_key,),
+        ).fetchall()
+        by = {r[0]: r for r in rows}
+        out = []
+        for k in keys:
+            r = by.get(k)
+            out.append({
+                "key": k,
+                "runs": int(r[1]) if r else 0,
+                "rows": int(r[2] or 0) if r else 0,
+                "duration": round(float(r[3] or 0), 1) if r else 0,
+                "failed": int(r[4] or 0) if r else 0,
+            })
+        return out
+
+    d0 = day_dt - timedelta(days=29)
+    day_keys = [(d0 + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(30)]
+    trend_daily = _trend("substr(started_at, 1, 10)", day_keys, day_keys[0])
+
+    months = []
+    y, m = day_dt.year, day_dt.month
+    for _ in range(12):
+        months.append(f"{y:04d}-{m:02d}")
+        m -= 1
+        if m == 0:
+            m, y = 12, y - 1
+    months.reverse()
+    trend_monthly = _trend("substr(started_at, 1, 7)", months, months[0])
+
+    def type_counts(role: str) -> dict:
+        return {t: n for t, n in db.execute(
+            "SELECT type, COUNT(*) FROM connections WHERE role = ? GROUP BY type", (role,)
+        ).fetchall()}
+
+    assets = {
+        "sources": db.execute("SELECT COUNT(*) FROM connections WHERE role='source'").fetchone()[0],
+        "targets": db.execute("SELECT COUNT(*) FROM connections WHERE role='target'").fetchone()[0],
+        "tasks": db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
+        "tables": db.execute("SELECT COUNT(*) FROM task_tables").fetchone()[0],
+        "tables_enabled": db.execute("SELECT COUNT(*) FROM task_tables WHERE enabled = 1").fetchone()[0],
+        "source_types": type_counts("source"),
+        "target_types": type_counts("target"),
+        "table_modes": {m: n for m, n in db.execute(
+            "SELECT mode, COUNT(*) FROM task_tables GROUP BY mode"
+        ).fetchall()},
+    }
+    db.close()
+    return {"date": day, "today": today, "history": history,
+            "trend_daily": trend_daily, "trend_monthly": trend_monthly, "assets": assets}
 
 
 # --- 源库元数据发现 API（表/字段选择用） ---
