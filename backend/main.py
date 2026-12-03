@@ -471,10 +471,21 @@ def _run_guarded(func, task_id: int, st: dict, **kwargs):
 
 # --- 触发同步 API（供 Rust 调度平台 & Web 手动触发） ---
 @app.post("/api/tasks/{task_id}/run")
-def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API", force: bool = False):
-    # 前置校验任务存在（两种触发模式统一）
+def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API",
+                 force: bool = False, table_id: int | None = None):
+    # 前置校验任务存在（两种触发模式统一）；table_id 非空时校验表配置归属与启用状态
     db = get_db()
     exists = db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    if exists and table_id:
+        tbl = db.execute(
+            "SELECT enabled FROM task_tables WHERE id = ? AND task_id = ?", (table_id, task_id)
+        ).fetchone()
+        if not tbl:
+            db.close()
+            raise HTTPException(status_code=404, detail=f"表配置 ID={table_id} 不属于任务 #{task_id}")
+        if not tbl["enabled"]:
+            db.close()
+            raise HTTPException(status_code=400, detail=f"表配置 ID={table_id} 已禁用，不能单独触发")
     db.close()
     if not exists:
         raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
@@ -483,13 +494,13 @@ def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = F
 
     if wait:
         # 阻塞模式：给 Rust 调度平台用
-        res = _run_guarded(run_task, task_id, st, trigger_by=trigger)
+        res = _run_guarded(run_task, task_id, st, trigger_by=trigger, table_id=table_id)
         if res["status"] != "SUCCESS":
             raise HTTPException(status_code=500, detail=res)
         return res
     else:
         # 异步模式：给 Web 页面点击“立即同步”用
-        background_tasks.add_task(_run_guarded, run_task, task_id, st, trigger_by="MANUAL")
+        background_tasks.add_task(_run_guarded, run_task, task_id, st, trigger_by="MANUAL", table_id=table_id)
         return {"message": f"Task #{task_id} started in background"}
 
 

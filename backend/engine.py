@@ -258,7 +258,9 @@ def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
     con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
 
 
-def run_task(task_id: int, trigger_by: str = "API") -> dict:
+def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dict:
+    """执行同步任务。table_id 非空时只跑指定表（表级触发，供分时调度），
+    不传保持原行为：跑该任务下全部启用表。"""
     db = get_db()
     task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
     if not task:
@@ -266,9 +268,12 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
 
     src_conn = db.execute("SELECT * FROM connections WHERE id = ?", (task["source_id"],)).fetchone()
     dst_conn = db.execute("SELECT * FROM connections WHERE id = ?", (task["target_id"],)).fetchone()
-    tables = db.execute(
-        "SELECT * FROM task_tables WHERE task_id = ? AND enabled = 1", (task_id,)
-    ).fetchall()
+    sql = "SELECT * FROM task_tables WHERE task_id = ? AND enabled = 1"
+    params = [task_id]
+    if table_id:
+        sql += " AND id = ?"
+        params.append(table_id)
+    tables = db.execute(sql, params).fetchall()
 
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     cur = db.execute(
@@ -279,7 +284,8 @@ def run_task(task_id: int, trigger_by: str = "API") -> dict:
     db.execute("UPDATE tasks SET last_status = 'RUNNING', last_run_at = ? WHERE id = ?", (now_str, task_id))
     db.commit()
 
-    logs = [f"[{now_str}] INFO  开始执行任务 #{task_id} ({task['name']})，触发方式: {trigger_by}"]
+    logs = [f"[{now_str}] INFO  开始执行任务 #{task_id} ({task['name']})，触发方式: {trigger_by}"
+            + (f"，仅同步表配置 #{table_id}" if table_id else "")]
     start_total = time.time()
     total_rows = 0
     failed_cnt = 0

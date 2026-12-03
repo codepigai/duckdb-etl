@@ -315,6 +315,7 @@
 
         <!-- Tab 1: 多表配置 -->
         <div v-if="taskTab === 'streams'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+          <div class="overflow-x-auto">
           <table class="w-full text-left border-collapse">
             <thead>
               <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-200 dark:border-slate-800 text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase">
@@ -324,7 +325,7 @@
                 <th class="py-3 px-4">同步模式</th>
                 <th class="py-3 px-4">主键 / 游标字段</th>
                 <th class="py-3 px-4">同步字段</th>
-                <th class="py-3 px-4 w-20">操作</th>
+                <th class="py-3 px-3 w-28">操作</th>
               </tr>
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
@@ -371,30 +372,44 @@
                 <td class="py-3.5 px-4">
                   <div class="flex flex-nowrap items-center gap-1">
                     <span v-for="col in tbl.columns.slice(0, 2)" :key="col"
-                      class="px-1.5 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
+                      class="px-1 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-[11px]">
                       {{ col }}
                     </span>
                     <button v-if="tbl.columns.length > 2" @click.stop="toggleColsRow(tbl)"
-                      class="px-1.5 py-0.5 whitespace-nowrap rounded text-xs font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">
+                      class="px-1 py-0.5 whitespace-nowrap rounded text-[11px] font-medium text-indigo-600 dark:text-indigo-400 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">
                       {{ isColsExpanded(tbl) ? '▲ 收起' : `+${tbl.columns.length - 2} 展开` }}
                     </button>
                   </div>
                   <div v-if="isColsExpanded(tbl)" class="flex flex-wrap gap-1 mt-1.5">
                     <span v-for="col in tbl.columns.slice(2)" :key="col"
-                      class="px-1.5 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-xs">
+                      class="px-1 py-0.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 text-slate-600 dark:text-slate-300 rounded font-mono text-[11px]">
                       {{ col }}
                     </span>
                   </div>
                 </td>
-                <td class="py-3.5 px-4">
-                  <button @click.stop="openEditTable(tbl)"
-                    class="px-3 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
-                    编辑
-                  </button>
+                <td class="py-3.5 px-3">
+                  <div class="flex items-center gap-1">
+                    <button @click.stop="triggerOneTable(tbl)" :disabled="!tbl.enabled"
+                      :title="tbl.enabled ? '仅同步这一张表（后台执行，不影响其他表）' : '该表已禁用'"
+                      class="px-2 py-1.5 whitespace-nowrap border border-emerald-200 dark:border-emerald-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed rounded-md text-xs font-medium transition">
+                      ▶ 同步
+                    </button>
+                    <button @click.stop="copyTableCurl(tbl)"
+                      title="复制该表的调度命令（带 table_id，供分时调度）"
+                      class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
+                      📋
+                    </button>
+                    <button @click.stop="openEditTable(tbl)"
+                      title="编辑表配置"
+                      class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
+                      ✎
+                    </button>
+                  </div>
                 </td>
               </tr>
             </tbody>
           </table>
+          </div>
         </div>
 
         <!-- Tab: 维护子任务（CCI 索引重组，仅 SQL Server 目标库） -->
@@ -791,7 +806,11 @@
           <button @click="curlVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
         </div>
         <div class="p-6 space-y-3">
-          <div class="text-xs text-slate-500 dark:text-slate-400">供外部调度平台触发本任务同步使用：</div>
+          <div class="text-xs text-slate-500 dark:text-slate-400">
+            {{ curlCommand.includes('table_id=')
+              ? '供外部调度平台触发本表同步使用（表级命令，带 table_id，可与其他表配置不同的 cron 分时调度）：'
+              : '供外部调度平台触发本任务同步使用（不带 table_id 时同步全部启用表；按表分时调度可在表配置行用 📋 复制表级命令）：' }}
+          </div>
           <pre class="bg-slate-900 text-slate-200 p-3.5 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed border border-slate-800 select-all">{{ curlCommand }}</pre>
           <div class="text-xs font-medium" :class="curlCopied ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'">
             {{ curlCopied ? '✓ 已复制到剪贴板' : '⚠ 自动复制失败，请点击下方"复制命令"按钮，或手动选中上方命令复制' }}
@@ -2259,6 +2278,29 @@
           curlCopied.value = await copyText(curlCommand.value);
         };
 
+        // --- 单表同步 / 表级调度命令（分时调度：每张表可独立触发、独立 cron） ---
+        const triggerOneTable = async (tbl) => {
+          const task = currentTask.value;
+          if (!task) return;
+          const res = await fetch(`/api/tasks/${task.id}/run?wait=false&trigger=MANUAL&force=true&table_id=${tbl.id}`, { method: 'POST' });
+          if (!res.ok) {
+            alert('触发失败: ' + await errText(res));
+            await loadTasks(); // 还原真实任务状态
+            return;
+          }
+          task.last_status = 'RUNNING';
+          taskTab.value = 'history';
+          await loadRuns(task.id);
+          startPolling(task.id);
+        };
+        const copyTableCurl = async (tbl) => {
+          const origin = window.location.origin;
+          curlCommand.value = `curl -f -sS -X POST "${origin}/api/tasks/${currentTask.value.id}/run?wait=true&pretty=true&table_id=${tbl.id}"`;
+          curlCopied.value = false;
+          curlVisible.value = true;
+          curlCopied.value = await copyText(curlCommand.value);
+        };
+
         // --- 任务描述编辑 ---
         const descEditing = ref(false);
         const descValue = ref('');
@@ -2310,6 +2352,7 @@
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
           getConnName, gotoConn, statusBadge, statusText, openTask,
+          triggerOneTable, copyTableCurl,
           toggleTable, testConnection, triggerSync, copyCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn
         };

@@ -89,7 +89,9 @@ PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
 GET `/api/connections/{id}/databases`（源库数据库清单，mssql 查 sys.databases）；
 `/tables`、`/columns` 均支持 `database=` 参数跨库选表（仅 mssql 源），`columns` 的 `table` 参数收三段名 `库.schema.表`
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
-POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）
+POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）；
+可选 `table_id=` 表级触发（只跑指定表，供分时调度；不带则跑全部启用表，向后兼容，
+表配置不属于该任务 404、已禁用 400）
 **CCI 重组子任务**：POST `/api/tasks/{id}/reorg?wait=true&table_id=`（仅 mssql 目标库；独立 kind='REORG' 批次与日志）
 **触发限流（防调度风暴）**：`/run` 与 `/reorg` 共用每任务触发槽位——同一任务同时刻只允许 1 个运行实例
 （`force` 也不绕过，返回 429，防 stg_ 中转表并发冲突）；上次运行**成功**后 10 分钟内重复触发返回 429
@@ -113,6 +115,8 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
   选中自动拼「库.schema.表」三段名；全量/增量、GBK 解码管线跨库已实测（FSDBA1 15 万行视图验证）
 - **执行**：手动/调度触发（wait 阻塞给 Rust 平台）、运行历史（kind 徽标区分同步/重组）、逐表结果返回、`?pretty` 格式化；
   触发限流/并发保护（429 + force 逃生口，见 API 一览"触发限流"）
+- **表级触发 / 分时调度**：run 接口支持 `table_id=` 只跑指定表（不带跑全部，向后兼容）；
+  表配置行「▶ 同步」单表手动触发、「📋」复制表级调度命令（带 table_id），同一任务的表可配不同 cron 分时调度
 - **SQL Server 索引策略（2026-12 新增，仅 mssql 目标库）**：
   表配置可选「聚集列存储索引 CCI」+「主键唯一非聚集索引 IX」（默认全开，PG 目标库自动隐藏/忽略）；
   首次同步顺序 建表 → 写初始全量 → 建索引（逐步日志）；全量同步 DROP 干净删表重建（页回收不留残留）；
