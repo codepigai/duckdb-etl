@@ -24,10 +24,7 @@
 | `backend/main.py` | FastAPI 全部接口 + PrettyJSON 中间件 |
 | `backend/engine.py` | 核心同步引擎 `run_task()` |
 | `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
-| `backend/static/index.html` | Web 控制台（任务管理 / 连接管理 / 弹窗表单） |
-| `init_from_yaml.py` | 把 config.yaml 导入 meta.db（初始化工具） |
-| `sync.py` | ⚠ 遗留的第一版 CLI 同步脚本，与 engine.py 逻辑重复，仅作参考 |
-| `config.yaml` | 初始同步配置（源/目标/表），由 init_from_yaml 导入 |
+| `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 弹窗表单） |
 | `.env` | 连接凭据（gitignore，由 API 创建连接时自动回写；**root 所有**） |
 | `extensions/` | 预编译 DuckDB 扩展（避免容器重建重复下载） |
 
@@ -71,6 +68,9 @@
 - `.env` 已 gitignore，不要提交；连接密码只存 .env，SQLite 里只有 `${PREFIX_XXX}` 占位符模板
 - 前端页面默认 110% 显示比例（`html { font-size: 17.5px }`，Tailwind 全 rem 布局）
 - 测试后记得清理测试任务/连接（meta.db 有残留会污染界面）；连接删除 API 会自动清理 .env 变量
+- **全新部署**（meta.db 无需手工初始化）：`git clone → cp .env.example .env → docker compose up -d → 浏览器访问配置`；
+  meta.db 由启动时 `init_db()` 自动建表+迁移（`data/` 目录已由 .gitkeep 保证存在），
+  首次打开页面引导设置管理员，连接/任务在 Web 控制台配置（连接保存自动回写 .env）
 
 ## 6. 元数据库表（meta.db）
 
@@ -129,7 +129,8 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 
 ## 9. 已知技术债 / 待办
 
-1. `sync.py` 与 `engine.py` 双实现并存，建议后续删除 sync.py 或明确归档
+1. ~~`sync.py` 与 `engine.py` 双实现并存~~ 已清理（2026-12 删除 sync.py / init_from_yaml.py / config.yaml，
+   配置统一走 Web 控制台；三者在 git 历史中可找回）
 2. ~~表名/列名全部 f-string 拼 SQL，无标识符引号~~ **已修复（2026-12）**：标识符统一双引号引用
    （qid/qname + norm_ident），保留字列名（group/type/user 等）不再炸解析器；
    剩余：字面量值（时间戳、水位线数值）仍 f-string 拼接，无注入防护（内部系统风险低）
