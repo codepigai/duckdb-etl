@@ -1,2 +1,6 @@
 .env
 backend/__pycache__/*.pyc
+
+# 运行时元数据库（连接/任务配置与运行历史，开源仓库不入库）
+data/*
+!data/.gitkeep
