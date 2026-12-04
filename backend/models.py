@@ -95,6 +95,112 @@ def init_db():
         created_at INTEGER NOT NULL,
         expires_at INTEGER NOT NULL
     );
+
+    -- 8. 转换任务（DuckDB SQL Transform）
+    CREATE TABLE IF NOT EXISTS transform_tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        description TEXT DEFAULT '',
+        enabled INTEGER DEFAULT 1,
+        resources TEXT DEFAULT '{}',   -- JSON: threads/memory_limit/timeout_seconds/max_temp_directory_size
+        last_status TEXT DEFAULT 'IDLE',
+        last_run_at TEXT DEFAULT ''
+    );
+
+    -- 9. 转换任务输入源（注册为 DuckDB 可查询对象）
+    CREATE TABLE IF NOT EXISTS transform_sources (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        alias TEXT NOT NULL,             -- DuckDB 中的别名（SQL 步骤里引用）
+        datasource_id INTEGER NOT NULL,  -- connections.id（复用连接配置，不重复存凭据）
+        source_ref TEXT NOT NULL,        -- [库.]schema.表 或 源查询 SQL
+        is_query INTEGER DEFAULT 0,      -- 1 = source_ref 为查询（mssql 用 T-SQL，mysql/pg 用 DuckDB 方言）
+        read_mode TEXT DEFAULT 'materialize',  -- 'scan' 远程扫描 | 'materialize' 本地物化
+        columns TEXT DEFAULT '[]',       -- JSON 数组（空 = 全部列）
+        filter_sql TEXT DEFAULT '',      -- 不含 WHERE 关键字的过滤条件（仅表模式）
+        decode_columns TEXT DEFAULT '[]',-- JSON 数组：需 GBK 解码的列（空 = 表模式自动识别）
+        description TEXT DEFAULT ''
+    );
+
+    -- 10. 转换 SQL 步骤（同一任务同一 DuckDB 会话内串行执行）
+    CREATE TABLE IF NOT EXISTS transform_steps (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        step_key TEXT NOT NULL,          -- 步骤 ID（如 monthly）
+        name TEXT DEFAULT '',
+        sql_text TEXT NOT NULL,          -- DuckDB 方言 SQL
+        is_result INTEGER DEFAULT 0      -- 1 = 结果步骤（须为返回结果集的 SELECT）
+    );
+
+    -- 11. 转换输出目标（第一版单目标输出）
+    CREATE TABLE IF NOT EXISTS transform_targets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        datasource_id INTEGER NOT NULL,
+        schema_name TEXT DEFAULT '',
+        table_name TEXT NOT NULL,
+        write_mode TEXT DEFAULT 'OVERWRITE',  -- 'APPEND' | 'OVERWRITE' | 'UPSERT'
+        key_columns TEXT DEFAULT '[]',   -- UPSERT 唯一键
+        allow_empty INTEGER DEFAULT 0,   -- 1 = 允许空结果全量覆盖
+        with_audit INTEGER DEFAULT 1     -- 1 = 附带 duckengine_createtime/updatetime 审计字段
+    );
+
+    -- 12. 转换运行批次（含配置快照，可追溯每次运行的配置版本）
+    CREATE TABLE IF NOT EXISTS transform_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        trigger_by TEXT NOT NULL,        -- 'API' | 'MANUAL' | 'SCHED'
+        status TEXT NOT NULL,            -- 'RUNNING'|'SUCCESS'|'FAILED'|'CANCELLED'|'TIMEOUT'
+        config_snapshot TEXT DEFAULT '', -- 运行时冻结的任务配置 JSON
+        publication_state TEXT DEFAULT '',-- '' | 'COMMITTED' | 'ABORTED' | 'COMMIT_UNKNOWN'
+        rows_written INTEGER DEFAULT 0,
+        started_at TEXT NOT NULL,
+        finished_at TEXT DEFAULT '',
+        duration REAL DEFAULT 0,
+        logs TEXT DEFAULT ''
+    );
+
+    -- 13. 转换步骤执行明细
+    CREATE TABLE IF NOT EXISTS transform_step_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        step_key TEXT NOT NULL,
+        seq INTEGER NOT NULL,
+        name TEXT DEFAULT '',
+        status TEXT NOT NULL,            -- 'SUCCESS' | 'FAILED' | 'SKIPPED'
+        row_count INTEGER DEFAULT 0,
+        duration REAL DEFAULT 0,
+        error_msg TEXT DEFAULT ''
+    );
+
+    -- 14. 转换任务版本历史（每次保存留快照，Git 之外的本地回滚兜底）
+    CREATE TABLE IF NOT EXISTS transform_task_versions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        version INTEGER NOT NULL,        -- 任务内递增版本号
+        saved_at TEXT NOT NULL,
+        summary TEXT DEFAULT '',         -- 与上一版本的变更摘要
+        snapshot TEXT NOT NULL           -- 完整配置 JSON（{task, sources, steps, target}）
+    );
+
+    -- 15. 转换数据模型（DBT models 式：一个任务多个模型，模型间可调用，每模型写一张表）
+    CREATE TABLE IF NOT EXISTS transform_models (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        task_id INTEGER NOT NULL,
+        seq INTEGER NOT NULL,
+        model_key TEXT NOT NULL,            -- 下游模型引用名（SQL 里 FROM model_key）
+        name TEXT DEFAULT '',
+        description TEXT DEFAULT '',        -- 模型业务说明（导出 Git 的 models 文档）
+        sql_text TEXT NOT NULL,             -- DuckDB SQL（可多语句，最后一句 SELECT 为输出）
+        datasource_id INTEGER NOT NULL,
+        schema_name TEXT DEFAULT '',
+        table_name TEXT NOT NULL,
+        write_mode TEXT DEFAULT 'OVERWRITE',-- 'APPEND' | 'OVERWRITE' | 'UPSERT'
+        key_columns TEXT DEFAULT '[]',
+        allow_empty INTEGER DEFAULT 0,
+        with_audit INTEGER DEFAULT 1
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
@@ -105,10 +211,34 @@ def init_db():
         "ALTER TABLE task_tables ADD COLUMN create_pk_index INTEGER DEFAULT 1",
         "ALTER TABLE task_runs ADD COLUMN kind TEXT DEFAULT 'SYNC'",
         "ALTER TABLE tasks ADD COLUMN dst_prefix TEXT DEFAULT 'ods_'",
+        "ALTER TABLE transform_sources ADD COLUMN column_descriptions TEXT DEFAULT '{}'",
+        "ALTER TABLE transform_task_versions ADD COLUMN change_note TEXT DEFAULT ''",
     ):
         try:
             cur.execute(ddl)
         except sqlite3.OperationalError:
             pass  # 字段已存在时直接跳过
+
+    # 一次性迁移：旧「步骤 + 单目标」→「多模型」（模型表为空且旧目标表有数据时执行）
+    has_models = cur.execute("SELECT COUNT(*) FROM transform_models").fetchone()[0]
+    has_targets = cur.execute("SELECT COUNT(*) FROM transform_targets").fetchone()[0]
+    if not has_models and has_targets:
+        for tgt in cur.execute("SELECT * FROM transform_targets ORDER BY task_id").fetchall():
+            steps = cur.execute(
+                "SELECT * FROM transform_steps WHERE task_id = ? ORDER BY seq, id",
+                (tgt["task_id"],)).fetchall()
+            if not steps:
+                continue
+            result_step = [s for s in steps if s["is_result"]]
+            key = (result_step[-1]["step_key"] if result_step else steps[-1]["step_key"]) or "model1"
+            name = ((result_step[-1]["name"] if result_step else steps[-1]["name"]) or "")
+            sql_text = "\n\n".join(s["sql_text"].rstrip().rstrip(";") for s in steps)
+            cur.execute(
+                "INSERT INTO transform_models (task_id, seq, model_key, name, description, sql_text, "
+                "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit) "
+                "VALUES (?, 1, ?, ?, '', ?, ?, ?, ?, ?, ?, ?, ?)",
+                (tgt["task_id"], key, name, sql_text, tgt["datasource_id"], tgt["schema_name"],
+                 tgt["table_name"], tgt["write_mode"], tgt["key_columns"], tgt["allow_empty"],
+                 tgt["with_audit"]))
     conn.commit()
     conn.close()

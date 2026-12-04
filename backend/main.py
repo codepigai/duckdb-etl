@@ -42,6 +42,10 @@ app.add_middleware(PrettyJSONMiddleware)
 # 静态资源（前端 vendor 依赖：Vue / Tailwind，本地化后不依赖外网 CDN）
 app.mount("/static", StaticFiles(directory="backend/static"), name="static")
 
+# DuckDB SQL Transform 模块（转换任务 API）
+from backend.transform_api import router as transform_router  # noqa: E402
+app.include_router(transform_router)
+
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
 
@@ -186,6 +190,26 @@ def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str,
         return con.execute(
             f"SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
         ).fetchall()
+
+
+def probe_column_meta(con: duckdb.DuckDBPyConnection, row, tbl: str,
+                      schema: str = "", database: str = "") -> dict:
+    """字段元数据 {列名: (data_type, comment)}。
+    注释以人工填写为准（任务配置里的字段说明，见 transform_sources.column_descriptions），
+    这里仅透传数据库自带注释（若有），一般为空"""
+    out: dict = {}
+    try:
+        sql = ("SELECT column_name, data_type, comment FROM duckdb_columns() "
+               "WHERE database_name = 'srcdb' AND table_name = ?")
+        params = [tbl]
+        if schema:
+            sql += " AND schema_name = ?"
+            params.append(schema)
+        for name, ty, cm in con.execute(sql + " ORDER BY column_index", params).fetchall():
+            out[name] = (ty or "", cm or "")
+    except Exception:
+        pass
+    return out
 
 
 def default_schema(row) -> str:
@@ -851,6 +875,29 @@ def _backup_conn_dict(r) -> dict:
     }
 
 
+def _backup_tf_source_dict(s) -> dict:
+    return {
+        "id": s["id"], "alias": s["alias"], "datasource_id": s["datasource_id"],
+        "source_ref": s["source_ref"], "is_query": bool(s["is_query"]),
+        "read_mode": s["read_mode"], "columns": json.loads(s["columns"] or "[]"),
+        "filter_sql": s["filter_sql"] or "",
+        "decode_columns": json.loads(s["decode_columns"] or "[]"),
+        "column_descriptions": json.loads(s["column_descriptions"] or "{}"),
+        "description": s["description"] or "",
+    }
+
+
+def _backup_tf_model_dict(m) -> dict:
+    return {
+        "id": m["id"], "seq": m["seq"], "model_key": m["model_key"], "name": m["name"] or "",
+        "description": m["description"] or "", "sql_text": m["sql_text"],
+        "datasource_id": m["datasource_id"], "schema_name": m["schema_name"] or "",
+        "table_name": m["table_name"], "write_mode": m["write_mode"],
+        "key_columns": json.loads(m["key_columns"] or "[]"),
+        "allow_empty": bool(m["allow_empty"]), "with_audit": bool(m["with_audit"]),
+    }
+
+
 def _backup_table_dict(t) -> dict:
     return {
         "id": t["id"], "src_table": t["src_table"], "dst_table": t["dst_table"],
@@ -864,11 +911,12 @@ def _backup_table_dict(t) -> dict:
 
 @app.get("/api/backup/export")
 def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True,
-                  with_secrets: bool = True, session: str = Cookie(default="", alias=AUTH_COOKIE)):
-    """导出配置备份（JSON 文件下载）：可选源库/目标库/同步任务（含表配置），运行日志不随备份。
-    with_secrets=true 时附带各连接的 .env 凭据（备份文件含明文密码，需妥善保管）"""
+                  transform: bool = True, with_secrets: bool = True,
+                  session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """导出配置备份（JSON 文件下载）：可选源库/目标库/同步任务（含表配置）/转换任务（含输入与模型），
+    运行日志与版本历史不随备份。with_secrets=true 时附带 .env 凭据（含明文密码，需妥善保管）"""
     _require_session(session)
-    if not (sources or targets or tasks):
+    if not (sources or targets or tasks or transform):
         raise HTTPException(status_code=400, detail="请至少选择一个备份范围")
 
     db = get_db()
@@ -883,7 +931,18 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
     if tasks:
         task_rows = db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
         table_rows = db.execute("SELECT * FROM task_tables ORDER BY task_id, id").fetchall()
+    tf_tasks, tf_sources, tf_models = [], [], []
+    if transform:
+        tf_tasks = db.execute("SELECT * FROM transform_tasks ORDER BY id").fetchall()
+        tf_sources = db.execute("SELECT * FROM transform_sources ORDER BY task_id, id").fetchall()
+        tf_models = db.execute("SELECT * FROM transform_models ORDER BY task_id, seq, id").fetchall()
     db.close()
+
+    tf_src_by_task, tf_model_by_task = {}, {}
+    for s in tf_sources:
+        tf_src_by_task.setdefault(s["task_id"], []).append(_backup_tf_source_dict(s))
+    for m in tf_models:
+        tf_model_by_task.setdefault(m["task_id"], []).append(_backup_tf_model_dict(m))
 
     tbls_by_task = {}
     for t in table_rows:
@@ -892,7 +951,7 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
         "format": BACKUP_FORMAT,
         "version": BACKUP_VERSION,
         "exported_at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        "scope": {"sources": sources, "targets": targets, "tasks": tasks},
+        "scope": {"sources": sources, "targets": targets, "tasks": tasks, "transform": transform},
         "with_secrets": with_secrets,
         "connections": [_backup_conn_dict(r) for r in conn_rows],
         "tasks": [
@@ -904,6 +963,15 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
             }
             for t in task_rows
         ],
+        "transform_tasks": [
+            {
+                "id": t["id"], "name": t["name"], "description": t["description"] or "",
+                "enabled": bool(t["enabled"]), "resources": json.loads(t["resources"] or "{}"),
+                "sources": tf_src_by_task.get(t["id"], []),
+                "models": tf_model_by_task.get(t["id"], []),
+            }
+            for t in tf_tasks
+        ],
     }
     if with_secrets and conn_rows:
         # 连接凭据只存于 .env：按各连接的环境变量前缀收集（备份文件将含明文密码）
@@ -914,6 +982,10 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
             for k, v in env_all.items():
                 if v is not None and prefix and k.startswith(f"{prefix}_"):
                     env[k] = v
+        # Git 同步配置（.env 里的 GIT_*，随备份迁移）
+        for k, v in env_all.items():
+            if v is not None and k.startswith("GIT_"):
+                env[k] = v
         payload["env"] = env
 
     fname = f"duckdb-engine-backup-{time.strftime('%Y%m%d-%H%M%S')}.json"
@@ -938,9 +1010,10 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
 
     conns = payload.get("connections") or []
     tasks_p = payload.get("tasks") or []
+    tf_p = payload.get("transform_tasks") or []
     env_p = payload.get("env") or {}
-    if not conns and not tasks_p:
-        raise HTTPException(status_code=400, detail="备份文件不含可恢复的配置（连接与任务均为空）")
+    if not conns and not tasks_p and not tf_p:
+        raise HTTPException(status_code=400, detail="备份文件不含可恢复的配置（连接、任务与转换任务均为空）")
     roles = {c.get("role") for c in conns}
     if not roles <= {"source", "target"}:
         raise HTTPException(status_code=400, detail="备份文件包含非法的连接角色")
@@ -948,6 +1021,9 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
     db = get_db()
     cur_conns = db.execute("SELECT * FROM connections").fetchall()
     cur_tasks = db.execute("SELECT * FROM tasks").fetchall()
+    cur_tf = db.execute("SELECT * FROM transform_tasks").fetchall()
+    cur_tf_srcs = db.execute("SELECT * FROM transform_sources").fetchall()
+    cur_tf_models = db.execute("SELECT * FROM transform_models").fetchall()
 
     # --- 恢复前完整性校验（不通过则整体拒绝） ---
     replaced_roles = roles          # 将被备份内容整体替换的角色
@@ -956,6 +1032,14 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
             else {c["id"] for c in cur_conns if c["role"] == r})
         for r in ("source", "target")
     }
+    final_all = final_ids["source"] | final_ids["target"]
+
+    def _tf_refs(t: dict) -> list:
+        """转换任务引用的连接 ID（输入源 + 模型输出）"""
+        out = [(f"输入「{s.get('alias')}」", s.get("datasource_id")) for s in (t.get("sources") or [])]
+        out += [(f"模型「{m.get('model_key')}」输出", m.get("datasource_id")) for m in (t.get("models") or [])]
+        return out
+
     problems = []
     if tasks_p:
         for t in tasks_p:
@@ -963,15 +1047,33 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
                 problems.append(f"任务「{t.get('name')}」的源库连接 ID={t.get('source_id')} 不在恢复后的连接集合中")
             if t.get("target_id") not in final_ids["target"]:
                 problems.append(f"任务「{t.get('name')}」的目标库连接 ID={t.get('target_id')} 不在恢复后的连接集合中")
-    elif conns:
-        # 只恢复连接不恢复任务：现有任务不得引用将被删除的连接
+    for tt in tf_p:
+        for label, cid in _tf_refs(tt):
+            if cid not in final_all:
+                problems.append(f"转换任务「{tt.get('name')}」{label}引用的连接 ID={cid} 不在恢复后的连接集合中")
+    if conns:
+        # 只恢复连接不恢复任务/转换任务：现有配置不得引用将被删除的连接
         keep_ids = {c["id"] for c in conns}
         by_id = {c["id"]: c for c in cur_conns}
-        for t in cur_tasks:
-            for label, cid in (("源库", t["source_id"]), ("目标库", t["target_id"])):
-                row = by_id.get(cid)
-                if row and row["role"] in replaced_roles and cid not in keep_ids:
-                    problems.append(f"现有任务「{t['name']}」引用的{label}连接 ID={cid} 将被删除（备份中不含任务，请连同任务一起恢复）")
+        if not tasks_p:
+            for t in cur_tasks:
+                for label, cid in (("源库", t["source_id"]), ("目标库", t["target_id"])):
+                    row = by_id.get(cid)
+                    if row and row["role"] in replaced_roles and cid not in keep_ids:
+                        problems.append(f"现有任务「{t['name']}」引用的{label}连接 ID={cid} 将被删除（备份中不含任务，请连同任务一起恢复）")
+        if not tf_p:
+            srcs_by_task, models_by_task = {}, {}
+            for s in cur_tf_srcs:
+                srcs_by_task.setdefault(s["task_id"], []).append(s)
+            for m in cur_tf_models:
+                models_by_task.setdefault(m["task_id"], []).append(m)
+            for tt in cur_tf:
+                refs = [(f"输入「{s['alias']}」", s["datasource_id"]) for s in srcs_by_task.get(tt["id"], [])]
+                refs += [(f"模型「{m['model_key']}」输出", m["datasource_id"]) for m in models_by_task.get(tt["id"], [])]
+                for label, cid in refs:
+                    row = by_id.get(cid)
+                    if row and row["role"] in replaced_roles and cid not in keep_ids:
+                        problems.append(f"现有转换任务「{tt['name']}」{label}引用的连接 ID={cid} 将被删除（备份中不含转换任务，请连同转换任务一起恢复）")
     if problems:
         db.close()
         raise HTTPException(status_code=400,
@@ -979,6 +1081,7 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
 
     summary = {"connections": {"deleted": 0, "inserted": 0},
                "tasks": {"deleted": 0, "inserted": 0, "tables": 0},
+               "transform": {"deleted": 0, "inserted": 0, "sources": 0, "models": 0},
                "env_written": 0, "env_cleaned": 0}
 
     # --- 1. 任务整体替换（先任务后连接，引用不悬空；日志仅清理被删除任务的） ---
@@ -1013,6 +1116,54 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
                      1 if tb.get("create_cci", True) else 0, 1 if tb.get("create_pk_index", True) else 0),
                 )
                 summary["tasks"]["tables"] += 1
+
+    # --- 1b. 转换任务整体替换（输入/模型随任务走；被删除任务的运行历史与版本一并清理） ---
+    if tf_p:
+        keep_tf_ids = {t["id"] for t in tf_p}
+        del_tf_ids = [t["id"] for t in cur_tf if t["id"] not in keep_tf_ids]
+        if del_tf_ids:
+            marks = ",".join("?" * len(del_tf_ids))
+            db.execute(f"DELETE FROM transform_step_runs WHERE run_id IN "
+                       f"(SELECT id FROM transform_runs WHERE task_id IN ({marks}))", del_tf_ids)
+            db.execute(f"DELETE FROM transform_runs WHERE task_id IN ({marks})", del_tf_ids)
+            db.execute(f"DELETE FROM transform_task_versions WHERE task_id IN ({marks})", del_tf_ids)
+        db.execute("DELETE FROM transform_models")
+        db.execute("DELETE FROM transform_sources")
+        db.execute("DELETE FROM transform_tasks")
+        summary["transform"]["deleted"] = len(del_tf_ids)
+        for t in tf_p:
+            db.execute(
+                "INSERT INTO transform_tasks (id, name, description, enabled, resources, "
+                "last_status, last_run_at) VALUES (?, ?, ?, ?, ?, 'IDLE', '')",
+                (t["id"], t["name"], t.get("description") or "", 1 if t.get("enabled", True) else 0,
+                 json.dumps(t.get("resources") or {}, ensure_ascii=False)),
+            )
+            summary["transform"]["inserted"] += 1
+            for s in t.get("sources") or []:
+                db.execute(
+                    "INSERT INTO transform_sources (id, task_id, alias, datasource_id, source_ref, is_query, "
+                    "read_mode, columns, filter_sql, decode_columns, column_descriptions, description) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (s["id"], t["id"], s["alias"], s["datasource_id"], s["source_ref"],
+                     1 if s.get("is_query") else 0, s.get("read_mode") or "materialize",
+                     json.dumps(s.get("columns") or [], ensure_ascii=False), s.get("filter_sql") or "",
+                     json.dumps(s.get("decode_columns") or [], ensure_ascii=False),
+                     json.dumps(s.get("column_descriptions") or {}, ensure_ascii=False),
+                     s.get("description") or ""),
+                )
+                summary["transform"]["sources"] += 1
+            for m in t.get("models") or []:
+                db.execute(
+                    "INSERT INTO transform_models (id, task_id, seq, model_key, name, description, sql_text, "
+                    "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (m["id"], t["id"], m["seq"], m["model_key"], m.get("name") or "",
+                     m.get("description") or "", m["sql_text"], m["datasource_id"],
+                     m.get("schema_name") or "", m["table_name"], m.get("write_mode") or "OVERWRITE",
+                     json.dumps(m.get("key_columns") or [], ensure_ascii=False),
+                     1 if m.get("allow_empty") else 0, 1 if m.get("with_audit", True) else 0),
+                )
+                summary["transform"]["models"] += 1
 
     # --- 2. 连接按角色整体替换 ---
     del_conns = []
@@ -1072,36 +1223,49 @@ def _bucket_mode(mode: str):
 
 @app.get("/api/dashboard/overview")
 def dashboard_overview(date: str = ""):
-    """运行看板：当日运行统计（批次/成败/增量与全量处理量/耗时 TOP5）
-    + 累计总览（首次运行至今）+ 处理量趋势（近 30 天 / 近 12 月）+ 资产概览（含类型分布）"""
+    """运行看板：当日运行统计 + 累计总览 + 处理量趋势 + 资产概览。
+    同步（SYNC/REORG）与转换（TRANSFORM）分别统计，总览数字为两者合计"""
     day = (date or "").strip() or time.strftime("%Y-%m-%d")
     db = get_db()
 
-    runs = db.execute(
+    def _bucket_status(s: str) -> str:
+        return {"SUCCESS": "success", "FAILED": "failed", "PARTIAL_FAILED": "partial",
+                "CANCELLED": "failed", "TIMEOUT": "failed"}.get(s, "running")
+
+    sync_runs = db.execute(
         "SELECT r.*, t.name AS task_name FROM task_runs r "
         "LEFT JOIN tasks t ON t.id = r.task_id "
         "WHERE substr(r.started_at, 1, 10) = ? ORDER BY r.id",
         (day,),
     ).fetchall()
+    tf_runs = db.execute(
+        "SELECT r.*, t.name AS task_name FROM transform_runs r "
+        "LEFT JOIN transform_tasks t ON t.id = r.task_id "
+        "WHERE substr(r.started_at, 1, 10) = ? ORDER BY r.id",
+        (day,),
+    ).fetchall()
 
     today = {
-        "runs_total": len(runs), "running": 0, "success": 0, "failed": 0, "partial": 0,
+        "runs_total": len(sync_runs) + len(tf_runs),
+        "running": 0, "success": 0, "failed": 0, "partial": 0,
         "incr": {"rows": 0, "duration": 0.0, "tables": 0},
         "full": {"rows": 0, "duration": 0.0, "tables": 0},
+        "sync": {"runs": len(sync_runs), "success": 0, "failed": 0, "partial": 0, "running": 0},
+        "transform": {"runs": len(tf_runs), "success": 0, "failed": 0, "partial": 0, "running": 0,
+                      "rows": 0, "duration": 0.0, "models": 0},
     }
-    for r in runs:
-        s = r["status"]
-        if s == "SUCCESS":
-            today["success"] += 1
-        elif s == "FAILED":
-            today["failed"] += 1
-        elif s == "PARTIAL_FAILED":
-            today["partial"] += 1
-        else:
-            today["running"] += 1
+    for r in sync_runs:
+        today[_bucket_status(r["status"])] += 1
+        today["sync"][_bucket_status(r["status"])] += 1
+    for r in tf_runs:
+        b = _bucket_status(r["status"])
+        today[b] += 1
+        today["transform"][b] += 1
+        today["transform"]["rows"] += int(r["rows_written"] or 0)
+        today["transform"]["duration"] += round(float(r["duration"] or 0), 1)
 
-    # 增量/全量处理量：按批次明细的同步模式聚合（REORG 等不计）
-    run_ids = [r["id"] for r in runs]
+    # 同步：增量/全量处理量（按批次明细的同步模式聚合，REORG 等不计）
+    run_ids = [r["id"] for r in sync_runs]
     if run_ids:
         marks = ",".join("?" * len(run_ids))
         for mode, cnt, srows, sdur in db.execute(
@@ -1116,29 +1280,53 @@ def dashboard_overview(date: str = ""):
             b["rows"] += int(srows or 0)
             b["duration"] += round(float(sdur or 0), 1)
 
-    # 耗时最长的运行 TOP5
-    top = sorted(runs, key=lambda r: float(r["duration"] or 0), reverse=True)[:5]
-    today["top_slow"] = [
-        {
-            "run_id": r["id"], "task_id": r["task_id"], "task_name": r["task_name"] or f"任务 #{r['task_id']}",
-            "kind": r["kind"] or "SYNC", "trigger_by": r["trigger_by"], "status": r["status"],
-            "started_at": r["started_at"], "duration": round(float(r["duration"] or 0), 1),
-            "total_rows": int(r["total_rows"] or 0),
-        }
-        for r in top
-    ]
+    # 转换：当日模型执行次数（相当于同步的表次）
+    tf_ids = [r["id"] for r in tf_runs]
+    if tf_ids:
+        marks = ",".join("?" * len(tf_ids))
+        today["transform"]["models"] = db.execute(
+            f"SELECT COUNT(*) FROM transform_step_runs WHERE run_id IN ({marks}) AND status = 'SUCCESS'",
+            tf_ids).fetchone()[0]
 
-    # --- 累计总览（首次运行至今） ---
+    # 耗时最长的运行 TOP5（同步 + 转换合并排序）
+    pool = ([{"run_id": r["id"], "task_id": r["task_id"], "task_name": r["task_name"] or f"任务 #{r['task_id']}",
+              "kind": r["kind"] or "SYNC", "trigger_by": r["trigger_by"], "status": r["status"],
+              "started_at": r["started_at"], "duration": round(float(r["duration"] or 0), 1),
+              "total_rows": int(r["total_rows"] or 0)} for r in sync_runs]
+            + [{"run_id": r["id"], "task_id": r["task_id"], "task_name": r["task_name"] or f"转换 #{r['task_id']}",
+                "kind": "TRANSFORM", "trigger_by": r["trigger_by"], "status": r["status"],
+                "started_at": r["started_at"], "duration": round(float(r["duration"] or 0), 1),
+                "total_rows": int(r["rows_written"] or 0)} for r in tf_runs])
+    today["top_slow"] = sorted(pool, key=lambda x: x["duration"], reverse=True)[:5]
+
+    # --- 累计总览（首次运行至今）：同步 + 转换 ---
     history = {
-        "first_run_at": db.execute("SELECT MIN(started_at) FROM task_runs").fetchone()[0] or "",
-        "days": db.execute("SELECT COUNT(DISTINCT substr(started_at, 1, 10)) FROM task_runs").fetchone()[0],
+        "first_run_at": "", "days": 0,
         "runs_total": 0, "success": 0, "failed": 0, "partial": 0, "running": 0,
         "incr": {"rows": 0, "duration": 0.0}, "full": {"rows": 0, "duration": 0.0},
+        "sync": {"runs": 0, "success": 0, "failed": 0, "partial": 0, "running": 0, "rows": 0, "duration": 0.0},
+        "transform": {"runs": 0, "success": 0, "failed": 0, "partial": 0, "running": 0,
+                      "rows": 0, "duration": 0.0, "models": 0},
     }
+    firsts = [db.execute("SELECT MIN(started_at) FROM task_runs").fetchone()[0],
+              db.execute("SELECT MIN(started_at) FROM transform_runs").fetchone()[0]]
+    history["first_run_at"] = min([f for f in firsts if f], default="") or ""
+    history["days"] = db.execute(
+        "SELECT COUNT(*) FROM (SELECT DISTINCT substr(started_at, 1, 10) d FROM task_runs "
+        "UNION SELECT DISTINCT substr(started_at, 1, 10) FROM transform_runs)").fetchone()[0]
+
     for s, n in db.execute("SELECT status, COUNT(*) FROM task_runs GROUP BY status").fetchall():
-        key = {"SUCCESS": "success", "FAILED": "failed", "PARTIAL_FAILED": "partial"}.get(s, "running")
-        history[key] += n
+        b = _bucket_status(s)
+        history[b] += n
         history["runs_total"] += n
+        history["sync"][b] += n
+        history["sync"]["runs"] += n
+    for s, n in db.execute("SELECT status, COUNT(*) FROM transform_runs GROUP BY status").fetchall():
+        b = _bucket_status(s)
+        history[b] += n
+        history["runs_total"] += n
+        history["transform"][b] += n
+        history["transform"]["runs"] += n
     for mode, cnt, srows, sdur in db.execute(
         "SELECT mode, COUNT(*), COALESCE(SUM(rows_count), 0), COALESCE(SUM(duration), 0) "
         "FROM task_run_details GROUP BY mode"
@@ -1149,27 +1337,41 @@ def dashboard_overview(date: str = ""):
         b = history[bucket]
         b["rows"] += int(srows or 0)
         b["duration"] += round(float(sdur or 0), 1)
+    for rows_w, dur in db.execute(
+        "SELECT COALESCE(SUM(rows_written), 0), COALESCE(SUM(duration), 0) FROM transform_runs"
+    ).fetchall():
+        history["transform"]["rows"] += int(rows_w or 0)
+        history["transform"]["duration"] += round(float(dur or 0), 1)
+    history["transform"]["models"] = db.execute(
+        "SELECT COUNT(*) FROM transform_step_runs WHERE status = 'SUCCESS'").fetchone()[0]
+    history["sync"]["rows"] = history["incr"]["rows"] + history["full"]["rows"]
+    history["sync"]["duration"] = round(history["incr"]["duration"] + history["full"]["duration"], 1)
 
-    # --- 处理量趋势：近 30 天 / 近 12 月（零值补齐保证时间轴连续） ---
+    # --- 处理量趋势：近 30 天 / 近 12 月（同步/转换拆分，零值补齐） ---
     day_dt = datetime.strptime(day, "%Y-%m-%d")
 
     def _trend(group_expr: str, keys: list, start_key: str) -> list:
-        rows = db.execute(
-            f"SELECT {group_expr} g, COUNT(*), COALESCE(SUM(total_rows), 0), COALESCE(SUM(duration), 0), "
-            f"COALESCE(SUM(CASE WHEN status != 'SUCCESS' THEN 1 ELSE 0 END), 0) "
-            f"FROM task_runs WHERE {group_expr} >= ? GROUP BY g ORDER BY g",
-            (start_key,),
-        ).fetchall()
-        by = {r[0]: r for r in rows}
+        def fetch(table, row_col):
+            return db.execute(
+                f"SELECT {group_expr} g, COUNT(*), COALESCE(SUM({row_col}), 0), COALESCE(SUM(duration), 0), "
+                f"COALESCE(SUM(CASE WHEN status != 'SUCCESS' THEN 1 ELSE 0 END), 0) "
+                f"FROM {table} WHERE {group_expr} >= ? GROUP BY g", (start_key,)
+            ).fetchall()
+        sync_by = {r[0]: r for r in fetch("task_runs", "total_rows")}
+        tf_by = {r[0]: r for r in fetch("transform_runs", "rows_written")}
         out = []
         for k in keys:
-            r = by.get(k)
+            s, t = sync_by.get(k), tf_by.get(k)
             out.append({
                 "key": k,
-                "runs": int(r[1]) if r else 0,
-                "rows": int(r[2] or 0) if r else 0,
-                "duration": round(float(r[3] or 0), 1) if r else 0,
-                "failed": int(r[4] or 0) if r else 0,
+                "runs": (int(s[1]) if s else 0) + (int(t[1]) if t else 0),
+                "rows": (int(s[2] or 0) if s else 0) + (int(t[2] or 0) if t else 0),
+                "duration": round((float(s[3] or 0) if s else 0) + (float(t[3] or 0) if t else 0), 1),
+                "failed": (int(s[4] or 0) if s else 0) + (int(t[4] or 0) if t else 0),
+                "rows_sync": int(s[2] or 0) if s else 0,
+                "rows_transform": int(t[2] or 0) if t else 0,
+                "runs_sync": int(s[1]) if s else 0,
+                "runs_transform": int(t[1]) if t else 0,
             })
         return out
 
@@ -1198,6 +1400,9 @@ def dashboard_overview(date: str = ""):
         "tasks": db.execute("SELECT COUNT(*) FROM tasks").fetchone()[0],
         "tables": db.execute("SELECT COUNT(*) FROM task_tables").fetchone()[0],
         "tables_enabled": db.execute("SELECT COUNT(*) FROM task_tables WHERE enabled = 1").fetchone()[0],
+        "transform_tasks": db.execute("SELECT COUNT(*) FROM transform_tasks").fetchone()[0],
+        "transform_models": db.execute("SELECT COUNT(*) FROM transform_models").fetchone()[0],
+        "transform_targets": db.execute("SELECT COUNT(DISTINCT task_id || '|' || table_name) FROM transform_models").fetchone()[0],
         "source_types": type_counts("source"),
         "target_types": type_counts("target"),
         "table_modes": {m: n for m, n in db.execute(
@@ -1277,7 +1482,7 @@ def list_source_tables(conn_id: int, database: str = ""):
 
 
 @app.get("/api/connections/{conn_id}/columns")
-def list_source_columns(conn_id: int, table: str, database: str = ""):
+def list_source_columns(conn_id: int, table: str, database: str = "", verbose: bool = False):
     row = get_conn_row(conn_id)
     # 表名限定名解析：三段 = 库.schema.表（仅 mssql 源）；两段 = schema.表；一段 = 表
     schema = None
@@ -1299,27 +1504,38 @@ def list_source_columns(conn_id: int, table: str, database: str = ""):
     try:
         attach_probe(con, row)
         rows = probe_columns(con, "srcdb", tbl, schema=schema or "", database=db)
+
+        by_schema: dict = {}
+        for s, c, *_ in rows:
+            by_schema.setdefault(s, []).append(c)
+
+        if schema is not None:
+            cols = by_schema.get(schema)
+        elif len(by_schema) == 1:
+            cols = next(iter(by_schema.values()))
+        else:
+            cols = by_schema.get(default_schema(row))
+
+        if cols is None:
+            raise HTTPException(status_code=404, detail=f"表不存在或名称不明确: {table}，请使用 schema.table 形式")
+        if not verbose:
+            return cols
+        # verbose：附带类型与注释（source.yml 式元数据，供字段勾选器与 Git 导出）
+        meta = probe_column_meta(con, row, tbl, schema=schema or "", database=db)
+        type_by_name = {c: t for s, c, t, *rest in
+                        [(r[0], r[1], r[2]) for r in rows]}
+        return [
+            {"name": c,
+             "type": meta.get(c, (type_by_name.get(c, ""), ""))[0],
+             "comment": meta.get(c, ("", ""))[1]}
+            for c in cols
+        ]
     except HTTPException:
         raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"读取表字段失败: {e}")
     finally:
         con.close()
-
-    by_schema: dict = {}
-    for s, c, *_ in rows:
-        by_schema.setdefault(s, []).append(c)
-
-    if schema is not None:
-        cols = by_schema.get(schema)
-    elif len(by_schema) == 1:
-        cols = next(iter(by_schema.values()))
-    else:
-        cols = by_schema.get(default_schema(row))
-
-    if cols is None:
-        raise HTTPException(status_code=404, detail=f"表不存在或名称不明确: {table}，请使用 schema.table 形式")
-    return cols
 
 
 # --- 任务与表配置 API ---

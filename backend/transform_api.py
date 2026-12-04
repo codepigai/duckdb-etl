@@ -1,0 +1,763 @@
+"""DuckDB SQL Transform 管理 API（多模型版）。
+
+遵循现有项目约定：/api 前缀、?pretty 格式化（PrettyJSON 中间件）、
+wait 阻塞模式给 Rust 调度平台、异步模式给 Web 页面。
+触发限流/并发保护与同步接口行为一致（成功后冷却、force 逃生口、429），
+并增加目标表级互斥锁（同目标表不允许并发发布，防 staging 冲突）。
+"""
+import os
+import json
+import time
+import threading
+from datetime import datetime
+from fastapi import APIRouter, HTTPException, BackgroundTasks
+from pydantic import BaseModel
+from backend.models import get_db
+from backend import transform_engine as te
+from backend import transform_git as tg
+
+router = APIRouter(prefix="/api/transform", tags=["transform"])
+
+TRIGGER_RATE_LIMIT_SECONDS = int(os.getenv("TRIGGER_RATE_LIMIT_SECONDS", "600"))
+
+
+# ---------------------------------------------------------------------------
+# 请求模型
+# ---------------------------------------------------------------------------
+
+class SourceReq(BaseModel):
+    alias: str
+    datasource_id: int
+    source_ref: str
+    is_query: bool = False
+    read_mode: str = "materialize"       # 'scan' | 'materialize'
+    columns: list[str] = []
+    filter_sql: str = ""
+    decode_columns: list[str] = []
+    column_descriptions: dict = {}       # 人工字段说明（source.yml 式，{列名: 中文说明}）
+    description: str = ""
+
+
+class ModelReq(BaseModel):
+    seq: int
+    model_key: str                       # 下游模型引用名（SQL 里 FROM model_key）
+    name: str = ""
+    description: str = ""                # 模型业务说明
+    sql_text: str                        # DuckDB SQL（可多语句，最后一句 SELECT 为输出）
+    datasource_id: int                   # 输出目标连接
+    schema_name: str = ""
+    table_name: str
+    write_mode: str = "OVERWRITE"        # 'APPEND' | 'OVERWRITE' | 'UPSERT'
+    key_columns: list[str] = []
+    allow_empty: bool = False
+    with_audit: bool = True
+
+
+class TaskReq(BaseModel):
+    name: str
+    description: str = ""
+    enabled: bool = True
+    resources: dict = {}
+    sources: list[SourceReq]
+    models: list[ModelReq]
+    change_note: str = ""                # 保存时的业务变更说明（记入版本历史 / Git 提交信息）
+
+
+class PreviewReq(BaseModel):
+    config: TaskReq | None = None        # 传入则用未保存的配置预览
+    model_key: str = ""                  # 预览哪个模型（缺省 = 最后一个）
+    limit: int = 50
+
+
+class GitSyncReq(BaseModel):
+    message: str = ""
+
+
+class GitConfigReq(BaseModel):
+    repo_url: str = ""
+    username: str = ""
+    token: str = ""          # 留空 = 保持不变
+    branch: str = ""
+
+
+# ---------------------------------------------------------------------------
+# 触发限流 / 并发保护（与同步接口规则一致，独立状态空间）
+# ---------------------------------------------------------------------------
+
+_guard_lock = threading.Lock()
+_task_state: dict = {}      # task_id -> {"in_flight", "last_accept_ts", "last_outcome"}
+_target_inflight: set = set()  # "conn_id|schema|table" 发布互斥锁
+
+
+def _target_keys(cfg: dict) -> list:
+    out = []
+    for m in cfg["models"]:
+        out.append(f"{m['datasource_id']}|{m.get('schema_name', '')}|{m['table_name']}")
+    return out
+
+
+def _trigger_guard(task_id: int, force: bool, cfg: dict):
+    """触发前原子检查：任务并发槽位 + 冷却限流 + 目标表互斥锁"""
+    now = time.time()
+    tgts = _target_keys(cfg)
+    with _guard_lock:
+        st = _task_state.setdefault(
+            task_id, {"in_flight": False, "last_accept_ts": 0.0, "last_outcome": None})
+        if st["in_flight"]:
+            raise HTTPException(
+                status_code=429,
+                detail=f"转换任务 #{task_id} 正在执行中，不允许并发运行，请稍后再试")
+        busy = [t for t in tgts if t in _target_inflight]
+        if busy:
+            raise HTTPException(
+                status_code=429,
+                detail=f"目标表 {busy[0]} 正在被其他任务发布，同目标不允许并发，请稍后再试")
+        if not force and st["last_outcome"] == "SUCCESS" and now - st["last_accept_ts"] < TRIGGER_RATE_LIMIT_SECONDS:
+            wait_sec = int(TRIGGER_RATE_LIMIT_SECONDS - (now - st["last_accept_ts"])) + 1
+            raise HTTPException(
+                status_code=429,
+                detail=f"触发过于频繁：转换任务 #{task_id} {TRIGGER_RATE_LIMIT_SECONDS // 60} 分钟内只允许触发一次，"
+                       f"约 {wait_sec} 秒后可再次触发（force=true 可绕过）")
+        st["in_flight"] = True
+        st["last_accept_ts"] = now
+        st["last_outcome"] = None
+        for t in tgts:
+            _target_inflight.add(t)
+        return st, tgts
+
+
+def _run_guarded(func, task_id: int, st: dict, tgts: list, **kwargs):
+    outcome = "FAILED"
+    try:
+        res = func(task_id, **kwargs)
+        outcome = "SUCCESS" if isinstance(res, dict) and res.get("status") == "SUCCESS" else "FAILED"
+        return res
+    finally:
+        with _guard_lock:
+            st["in_flight"] = False
+            st["last_outcome"] = outcome
+            for t in tgts:
+                _target_inflight.discard(t)
+
+
+# ---------------------------------------------------------------------------
+# 工具：DB 读写 / 配置转换
+# ---------------------------------------------------------------------------
+
+def _task_row(task_id: int):
+    db = get_db()
+    try:
+        row = db.execute("SELECT * FROM transform_tasks WHERE id = ?", (task_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        db.close()
+
+
+def _dump_config(cfg: dict) -> dict:
+    """引擎 cfg 结构（{task, sources, models}）→ API 展示结构"""
+    task = cfg["task"]
+    res = task.get("resources") or {}
+    return {
+        "id": task["id"],
+        "name": task["name"],
+        "description": task.get("description", ""),
+        "enabled": bool(task.get("enabled", 1)),
+        "resources": res if isinstance(res, dict) else json.loads(res or "{}"),
+        "last_status": task.get("last_status", "IDLE"),
+        "last_run_at": task.get("last_run_at", ""),
+        "sources": [
+            {**{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "description")},
+             "is_query": bool(s["is_query"]),
+             "read_mode": s["read_mode"],
+             "columns": json.loads(s.get("columns") or "[]"),
+             "decode_columns": json.loads(s.get("decode_columns") or "[]"),
+             "column_descriptions": json.loads(s.get("column_descriptions") or "{}")}
+            for s in cfg["sources"]
+        ],
+        "models": [
+            {**{k: m[k] for k in ("seq", "model_key", "name", "description", "sql_text",
+                                  "datasource_id", "schema_name", "table_name", "write_mode")},
+             "key_columns": json.loads(m.get("key_columns") or "[]"),
+             "allow_empty": bool(m.get("allow_empty", 0)),
+             "with_audit": bool(m.get("with_audit", 1))}
+            for m in cfg["models"]
+        ],
+    }
+
+
+def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
+    """API 请求 → 引擎 cfg 结构（validate_config 可直接消费）"""
+    return {
+        "task": {
+            "id": task_id,
+            "name": req.name,
+            "description": req.description,
+            "enabled": 1 if req.enabled else 0,
+            "resources": req.resources or {},
+        },
+        "sources": [
+            {"alias": s.alias, "datasource_id": s.datasource_id, "source_ref": s.source_ref,
+             "is_query": 1 if s.is_query else 0, "read_mode": s.read_mode,
+             "columns": json.dumps(s.columns, ensure_ascii=False),
+             "filter_sql": s.filter_sql,
+             "decode_columns": json.dumps(s.decode_columns, ensure_ascii=False),
+             "column_descriptions": json.dumps(s.column_descriptions or {}, ensure_ascii=False),
+             "description": s.description}
+            for s in req.sources
+        ],
+        "models": [
+            {"seq": m.seq, "model_key": m.model_key, "name": m.name,
+             "description": m.description, "sql_text": m.sql_text,
+             "datasource_id": m.datasource_id, "schema_name": m.schema_name,
+             "table_name": m.table_name, "write_mode": m.write_mode,
+             "key_columns": json.dumps(m.key_columns, ensure_ascii=False),
+             "allow_empty": 1 if m.allow_empty else 0,
+             "with_audit": 1 if m.with_audit else 0}
+            for m in req.models
+        ],
+    }
+
+
+def _check_datasources(cfg: dict):
+    """校验引用的连接存在且启用（创建/更新前）"""
+    ids = {s["datasource_id"] for s in cfg["sources"]} | {m["datasource_id"] for m in cfg["models"]}
+    db = get_db()
+    try:
+        for cid in ids:
+            row = db.execute("SELECT name, role, type, enabled FROM connections WHERE id = ?", (cid,)).fetchone()
+            if not row:
+                raise ValueError(f"引用的连接 ID={cid} 不存在")
+            if not row["enabled"]:
+                raise ValueError(f"引用的连接 `{row['name']}` 已禁用")
+            if row["type"] not in ("mysql", "mssql", "postgres"):
+                raise ValueError(f"连接 `{row['name']}` 类型 {row['type']} 不支持")
+    finally:
+        db.close()
+
+
+def _change_summary(prev: dict | None, cur: dict) -> str:
+    """与上一版本的变更摘要（粗粒度，供版本列表展示）"""
+    if not prev:
+        return "初始版本"
+    parts = []
+    pt, ct = prev.get("task", {}), cur.get("task", {})
+    if (pt.get("name"), pt.get("description")) != (ct.get("name"), ct.get("description")):
+        parts.append("任务信息变更")
+    if (pt.get("resources") or {}) != (ct.get("resources") or {}):
+        parts.append("资源配置变更")
+    if json.dumps(prev.get("sources"), sort_keys=True, default=str) != json.dumps(cur.get("sources"), sort_keys=True, default=str):
+        parts.append("输入源变更")
+    prev_models = {m["model_key"]: m for m in prev.get("models", [])}
+    cur_models = {m["model_key"]: m for m in cur.get("models", [])}
+    for k, m in cur_models.items():
+        if k not in prev_models:
+            parts.append(f"新增模型 {k}")
+        elif json.dumps(prev_models[k], sort_keys=True, default=str) != json.dumps(m, sort_keys=True, default=str):
+            if prev_models[k].get("sql_text") != m.get("sql_text"):
+                parts.append(f"模型 {k} SQL 修改")
+            else:
+                parts.append(f"模型 {k} 配置变更")
+    for k in prev_models:
+        if k not in cur_models:
+            parts.append(f"删除模型 {k}")
+    return "；".join(parts) or "无实质变更"
+
+
+def _add_version(db, task_id: int, cfg: dict, change_note: str = "") -> int:
+    """保存后追加版本快照（本地历史，git 之外的回滚兜底）"""
+    row = db.execute(
+        "SELECT version, snapshot FROM transform_task_versions WHERE task_id = ? "
+        "ORDER BY version DESC LIMIT 1", (task_id,)).fetchone()
+    prev = json.loads(row["snapshot"]) if row else None
+    version = (row["version"] + 1) if row else 1
+    auto = _change_summary(prev, cfg)
+    summary = change_note.strip() or auto
+    if change_note.strip() and auto not in ("初始版本", "无实质变更"):
+        summary = f"{change_note.strip()}（{auto}）"
+    db.execute(
+        "INSERT INTO transform_task_versions (task_id, version, saved_at, summary, change_note, snapshot) "
+        "VALUES (?, ?, ?, ?, ?, ?)",
+        (task_id, version, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), summary,
+         change_note.strip(), json.dumps(cfg, ensure_ascii=False, default=str)))
+    return version
+
+
+def _snapshot_to_req(cfg: dict) -> TaskReq:
+    """版本快照（引擎 cfg 结构）→ TaskReq（走统一保存入口）。
+    兼容旧版快照（steps + target → 合成单模型）"""
+    task = cfg["task"]
+    sources = [SourceReq(
+        alias=s["alias"], datasource_id=s["datasource_id"], source_ref=s["source_ref"],
+        is_query=bool(s["is_query"]), read_mode=s["read_mode"],
+        columns=json.loads(s.get("columns") or "[]"), filter_sql=s.get("filter_sql") or "",
+        decode_columns=json.loads(s.get("decode_columns") or "[]"),
+        column_descriptions=json.loads(s.get("column_descriptions") or "{}"),
+        description=s.get("description") or "") for s in cfg["sources"]]
+
+    models = []
+    if cfg.get("models"):
+        models = [ModelReq(
+            seq=m["seq"], model_key=m["model_key"], name=m.get("name") or "",
+            description=m.get("description") or "", sql_text=m["sql_text"],
+            datasource_id=m["datasource_id"], schema_name=m.get("schema_name") or "",
+            table_name=m["table_name"], write_mode=m["write_mode"],
+            key_columns=json.loads(m.get("key_columns") or "[]"),
+            allow_empty=bool(m.get("allow_empty", 0)),
+            with_audit=bool(m.get("with_audit", 1))) for m in cfg["models"]]
+    else:
+        # 旧版快照：steps + 单目标 → 合成单模型
+        steps = cfg.get("steps", [])
+        tgt = cfg.get("target") or {}
+        result_step = [s for s in steps if s.get("is_result")]
+        key = (result_step[-1]["step_key"] if result_step else "model1") or "model1"
+        models = [ModelReq(
+            seq=1, model_key=key,
+            name=(result_step[-1].get("name") if result_step else "") or "",
+            description="", sql_text="\n\n".join(s["sql_text"].rstrip().rstrip(";") for s in steps),
+            datasource_id=tgt["datasource_id"], schema_name=tgt.get("schema_name") or "",
+            table_name=tgt["table_name"], write_mode=tgt.get("write_mode") or "OVERWRITE",
+            key_columns=json.loads(tgt.get("key_columns") or "[]"),
+            allow_empty=bool(tgt.get("allow_empty", 0)),
+            with_audit=bool(tgt.get("with_audit", 1)))]
+
+    return TaskReq(
+        name=task["name"], description=task.get("description", ""),
+        enabled=bool(task.get("enabled", 1)), resources=task.get("resources") or {},
+        sources=sources, models=models)
+
+
+def _save_task(task_id: int, req: TaskReq, cfg: dict):
+    """整体保存（事务内替换 sources/models），成功后记录版本快照"""
+    db = get_db()
+    try:
+        if task_id:
+            db.execute(
+                "UPDATE transform_tasks SET name=?, description=?, enabled=?, resources=? WHERE id=?",
+                (req.name, req.description, 1 if req.enabled else 0,
+                 json.dumps(req.resources or {}, ensure_ascii=False), task_id))
+            db.execute("DELETE FROM transform_sources WHERE task_id = ?", (task_id,))
+            db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
+        else:
+            cur = db.execute(
+                "INSERT INTO transform_tasks (name, description, enabled, resources) VALUES (?, ?, ?, ?)",
+                (req.name, req.description, 1 if req.enabled else 0,
+                 json.dumps(req.resources or {}, ensure_ascii=False)))
+            task_id = cur.lastrowid
+        for s in cfg["sources"]:
+            db.execute(
+                "INSERT INTO transform_sources (task_id, alias, datasource_id, source_ref, is_query, "
+                "read_mode, columns, filter_sql, decode_columns, column_descriptions, description) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, s["alias"], s["datasource_id"], s["source_ref"], s["is_query"],
+                 s["read_mode"], s["columns"], s["filter_sql"], s["decode_columns"],
+                 s.get("column_descriptions") or "{}", s["description"]))
+        for m in cfg["models"]:
+            db.execute(
+                "INSERT INTO transform_models (task_id, seq, model_key, name, description, sql_text, "
+                "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                (task_id, m["seq"], m["model_key"], m["name"], m["description"], m["sql_text"],
+                 m["datasource_id"], m["schema_name"], m["table_name"], m["write_mode"],
+                 m["key_columns"], m["allow_empty"], m["with_audit"]))
+        # 版本快照（task.id 归位后入库）
+        cfg["task"]["id"] = task_id
+        _add_version(db, task_id, cfg, req.change_note)
+        db.commit()
+        return task_id
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
+# 任务 CRUD
+# ---------------------------------------------------------------------------
+
+@router.get("/tasks")
+def list_transform_tasks():
+    db = get_db()
+    try:
+        tasks = [dict(r) for r in db.execute("SELECT * FROM transform_tasks ORDER BY id").fetchall()]
+        out = []
+        for t in tasks:
+            item = _dump_config(te.load_task_config(t["id"]))
+            last = db.execute(
+                "SELECT id, status, started_at, finished_at, duration, rows_written FROM transform_runs "
+                "WHERE task_id = ? ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
+            item["last_run"] = dict(last) if last else None
+            out.append(item)
+        return out
+    finally:
+        db.close()
+
+
+@router.post("/tasks")
+def create_transform_task(req: TaskReq):
+    cfg = _req_to_cfg(req)
+    try:
+        te.validate_config(cfg)
+        _check_datasources(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    task_id = _save_task(0, req, cfg)
+    return {"id": task_id, "message": f"转换任务 #{task_id} 创建成功"}
+
+
+@router.get("/tasks/{task_id}")
+def get_transform_task(task_id: int):
+    try:
+        cfg = te.load_task_config(task_id)
+    except ValueError as e:
+        raise HTTPException(status_code=404, detail=str(e))
+    return _dump_config(cfg)
+
+
+@router.put("/tasks/{task_id}")
+def update_transform_task(task_id: int, req: TaskReq):
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    cfg = _req_to_cfg(req, task_id)
+    try:
+        te.validate_config(cfg)
+        _check_datasources(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    _save_task(task_id, req, cfg)
+    return {"id": task_id, "message": f"转换任务 #{task_id} 更新成功"}
+
+
+@router.delete("/tasks/{task_id}")
+def delete_transform_task(task_id: int):
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    with _guard_lock:
+        st = _task_state.get(task_id)
+        if st and st["in_flight"]:
+            raise HTTPException(status_code=409, detail="任务正在执行中，不能删除")
+    db = get_db()
+    try:
+        db.execute("DELETE FROM transform_step_runs WHERE run_id IN (SELECT id FROM transform_runs WHERE task_id = ?)",
+                   (task_id,))
+        db.execute("DELETE FROM transform_runs WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM transform_sources WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
+        # 兼容清理旧结构残留
+        db.execute("DELETE FROM transform_steps WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM transform_targets WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM transform_task_versions WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM transform_tasks WHERE id = ?", (task_id,))
+        db.commit()
+    finally:
+        db.close()
+    return {"message": f"转换任务 #{task_id} 已删除（含运行历史与版本记录）"}
+
+
+# ---------------------------------------------------------------------------
+# 校验 / 预览 / 运行
+# ---------------------------------------------------------------------------
+
+@router.post("/tasks/{task_id}/validate")
+def validate_transform_task(task_id: int, req: TaskReq | None = None):
+    """深度校验：结构 + SQL 安全 + 空数据预执行（语法/绑定/引用错误在此全部暴露）。
+    不拉源数据、不碰目标库，返回每个模型的输出列清单"""
+    try:
+        if req is not None:
+            cfg = _req_to_cfg(req, task_id)
+            _check_datasources(cfg)
+        else:
+            cfg = te.load_task_config(task_id)
+        report = te.precheck_transform(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return {
+        "ok": True,
+        "message": "配置校验通过（含 SQL 预执行检查）",
+        "models": report["models"],
+        "steps": report["steps"],
+    }
+
+
+@router.post("/tasks/{task_id}/preview")
+def preview_transform_task(task_id: int, req: PreviewReq = PreviewReq()):
+    """只读预览：指定模型的样例数据（LIMIT），独立小资源会话，绝不写目标库。
+    上游模型正常计算并可被引用，但不发布"""
+    try:
+        if req.config is not None:
+            cfg = _req_to_cfg(req.config, task_id)
+            _check_datasources(cfg)
+            cfg["task"]["resources"] = te._validate_resources(req.config.resources or {})
+        else:
+            if not _task_row(task_id):
+                raise ValueError(f"转换任务 ID={task_id} 不存在")
+            cfg = te.load_task_config(task_id)
+        res = te.preview_transform(task_id, cfg, model_key=req.model_key, limit=req.limit)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return res
+
+
+@router.post("/tasks/{task_id}/run")
+def trigger_transform_task(task_id: int, background_tasks: BackgroundTasks,
+                           wait: bool = False, trigger: str = "API", force: bool = False):
+    """触发转换任务：wait=true 同步执行（Rust 调度平台），否则后台执行（Web 按钮）"""
+    try:
+        cfg = te.load_task_config(task_id)
+        te.validate_config(cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=404 if "不存在" in str(e) else 400, detail=str(e))
+
+    st, tgts = _trigger_guard(task_id, force, cfg)
+
+    if wait:
+        try:
+            res = _run_guarded(te.run_transform, task_id, st, tgts, trigger_by=trigger)
+        except ValueError as e:
+            raise HTTPException(status_code=500, detail={"status": "FAILED", "error": str(e)})
+        if res["status"] != "SUCCESS":
+            raise HTTPException(status_code=500, detail=res)
+        return res
+    background_tasks.add_task(_run_guarded, te.run_transform, task_id, st, tgts, trigger_by="MANUAL")
+    return {"message": f"Transform task #{task_id} started in background"}
+
+
+@router.post("/runs/{run_id}/cancel")
+def cancel_transform_run(run_id: int):
+    """取消运行：中断执行中的语句（发布阶段同样中断，事务保证不留部分发布）"""
+    if te.cancel_run(run_id):
+        return {"message": f"运行 #{run_id} 取消请求已发送"}
+    raise HTTPException(status_code=404, detail=f"运行 #{run_id} 不在执行中（可能已结束）")
+
+
+# ---------------------------------------------------------------------------
+# 运行历史
+# ---------------------------------------------------------------------------
+
+def _run_row(run_id: int):
+    db = get_db()
+    try:
+        row = db.execute("SELECT * FROM transform_runs WHERE id = ?", (run_id,)).fetchone()
+        return dict(row) if row else None
+    finally:
+        db.close()
+
+
+@router.get("/tasks/{task_id}/runs")
+def list_transform_runs(task_id: int, limit: int = 20):
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    db = get_db()
+    try:
+        rows = db.execute(
+            "SELECT id, trigger_by, status, publication_state, rows_written, started_at, finished_at, duration "
+            "FROM transform_runs WHERE task_id = ? ORDER BY id DESC LIMIT ?", (task_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        db.close()
+
+
+@router.get("/runs/{run_id}")
+def get_transform_run(run_id: int):
+    run = _run_row(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"运行 ID={run_id} 不存在")
+    db = get_db()
+    try:
+        steps = [dict(r) for r in db.execute(
+            "SELECT step_key, name, status, row_count, duration, error_msg FROM transform_step_runs "
+            "WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()]
+    finally:
+        db.close()
+    return {
+        "id": run["id"],
+        "task_id": run["task_id"],
+        "trigger_by": run["trigger_by"],
+        "status": run["status"],
+        "publication_state": run["publication_state"],
+        "rows_written": run["rows_written"],
+        "started_at": run["started_at"],
+        "finished_at": run["finished_at"],
+        "duration": run["duration"],
+        "steps": steps,
+        "config_snapshot": json.loads(run["config_snapshot"]) if run["config_snapshot"] else None,
+        "logs": run["logs"],
+    }
+
+
+@router.get("/runs/{run_id}/logs")
+def get_transform_run_logs(run_id: int):
+    run = _run_row(run_id)
+    if not run:
+        raise HTTPException(status_code=404, detail=f"运行 ID={run_id} 不存在")
+    return {"run_id": run_id, "status": run["status"], "logs": run["logs"]}
+
+
+@router.delete("/runs/{run_id}")
+def delete_transform_run(run_id: int):
+    if not _run_row(run_id):
+        raise HTTPException(status_code=404, detail=f"运行 ID={run_id} 不存在")
+    db = get_db()
+    try:
+        db.execute("DELETE FROM transform_step_runs WHERE run_id = ?", (run_id,))
+        db.execute("DELETE FROM transform_runs WHERE id = ?", (run_id,))
+        db.commit()
+    finally:
+        db.close()
+    return {"message": f"运行记录 #{run_id} 已删除"}
+
+
+@router.delete("/tasks/{task_id}/runs")
+def clear_transform_runs(task_id: int):
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    db = get_db()
+    try:
+        n = db.execute("SELECT COUNT(*) FROM transform_runs WHERE task_id = ?", (task_id,)).fetchone()[0]
+        db.execute("DELETE FROM transform_step_runs WHERE run_id IN "
+                   "(SELECT id FROM transform_runs WHERE task_id = ?)", (task_id,))
+        db.execute("DELETE FROM transform_runs WHERE task_id = ?", (task_id,))
+        db.commit()
+    finally:
+        db.close()
+    return {"message": f"已清空任务 #{task_id} 的 {n} 条运行记录"}
+
+
+# ---------------------------------------------------------------------------
+# 版本历史（本地快照，回滚兜底）
+# ---------------------------------------------------------------------------
+
+@router.get("/tasks/{task_id}/versions")
+def list_transform_versions(task_id: int, limit: int = 50):
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    db = get_db()
+    try:
+        rows = db.execute(
+            "SELECT version, saved_at, summary, change_note FROM transform_task_versions "
+            "WHERE task_id = ? ORDER BY version DESC LIMIT ?", (task_id, limit)).fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        db.close()
+
+
+@router.get("/tasks/{task_id}/versions/{version}")
+def get_transform_version(task_id: int, version: int):
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT * FROM transform_task_versions WHERE task_id = ? AND version = ?",
+            (task_id, version)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail=f"版本 v{version} 不存在")
+        snap = json.loads(row["snapshot"])
+    finally:
+        db.close()
+    models = snap.get("models") or []
+    if not models and snap.get("steps"):
+        # 旧版快照：展示步骤
+        return {
+            "version": row["version"], "saved_at": row["saved_at"], "summary": row["summary"],
+            "change_note": row["change_note"] if "change_note" in row.keys() else "",
+            "steps": [{"seq": s["seq"], "step_key": s["step_key"], "name": s.get("name") or "",
+                       "is_result": bool(s["is_result"]), "sql_text": s["sql_text"]}
+                      for s in snap["steps"]],
+            "config": snap,
+        }
+    return {
+        "version": row["version"], "saved_at": row["saved_at"], "summary": row["summary"],
+        "change_note": row["change_note"] if "change_note" in row.keys() else "",
+        "steps": [{"seq": m["seq"], "step_key": m["model_key"], "name": m.get("name") or "",
+                   "is_result": True, "sql_text": m["sql_text"]} for m in models],
+        "config": snap,
+    }
+
+
+@router.post("/tasks/{task_id}/versions/{version}/restore")
+def restore_transform_version(task_id: int, version: int):
+    """回滚到历史版本（作为新版本保存，历史不丢失）"""
+    if not _task_row(task_id):
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    db = get_db()
+    try:
+        row = db.execute(
+            "SELECT snapshot FROM transform_task_versions WHERE task_id = ? AND version = ?",
+            (task_id, version)).fetchone()
+    finally:
+        db.close()
+    if not row:
+        raise HTTPException(status_code=404, detail=f"版本 v{version} 不存在")
+    snap = json.loads(row["snapshot"])
+    snap["task"]["id"] = task_id
+    try:
+        req = _snapshot_to_req(snap)
+        req.change_note = f"⏪ 回滚自版本 v{version}"
+        cfg = _req_to_cfg(req, task_id)
+        te.validate_config(cfg)
+        _check_datasources(cfg)
+        _save_task(task_id, req, cfg)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=f"回滚失败: {e}")
+    return {"message": f"已回滚到版本 v{version}（保存为新版本）"}
+
+
+# ---------------------------------------------------------------------------
+# Git 同步（SQL 资产导出到 Gitea，手动触发）
+# ---------------------------------------------------------------------------
+
+@router.get("/git/config")
+def get_git_config():
+    c = tg.git_config()
+    return {"repo_url": c["repo_url"], "username": c["username"], "branch": c["branch"],
+            "token_set": bool(c["token"]), "export_dir": tg.EXPORT_ROOT,
+            "auth_mode": "ssh" if tg.is_ssh_url(c["repo_url"]) else "token",
+            "ssh_public_key": tg.ssh_public_key(c), "ssh_key_path": c["ssh_key"]}
+
+
+@router.put("/git/config")
+def set_git_config(req: GitConfigReq):
+    """Git 同步配置写入 .env（GIT_REPO_URL / GIT_USERNAME / GIT_TOKEN / GIT_BRANCH）"""
+    from dotenv import set_key
+    if not os.path.exists(".env"):
+        open(".env", "a").close()
+    set_key(".env", "GIT_REPO_URL", req.repo_url.strip())
+    set_key(".env", "GIT_BRANCH", (req.branch.strip() or tg.DEFAULT_BRANCH))
+    if req.username.strip():
+        set_key(".env", "GIT_USERNAME", req.username.strip())
+    if req.token.strip():       # 留空保持原令牌，避免误清
+        set_key(".env", "GIT_TOKEN", req.token.strip())
+    return {"message": "Git 同步配置已保存（写入 .env）"}
+
+
+@router.post("/tasks/{task_id}/git-sync")
+def git_sync_task(task_id: int, req: GitSyncReq = GitSyncReq()):
+    """手动同步该任务的 SQL 资产到 Git（导出 + commit + push）"""
+    try:
+        cfg = te.load_task_config(task_id)
+        te.validate_config(cfg)     # 同步前校验，避免把坏配置推上仓库
+        res = tg.sync_tasks_to_git([cfg], message=req.message)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return res
+
+
+@router.post("/git/sync-all")
+def git_sync_all(req: GitSyncReq = GitSyncReq()):
+    """手动同步全部转换任务的 SQL 资产到 Git"""
+    db = get_db()
+    try:
+        ids = [r["id"] for r in db.execute("SELECT id FROM transform_tasks ORDER BY id").fetchall()]
+    finally:
+        db.close()
+    if not ids:
+        raise HTTPException(status_code=400, detail="没有转换任务可同步")
+    cfgs = []
+    for tid in ids:
+        try:
+            cfg = te.load_task_config(tid)
+            te.validate_config(cfg)
+            cfgs.append(cfg)
+        except ValueError as e:
+            raise HTTPException(status_code=400, detail=f"任务 #{tid} 校验失败，已中止同步: {e}")
+    try:
+        res = tg.sync_tasks_to_git(cfgs, message=req.message)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return res

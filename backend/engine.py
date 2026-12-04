@@ -91,15 +91,16 @@ def split_src_name(src_t: str) -> tuple:
     raise ValueError(f"源表名不支持超过三段的限定名: {src_t}")
 
 
-def src_ref(src_t: str) -> str:
+def src_ref(src_t: str, alias: str = "src") -> str:
     """源表 SQL 引用（mysql/postgres）：支持 schema.table 限定名，裸表名保持原行为。
-    三段限定名（库.schema.表）仅 mssql 源支持（走 src_relation 的 T-SQL 通路），此处拒绝"""
+    三段限定名（库.schema.表）仅 mssql 源支持（走 src_relation 的 T-SQL 通路），此处拒绝。
+    alias 为 ATTACH 时的数据库别名（transform 模块多数据源时使用，默认 'src' 保持原行为）"""
     if "." in src_t:
         schema, tbl = src_t.split(".", 1)
         if "." in tbl:
             raise ValueError(f"源表名 {src_t} 仅 SQL Server 源支持三段限定名（库.schema.表）")
-        return f"src.{qid(schema)}.{qid(tbl)}"
-    return f"src.{qid(src_t)}"
+        return f"{alias}.{qid(schema)}.{qid(tbl)}"
+    return f"{alias}.{qid(src_t)}"
 
 
 def _is_non_unicode(ty: str) -> bool:
@@ -165,23 +166,25 @@ def mssql_columns_meta(con, alias: str, tbl: str):
     return schema, {r[1]: r[2] for r in rows}
 
 
-def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "") -> str:
+def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
+                 alias: str = "src") -> str:
     """生成 FROM 子句中的源数据关系，where_sql 为不含 WHERE 关键字的过滤条件。
+    alias 为 ATTACH 时的数据库别名（transform 模块多数据源时使用，默认 'src' 保持原行为）。
 
-    - mysql / postgres：`src.表` 引用，过滤条件下推由 DuckDB 处理
-    - mssql：走 `mssql_scan('src', '<T-SQL>')`，非 Unicode 字符列在服务端
+    - mysql / postgres：`alias.表` 引用，过滤条件下推由 DuckDB 处理
+    - mssql：走 `mssql_scan('alias', '<T-SQL>')`，非 Unicode 字符列在服务端
       CONVERT(NVARCHAR(MAX)) 后返回——mssql 扩展对非 UTF-8 排序规则（如
       Chinese_PRC/GBK）的 varchar 列按字节原样返回，直接扫描会乱码；
       过滤条件必须写进内层 T-SQL，保证在 SQL Server 端执行
     """
     if src_conn["type"] != "mssql":
-        ref = src_ref(src_t)
+        ref = src_ref(src_t, alias)
         return f"{ref} WHERE {where_sql}" if where_sql else ref
 
     db, schema, tbl = split_src_name(src_t)
     # 识别非 Unicode 字符列（需转换），同时解析裸表名所在 schema（2008 兼容回退）；
     # 三段名（库.schema.表）跨库取数：T-SQL 三段名 [库].[schema].[表]，同连接直读
-    resolved_schema, ty_map = mssql_columns_meta(con, "src", src_t)
+    resolved_schema, ty_map = mssql_columns_meta(con, alias, src_t)
     schema = schema or resolved_schema
     non_uni = [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
     proj = []
@@ -197,12 +200,12 @@ def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "") -> 
     inner = f"SELECT {', '.join(proj)} FROM {tbl_ref}"
     if where_sql:
         inner += f" WHERE {where_sql}"
-    return f"mssql_scan('src', '{tsql_literal(inner)}')"
+    return f"mssql_scan('{alias}', '{tsql_literal(inner)}')"
 
 
-def non_uni_columns(con, src_t: str, cols: list) -> list:
+def non_uni_columns(con, src_t: str, cols: list, alias: str = "src") -> list:
     """mssql 源表配置字段中属于非 Unicode 字符列（varchar/char/text）的部分"""
-    _, ty_map = mssql_columns_meta(con, "src", src_t)
+    _, ty_map = mssql_columns_meta(con, alias, src_t)
     return [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
 
 

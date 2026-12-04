@@ -7,6 +7,26 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%236366f1'/%3E%3Ctext x='16' y='21' font-family='Arial,sans-serif' font-size='13' font-weight='bold' fill='%23fff' text-anchor='middle'%3EDB%3C/text%3E%3C/svg%3E" />
   <!-- 依赖本地 vendor 化（离线可用，不再依赖外网 CDN） -->
   <script src="/static/vendor/tailwind.js"></script>
+  <!-- CodeMirror 5：转换任务 SQL 编辑器（语法高亮 / 行号，本地化） -->
+  <link rel="stylesheet" href="/static/vendor/codemirror/codemirror.min.css">
+  <link rel="stylesheet" href="/static/vendor/codemirror/material-darker.min.css">
+  <link rel="stylesheet" href="/static/vendor/codemirror/show-hint.min.css">
+  <script src="/static/vendor/codemirror/codemirror.min.js"></script>
+  <script src="/static/vendor/codemirror/sql.min.js"></script>
+  <script src="/static/vendor/codemirror/show-hint.min.js"></script>
+  <script src="/static/vendor/codemirror/sql-formatter.min.js"></script>
+  <style>
+    /* SQL 自动补全下拉（暗色适配 + 分类标识） */
+    .CodeMirror-hints {
+      background: #1e293b; border: 1px solid #334155; border-radius: 8px;
+      padding: 4px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: 12px; z-index: 1000;
+    }
+    .CodeMirror-hint { color: #cbd5e1; border-radius: 4px; padding: 2px 8px; }
+    .CodeMirror-hint-active { background: #4f46e5; color: #fff; }
+    .cm-hint-ctx { color: #7dd3fc; }
+    .cm-hint-fn { color: #a5b4fc; }
+    .cm-hint-kw { color: #fcd34d; }
+  </style>
   <script>
     tailwind.config = { darkMode: 'class' }
   </script>
@@ -91,6 +111,11 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🔄</span> 同步任务 (Tasks)
         </button>
+        <button @click="activeMenu = 'transform'; loadTransformTasks()"
+          :class="activeMenu === 'transform' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>🧩</span> 转换任务 (Transform)
+        </button>
         <button @click="activeMenu = 'sources'; loadConnections()"
           :class="activeMenu === 'sources' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
@@ -167,7 +192,7 @@
               <div class="text-xs text-slate-400">今日运行批次</div>
               <div class="mt-1 text-3xl font-bold text-slate-900 dark:text-white">{{ dashboard.today.runs_total }}</div>
               <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                运行中 {{ dashboard.today.running }} · 同步与重组批次
+                同步 {{ dashboard.today.sync.runs }} · 转换 {{ dashboard.today.transform.runs }} · 运行中 {{ dashboard.today.running }}
               </div>
             </div>
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -183,27 +208,40 @@
               </div>
             </div>
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
-              <div class="text-xs text-slate-400">增量处理</div>
+              <div class="text-xs text-slate-400">同步处理（增量 / 全量）</div>
               <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                {{ fmtRows(dashboard.today.incr.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+                {{ fmtRows(dashboard.today.incr.rows + dashboard.today.full.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
               </div>
               <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {{ fmtDur(dashboard.today.incr.duration) }} · {{ dashboard.today.incr.tables }} 表次
+                {{ fmtDur(dashboard.today.incr.duration + dashboard.today.full.duration) }} · {{ dashboard.today.incr.tables + dashboard.today.full.tables }} 表次
               </div>
-              <div class="mt-2.5 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div class="h-full rounded-full bg-emerald-500" :style="{ width: barPct('incr') }"></div>
+              <div class="mt-2 space-y-1">
+                <div class="flex items-center gap-1.5">
+                  <span class="w-7 text-[9px] text-slate-400 shrink-0">增量</span>
+                  <div class="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div class="h-full rounded-full bg-emerald-500" :style="{ width: barPct('incr') }"></div>
+                  </div>
+                  <span class="text-[9px] text-slate-400 shrink-0">{{ fmtRows(dashboard.today.incr.rows) }}</span>
+                </div>
+                <div class="flex items-center gap-1.5">
+                  <span class="w-7 text-[9px] text-slate-400 shrink-0">全量</span>
+                  <div class="flex-1 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                    <div class="h-full rounded-full bg-indigo-500" :style="{ width: barPct('full') }"></div>
+                  </div>
+                  <span class="text-[9px] text-slate-400 shrink-0">{{ fmtRows(dashboard.today.full.rows) }}</span>
+                </div>
               </div>
             </div>
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
-              <div class="text-xs text-slate-400">全量处理</div>
+              <div class="text-xs text-slate-400">转换处理（模型输出）</div>
               <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                {{ fmtRows(dashboard.today.full.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+                {{ fmtRows(dashboard.today.transform.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
               </div>
               <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
-                {{ fmtDur(dashboard.today.full.duration) }} · {{ dashboard.today.full.tables }} 表次
+                {{ fmtDur(dashboard.today.transform.duration) }} · {{ dashboard.today.transform.models }} 模型次
               </div>
               <div class="mt-2.5 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
-                <div class="h-full rounded-full bg-indigo-500" :style="{ width: barPct('full') }"></div>
+                <div class="h-full rounded-full bg-violet-500" :style="{ width: barPct('transform') }"></div>
               </div>
             </div>
           </div>
@@ -227,23 +265,26 @@
                     <span class="text-amber-600 dark:text-amber-400">部分失败 {{ dashboard.history.partial }}</span>
                   </span>
                 </div>
+                <div class="mt-1 text-[11px] text-slate-400">
+                  同步 {{ dashboard.history.sync.runs }} 批 · 转换 {{ dashboard.history.transform.runs }} 批
+                </div>
               </div>
               <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
                 <div class="text-xs text-slate-400">累计处理行数</div>
                 <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                  {{ fmtRows(dashboard.history.incr.rows + dashboard.history.full.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
+                  {{ fmtRows(dashboard.history.incr.rows + dashboard.history.full.rows + dashboard.history.transform.rows) }}<span class="text-sm font-normal text-slate-400 ml-1">行</span>
                 </div>
                 <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                  增量 {{ fmtRows(dashboard.history.incr.rows) }} · 全量 {{ fmtRows(dashboard.history.full.rows) }}
+                  增量 {{ fmtRows(dashboard.history.incr.rows) }} · 全量 {{ fmtRows(dashboard.history.full.rows) }} · 转换 {{ fmtRows(dashboard.history.transform.rows) }}
                 </div>
               </div>
               <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
                 <div class="text-xs text-slate-400">累计处理耗时</div>
                 <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                  {{ fmtDur(dashboard.history.incr.duration + dashboard.history.full.duration) }}
+                  {{ fmtDur(dashboard.history.incr.duration + dashboard.history.full.duration + dashboard.history.transform.duration) }}
                 </div>
                 <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400">
-                  增量 {{ fmtDur(dashboard.history.incr.duration) }} · 全量 {{ fmtDur(dashboard.history.full.duration) }}
+                  增量 {{ fmtDur(dashboard.history.incr.duration) }} · 全量 {{ fmtDur(dashboard.history.full.duration) }} · 转换 {{ fmtDur(dashboard.history.transform.duration) }}
                 </div>
               </div>
               <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -267,15 +308,19 @@
               </div>
               <div class="mt-4 flex items-end gap-[2px] h-36">
                 <div v-for="d in dashboard.trend_daily" :key="d.key"
-                  class="flex-1 min-w-[2px] rounded-t-sm transition-all"
-                  :class="d.failed ? 'bg-amber-400 dark:bg-amber-500' : (d.runs ? 'bg-indigo-500' : 'bg-slate-200 dark:bg-slate-700')"
+                  class="flex-1 min-w-[2px] rounded-t-sm transition-all overflow-hidden flex flex-col justify-end"
+                  :class="d.runs ? '' : 'bg-slate-200 dark:bg-slate-700'"
                   :style="{ height: trendBar(d.rows, dashboard.trend_daily) }"
-                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次' + (d.failed ? ' · 含失败批次' : '')"></div>
+                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次（同步 ' + d.runs_sync + ' / 转换 ' + d.runs_transform + '）' + (d.failed ? ' · 含失败批次' : '')">
+                  <div v-if="d.failed" class="w-full bg-amber-400 dark:bg-amber-500" style="height: 3px"></div>
+                  <div v-if="d.rows_transform" class="w-full bg-violet-500" :style="{ height: segPct(d.rows_transform, d.rows) }"></div>
+                  <div v-if="d.rows_sync" class="w-full bg-indigo-500" :style="{ height: segPct(d.rows_sync, d.rows) }"></div>
+                </div>
               </div>
               <div class="mt-1.5 flex justify-between text-[9px] text-slate-400">
                 <span v-for="lbl in dailyAxis(dashboard.trend_daily)" :key="lbl">{{ lbl }}</span>
               </div>
-              <div class="mt-2 text-[10px] text-slate-400">柱高按当日处理行数；黄色柱表示当日含失败批次</div>
+              <div class="mt-2 text-[10px] text-slate-400">柱高按当日处理行数（<span class="text-indigo-500">■</span> 同步 <span class="text-violet-500">■</span> 转换）；顶部黄色标记表示当日含失败批次</div>
             </div>
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
               <div class="flex items-baseline justify-between gap-2">
@@ -284,10 +329,14 @@
               </div>
               <div class="mt-4 flex items-end gap-[3px] h-36">
                 <div v-for="d in dashboard.trend_monthly" :key="d.key"
-                  class="flex-1 min-w-[6px] rounded-t-sm transition-all"
-                  :class="d.failed ? 'bg-amber-400 dark:bg-amber-500' : (d.runs ? 'bg-indigo-500' : 'bg-slate-200 dark:bg-slate-700')"
+                  class="flex-1 min-w-[6px] rounded-t-sm transition-all overflow-hidden flex flex-col justify-end"
+                  :class="d.runs ? '' : 'bg-slate-200 dark:bg-slate-700'"
                   :style="{ height: trendBar(d.rows, dashboard.trend_monthly) }"
-                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次' + (d.failed ? ' · 含失败批次' : '')"></div>
+                  :title="d.key + '　' + fmtRows(d.rows) + ' 行 · ' + d.runs + ' 批次（同步 ' + d.runs_sync + ' / 转换 ' + d.runs_transform + '）' + (d.failed ? ' · 含失败批次' : '')">
+                  <div v-if="d.failed" class="w-full bg-amber-400 dark:bg-amber-500" style="height: 3px"></div>
+                  <div v-if="d.rows_transform" class="w-full bg-violet-500" :style="{ height: segPct(d.rows_transform, d.rows) }"></div>
+                  <div v-if="d.rows_sync" class="w-full bg-indigo-500" :style="{ height: segPct(d.rows_sync, d.rows) }"></div>
+                </div>
               </div>
               <div class="mt-1.5 flex gap-[3px]">
                 <div v-for="d in dashboard.trend_monthly" :key="d.key"
@@ -295,7 +344,7 @@
                   {{ d.key.slice(2) }}
                 </div>
               </div>
-              <div class="mt-2 text-[10px] text-slate-400">柱高按当月处理行数；鼠标悬停查看批次与行数明细</div>
+              <div class="mt-2 text-[10px] text-slate-400">柱高按当月处理行数（<span class="text-indigo-500">■</span> 同步 <span class="text-violet-500">■</span> 转换）；鼠标悬停查看批次与行数明细</div>
             </div>
           </div>
 
@@ -325,6 +374,8 @@
                       <span class="font-medium text-slate-800 dark:text-slate-100">{{ r.task_name }}</span>
                       <span v-if="r.kind === 'REORG'"
                         class="ml-1.5 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/50 text-violet-600 dark:text-violet-300 text-[10px] font-medium">REORG</span>
+                      <span v-else-if="r.kind === 'TRANSFORM'"
+                        class="ml-1.5 px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-300 text-[10px] font-medium">转换</span>
                     </td>
                     <td class="py-3 px-5 text-xs font-mono text-slate-500 dark:text-slate-400">{{ r.started_at }}</td>
                     <td class="py-3 px-5">
@@ -349,7 +400,7 @@
           </div>
 
           <!-- E. 资产概览 -->
-          <div class="mt-6 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
             <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📦 配置资产概览</h2>
             <div class="mt-4 grid grid-cols-2 lg:grid-cols-4 gap-4">
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
@@ -361,14 +412,17 @@
                 <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.assets.targets }}</div>
               </div>
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
-                <div class="text-xs text-slate-400">同步任务</div>
-                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ dashboard.assets.tasks }}</div>
+                <div class="text-xs text-slate-400">任务（同步 / 转换）</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
+                  {{ dashboard.assets.tasks + dashboard.assets.transform_tasks }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">同步 {{ dashboard.assets.tasks }} · 转换 {{ dashboard.assets.transform_tasks }}</span>
+                </div>
               </div>
               <div class="p-4 rounded-xl bg-slate-50 dark:bg-slate-800/50">
-                <div class="text-xs text-slate-400">同步表</div>
+                <div class="text-xs text-slate-400">输出表 / 模型</div>
                 <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                  {{ dashboard.assets.tables }}
-                  <span class="text-xs font-normal text-slate-400 ml-1">启用 {{ dashboard.assets.tables_enabled }}</span>
+                  {{ dashboard.assets.tables + dashboard.assets.transform_models }}
+                  <span class="text-xs font-normal text-slate-400 ml-1">同步表 {{ dashboard.assets.tables }}（启用 {{ dashboard.assets.tables_enabled }}）· 转换模型 {{ dashboard.assets.transform_models }}</span>
                 </div>
               </div>
             </div>
@@ -818,6 +872,234 @@
         </div>
       </div>
 
+      <!-- ==================== 视图 T：转换任务（DuckDB SQL Transform） ==================== -->
+      <div v-if="activeMenu === 'transform'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6 flex items-start justify-between gap-4">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">转换任务</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">DuckDB SQL Transform：多源输入注册 → 多步骤 SQL 计算 → 目标库事务发布</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button @click="loadTransformTasks"
+              class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
+              ↻ 刷新
+            </button>
+            <button @click="openTfEditor(null)"
+              class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg shadow-sm transition">
+              ＋ 新建转换任务
+            </button>
+          </div>
+        </div>
+
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+          <table class="w-full text-sm">
+            <thead>
+              <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
+                <th class="px-4 py-3 font-medium">ID</th>
+                <th class="px-4 py-3 font-medium">任务</th>
+                <th class="px-4 py-3 font-medium">输入源</th>
+                <th class="px-4 py-3 font-medium">输出目标</th>
+                <th class="px-4 py-3 font-medium">最近运行</th>
+                <th class="px-4 py-3 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="t in tfTasks" :key="t.id">
+                <tr class="border-b border-slate-50 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
+                  <td class="px-4 py-3 text-xs text-slate-400">#{{ t.id }}</td>
+                  <td class="px-4 py-3">
+                    <div class="font-medium text-slate-800 dark:text-slate-100">{{ t.name }}</div>
+                    <div class="text-xs text-slate-400 truncate max-w-[220px]">{{ t.description || '—' }}</div>
+                  </td>
+                  <td class="px-4 py-3">
+                    <div class="flex flex-wrap gap-1">
+                      <span v-for="s in t.sources" :key="s.alias"
+                        class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                        {{ s.alias }}<span class="text-slate-400">·{{ s.read_mode === 'scan' ? '扫描' : '物化' }}</span>
+                      </span>
+                    </div>
+                  </td>
+                  <td class="px-4 py-3">
+                    <template v-if="t.target">
+                      <div class="text-xs font-mono text-slate-700 dark:text-slate-200">{{ getConnName(t.target.datasource_id) }}</div>
+                      <div class="text-[11px] text-slate-400 font-mono">{{ t.target.schema_name || '—' }}.{{ t.target.table_name }}
+                        <span class="ml-1 px-1 rounded" :class="writeModeBadge(t.target.write_mode)">{{ t.target.write_mode }}</span>
+                      </div>
+                    </template>
+                  </td>
+                  <td class="px-4 py-3">
+                    <template v-if="t.last_run">
+                      <span :class="statusBadge(t.last_run.status)" class="px-2 py-0.5 rounded-full text-xs font-medium">{{ tfStatusText(t.last_run.status) }}</span>
+                      <div class="text-[11px] text-slate-400 mt-1">{{ t.last_run.finished_at || t.last_run.started_at }} · {{ t.last_run.duration }}s · {{ t.last_run.rows_written }} 行</div>
+                    </template>
+                    <span v-else class="text-xs text-slate-400">未运行</span>
+                  </td>
+                  <td class="px-4 py-3">
+                    <div class="flex items-center justify-end gap-1.5">
+                      <button @click="tfPreviewTask(t)" :disabled="tfBusyId === t.id"
+                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50">预览</button>
+                      <button @click="tfRunTask(t)" :disabled="tfBusyId === t.id"
+                        class="px-2.5 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50">{{ tfBusyId === t.id ? '执行中…' : '▶ 运行' }}</button>
+                      <button @click="copyTfCurl(t)"
+                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📋 调度</button>
+                      <button @click="openTfEditor(t)"
+                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">编辑</button>
+                      <button @click="toggleTfHistory(t)"
+                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">{{ tfHistoryId === t.id ? '收起历史' : '历史' }}</button>
+                      <button @click="deleteTfTask(t)"
+                        class="px-2.5 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <!-- 运行历史折叠面板 -->
+                <tr v-if="tfHistoryId === t.id">
+                  <td colspan="6" class="px-4 py-4 bg-slate-50/70 dark:bg-slate-950/40">
+                    <div class="flex items-center justify-between mb-2">
+                      <div class="flex items-center gap-3">
+                        <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                          <button @click="tfHistoryTab = 'runs'"
+                            :class="tfHistoryTab === 'runs' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                            class="px-3 py-1">运行历史</button>
+                          <button @click="tfHistoryTab = 'versions'; loadTfVersions(t.id)"
+                            :class="tfHistoryTab === 'versions' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                            class="px-3 py-1">版本历史</button>
+                        </div>
+                        <span class="text-xs text-slate-400">
+                          {{ tfHistoryTab === 'runs' ? `最近 ${tfRuns.length} 条运行` : `共 ${tfVersions.length} 个保存版本` }}
+                        </span>
+                      </div>
+                      <div class="flex gap-2">
+                        <button @click="gitSyncTask(t)"
+                          class="px-2 py-1 text-[11px] rounded border border-emerald-200 dark:border-emerald-900 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50">📤 同步到 Git</button>
+                        <button @click="tfHistoryTab === 'runs' ? loadTfRuns(t.id) : loadTfVersions(t.id)"
+                          class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">↻ 刷新</button>
+                        <button v-if="tfHistoryTab === 'runs'" @click="clearTfRuns(t)"
+                          class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">清空历史</button>
+                      </div>
+                    </div>
+                    <!-- 版本历史（本地快照，可回滚；Git 上另有 SQL 资产库） -->
+                    <table v-if="tfHistoryTab === 'versions'" class="w-full text-xs">
+                      <thead>
+                        <tr class="text-left text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                          <th class="py-2 pr-3 font-medium w-16">版本</th>
+                          <th class="py-2 pr-3 font-medium w-40">保存时间</th>
+                          <th class="py-2 pr-3 font-medium">变更摘要</th>
+                          <th class="py-2 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <template v-for="(v, vi) in tfVersions" :key="v.version">
+                          <tr class="border-b border-slate-100 dark:border-slate-800/70">
+                            <td class="py-2 pr-3 font-mono text-slate-600 dark:text-slate-300">
+                              v{{ v.version }}
+                              <span v-if="vi === 0" class="ml-1 px-1.5 py-0.5 rounded-full bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[10px]">当前</span>
+                            </td>
+                            <td class="py-2 pr-3 text-slate-400">{{ v.saved_at }}</td>
+                            <td class="py-2 pr-3 text-slate-500">{{ v.summary }}</td>
+                            <td class="py-2 text-right">
+                              <button @click="toggleTfVersionDetail(v)"
+                                class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 mr-1">{{ v.expanded ? '收起' : '查看 SQL' }}</button>
+                              <button v-if="vi !== 0" @click="restoreTfVersion(t, v)"
+                                class="px-2 py-0.5 rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50">⏪ 回滚</button>
+                            </td>
+                          </tr>
+                          <tr v-if="v.expanded && v.detail">
+                            <td colspan="4" class="py-3 pl-4 pr-2">
+                              <div v-for="s in v.detail.steps" :key="s.step_key" class="mb-2">
+                                <div class="text-[10px] text-slate-400 mb-0.5">
+                                  {{ s.step_key }}<span v-if="s.name">（{{ s.name }}）</span>
+                                  <span v-if="s.is_result" class="ml-1 px-1 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-500">结果步骤</span>
+                                </div>
+                                <pre class="bg-slate-900 text-slate-200 rounded-lg p-2.5 font-mono text-[11px] leading-relaxed max-h-56 overflow-y-auto whitespace-pre-wrap">{{ s.sql_text }}</pre>
+                              </div>
+                            </td>
+                          </tr>
+                        </template>
+                        <tr v-if="!tfVersions.length">
+                          <td colspan="4" class="py-4 text-center text-slate-400">暂无版本记录（每次保存自动留存；版本功能上线前的保存不追溯）</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                    <!-- 运行历史 -->
+                    <table v-else class="w-full text-xs">
+                      <thead>
+                        <tr class="text-left text-slate-400 border-b border-slate-200 dark:border-slate-800">
+                          <th class="py-2 pr-3 font-medium">Run</th>
+                          <th class="py-2 pr-3 font-medium">状态</th>
+                          <th class="py-2 pr-3 font-medium">发布</th>
+                          <th class="py-2 pr-3 font-medium">触发</th>
+                          <th class="py-2 pr-3 font-medium">写入行数</th>
+                          <th class="py-2 pr-3 font-medium">耗时</th>
+                          <th class="py-2 pr-3 font-medium">开始 / 结束</th>
+                          <th class="py-2 font-medium text-right">操作</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <template v-for="r in tfRuns" :key="r.id">
+                          <tr class="border-b border-slate-100 dark:border-slate-800/70">
+                            <td class="py-2 pr-3 font-mono text-slate-500">#{{ r.id }}</td>
+                            <td class="py-2 pr-3"><span :class="statusBadge(r.status)" class="px-1.5 py-0.5 rounded-full font-medium">{{ tfStatusText(r.status) }}</span></td>
+                            <td class="py-2 pr-3 text-slate-500">{{ r.publication_state || '—' }}</td>
+                            <td class="py-2 pr-3 text-slate-500">{{ r.trigger_by }}</td>
+                            <td class="py-2 pr-3 text-slate-500">{{ r.rows_written }}</td>
+                            <td class="py-2 pr-3 text-slate-500">{{ r.duration }}s</td>
+                            <td class="py-2 pr-3 text-slate-400">{{ r.started_at }}<span v-if="r.finished_at"> → {{ r.finished_at }}</span></td>
+                            <td class="py-2 text-right">
+                              <button @click="toggleTfRunDetail(r)"
+                                class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 mr-1">{{ r.expanded ? '收起' : '详情' }}</button>
+                              <button v-if="r.status === 'RUNNING'" @click="cancelTfRun(r)"
+                                class="px-2 py-0.5 rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50 mr-1">取消</button>
+                              <button @click="deleteTfRun(r)"
+                                class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">删除</button>
+                            </td>
+                          </tr>
+                          <tr v-if="r.expanded">
+                            <td colspan="8" class="py-3 pl-6 pr-2">
+                              <!-- 逐步骤 -->
+                              <div class="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-3" v-if="r.detail && r.detail.steps">
+                                <div v-for="s in r.detail.steps" :key="s.step_key"
+                                  class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
+                                  <div class="flex items-center justify-between">
+                                    <span class="font-mono text-[11px] text-slate-700 dark:text-slate-200">{{ s.step_key }}</span>
+                                    <span class="text-[10px] px-1.5 py-0.5 rounded-full"
+                                      :class="s.status === 'SUCCESS' ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300'">{{ s.status }}</span>
+                                  </div>
+                                  <div class="text-[10px] text-slate-400 mt-1">{{ s.name || '—' }} · {{ s.duration }}s<span v-if="s.row_count"> · {{ s.row_count }} 行</span></div>
+                                  <div v-if="s.error_msg" class="text-[10px] text-rose-500 mt-1 break-all">{{ s.error_msg }}</div>
+                                </div>
+                              </div>
+                              <!-- 日志 -->
+                              <div class="bg-slate-900 text-slate-200 rounded-lg p-3 font-mono text-[11px] leading-relaxed max-h-72 overflow-y-auto">
+                                <div v-for="(line, i) in (r.detail?.logs || '').split('\n')" :key="i"
+                                  :class="line.includes(' ERROR ') ? 'text-rose-400' : (line.includes(' WARN ') ? 'text-amber-300' : '')">{{ line }}</div>
+                                <div v-if="!(r.detail?.logs)" class="text-slate-500">加载中…</div>
+                              </div>
+                            </td>
+                          </tr>
+                        </template>
+                        <tr v-if="!tfRuns.length">
+                          <td colspan="8" class="py-4 text-center text-slate-400">暂无运行记录</td>
+                        </tr>
+                      </tbody>
+                    </table>
+                  </td>
+                </tr>
+              </template>
+              <tr v-if="!tfTasks.length">
+                <td colspan="6" class="py-12 text-center text-slate-400 text-sm">
+                  暂无转换任务，点击右上角「新建转换任务」开始
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="mt-4 text-xs text-slate-400 leading-relaxed">
+          <p>💡 提示：SQL 步骤在同一 DuckDB 会话内串行执行，支持 CREATE TEMP TABLE / VIEW 与最终 SELECT；</p>
+          <p>写入策略 APPEND 追加 / OVERWRITE 全量覆盖（空结果默认阻止）/ UPSERT 按唯一键更新（不自动清除源端已消失的分组）。</p>
+        </div>
+      </div>
+
       <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
       <div v-if="activeMenu === 'sources' || activeMenu === 'targets'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
@@ -954,10 +1236,42 @@
       <div v-if="activeMenu === 'system'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6">
           <h1 class="text-2xl font-bold text-slate-900 dark:text-white">系统管理</h1>
-          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">应用配置数据的备份与恢复（运行日志不随备份；恢复为整体覆盖操作）</p>
+          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">系统级配置与集成入口（左侧切换功能页；恢复为整体覆盖操作，运行日志不随备份）</p>
         </div>
 
-        <div class="grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
+        <div class="flex flex-col lg:flex-row gap-4 lg:gap-6 items-start">
+          <!-- 二级菜单（窄屏横向滚动，宽屏左侧竖排） -->
+          <aside class="w-full lg:w-52 shrink-0 bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-2 flex lg:flex-col gap-1 overflow-x-auto">
+            <div class="hidden lg:block px-3 pt-1.5 pb-2 text-[10px] font-semibold text-slate-400 uppercase tracking-wide">配置与集成</div>
+            <button @click="setSysSection('backup')"
+              :class="sysSection === 'backup'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>📤</span> 配置备份
+            </button>
+            <button @click="setSysSection('restore')"
+              :class="sysSection === 'restore'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>📥</span> 配置恢复
+            </button>
+            <button @click="setSysSection('git')"
+              :class="sysSection === 'git'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>🗂</span> Git 同步
+            </button>
+            <div class="hidden lg:block px-3 pt-3 pb-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wide">更多功能位</div>
+            <div class="hidden lg:block px-3 pb-2 text-[11px] text-slate-400 leading-relaxed">后续系统级功能（调度接入 / 日志清理 / 安全等）在此追加</div>
+          </aside>
+
+          <!-- 二级内容区 -->
+          <div class="w-full lg:flex-1 min-w-0">
+          <!-- ===== 配置备份 ===== -->
+          <div v-if="sysSection === 'backup'">
           <!-- 配置备份 -->
           <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
             <h2 class="font-semibold text-slate-900 dark:text-white">📤 配置备份</h2>
@@ -975,6 +1289,10 @@
                 <input type="checkbox" v-model="backupTasks" class="w-4 h-4 accent-indigo-600 rounded" />
                 同步任务（含表配置） <span class="text-xs text-slate-400">({{ tasks.length }} 个任务)</span>
               </label>
+              <label class="flex items-center gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input type="checkbox" v-model="backupTransform" class="w-4 h-4 accent-indigo-600 rounded" />
+                转换任务（含输入与模型） <span class="text-xs text-slate-400">({{ tfTasks.length }} 个任务)</span>
+              </label>
               <label class="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-300 cursor-pointer pt-3 mt-1 border-t border-slate-100 dark:border-slate-800">
                 <input type="checkbox" v-model="backupSecrets" class="w-4 h-4 mt-0.5 accent-amber-500 rounded" />
                 <span>
@@ -989,6 +1307,10 @@
             </button>
           </div>
 
+          </div>
+
+          <!-- ===== 配置恢复 ===== -->
+          <div v-if="sysSection === 'restore'">
           <!-- 配置恢复 -->
           <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
             <h2 class="font-semibold text-slate-900 dark:text-white">📥 配置恢复</h2>
@@ -1014,6 +1336,10 @@
                   <div class="text-[10px] text-slate-400">同步任务</div>
                   <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5">{{ restoreSummary.tasks }} 个任务 · {{ restoreSummary.tables }} 张表</div>
                 </div>
+                <div>
+                  <div class="text-[10px] text-slate-400">转换任务</div>
+                  <div class="text-xs text-slate-800 dark:text-slate-200 mt-0.5">{{ restoreSummary.transform_tasks }} 个任务 · {{ restoreSummary.transform_models }} 个模型</div>
+                </div>
               </div>
               <div class="text-xs">
                 <span v-if="restoreSummary.with_secrets"
@@ -1024,9 +1350,7 @@
               <div class="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 text-xs text-amber-700 dark:text-amber-300">
                 ⚠ 恢复将<b>整体覆盖</b>当前配置：不在备份中的连接/任务将被删除（含其运行历史），此操作不可撤销。
               </div>
-            </div>
-
-            <div v-if="restoreResult" class="mt-3 p-3 rounded-lg text-xs whitespace-pre-wrap"
+                <div v-if="restoreResult" class="mt-3 p-3 rounded-lg text-xs whitespace-pre-wrap"
               :class="restoreResult.ok
                 ? 'bg-emerald-50 dark:bg-emerald-950/40 border border-emerald-200 dark:border-emerald-800 text-emerald-700 dark:text-emerald-300'
                 : 'bg-rose-50 dark:bg-rose-950/40 border border-rose-200 dark:border-rose-800 text-rose-700 dark:text-rose-300'">
@@ -1037,6 +1361,55 @@
               class="mt-4 px-4 py-2 bg-rose-600 hover:bg-rose-700 text-white text-sm font-medium rounded-lg shadow-sm transition disabled:opacity-40 disabled:cursor-not-allowed">
               {{ restoring ? '恢复中...' : '恢复覆盖配置' }}
             </button>
+          </div>
+        </div>
+
+          </div>
+
+          <!-- ===== Git 同步 ===== -->
+          <div v-if="sysSection === 'git'">
+        <!-- Git 同步（转换任务 SQL 资产 → 内网 Gitea） -->
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <h2 class="font-semibold text-slate-900 dark:text-white">🗂 Git 同步（转换任务 SQL 资产）</h2>
+          <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">
+            转换任务的 SQL 可手动同步到 Gitea 仓库（<code class="font-mono">transforms/task_xxx/*.sql</code> + <code class="font-mono">task.json</code>），
+            在 Git 里看 diff / 评审 / 管理变更。凭据写入 <code class="font-mono">.env</code>，令牌不回显
+          </p>
+          <div class="grid grid-cols-4 gap-4">
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">仓库地址（https 或容器内路径）</label>
+              <input v-model="gitForm.repo_url" placeholder="https://gitea.example.com/xxx/sql-assets.git"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">分支</label>
+              <input v-model="gitForm.branch" placeholder="main"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">用户名（Gitea 令牌认证可任意）</label>
+              <input v-model="gitForm.username" placeholder="token"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                访问令牌 <span class="text-emerald-600" v-if="gitForm.token_set">已配置</span><span class="text-slate-400" v-else>未配置</span>
+              </label>
+              <input v-model="gitForm.token" type="password" placeholder="留空保持不变"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+          <div class="mt-4 flex items-center gap-3">
+            <button @click="saveGitConfig" :disabled="gitSaving"
+              class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition disabled:opacity-50">
+              {{ gitSaving ? '保存中…' : '保存 Git 配置' }}
+            </button>
+            <span class="text-xs" :class="gitMsg.startsWith('✅') ? 'text-emerald-600' : 'text-rose-600'">{{ gitMsg }}</span>
+            <span class="text-xs text-slate-400">当前认证方式：{{ gitForm.auth_mode === 'ssh' ? '🔑 SSH 密钥（仓库地址为 ssh:// 或 git@ 时）' : '🎫 令牌（https 地址）' }}</span>
+          </div>
+
+        </div>
+          </div>
           </div>
         </div>
       </div>
@@ -1169,9 +1542,11 @@
         </div>
         <div class="p-6 space-y-3">
           <div class="text-xs text-slate-500 dark:text-slate-400">
-            {{ curlCommand.includes('table_id=')
-              ? '供外部调度平台触发本表同步使用（表级命令，带 table_id，可与其他表配置不同的 cron 分时调度）：'
-              : '供外部调度平台触发本任务同步使用（不带 table_id 时同步全部启用表；按表分时调度可在表配置行用 📋 复制表级命令）：' }}
+            {{ curlCommand.includes('/api/transform/')
+              ? '供外部调度平台触发本转换任务使用（wait=true 阻塞至执行完，返回各模型行数/耗时；成功后 10 分钟内重复触发会限流，失败可立即重试，force=true 可绕过冷却）：'
+              : (curlCommand.includes('table_id=')
+                ? '供外部调度平台触发本表同步使用（表级命令，带 table_id，可与其他表配置不同的 cron 分时调度）：'
+                : '供外部调度平台触发本任务同步使用（不带 table_id 时同步全部启用表；按表分时调度可在表配置行用 📋 复制表级命令）：') }}
           </div>
           <pre class="bg-slate-900 text-slate-200 p-3.5 rounded-lg text-xs font-mono overflow-x-auto leading-relaxed border border-slate-800 select-all">{{ curlCommand }}</pre>
           <div class="text-xs font-medium" :class="curlCopied ? 'text-emerald-600 dark:text-emerald-400' : 'text-amber-600 dark:text-amber-400'">
@@ -1435,6 +1810,527 @@
             class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
             {{ cfgSaving ? '保存中...' : (cfgMode === 'task' ? '创建任务' : '保存配置') }}
           </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 转换任务编辑弹窗（新建 / 编辑） ==================== -->
+    <div v-if="tfVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="closeTfEditor"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-4xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">{{ tfEditId ? `编辑转换任务 #${tfEditId}` : '新建转换任务' }}</h3>
+          <button @click="closeTfEditor" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+
+        <div class="p-6 space-y-6 max-h-[72vh] overflow-y-auto">
+          <!-- 一、基本信息 -->
+          <div class="space-y-4">
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">一、基本信息</div>
+            <div class="grid grid-cols-2 gap-4">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">任务名称 *</label>
+                <input v-model="tfForm.name" placeholder="如 客户月度销售汇总"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">任务描述</label>
+                <input v-model="tfForm.description" placeholder="用途说明（可选）"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+            <div class="grid grid-cols-4 gap-3">
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">CPU 线程</label>
+                <input v-model.number="tfForm.resources.threads" type="number" min="1" max="64"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">内存上限</label>
+                <input v-model="tfForm.resources.memory_limit" placeholder="4GB"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">超时（秒）</label>
+                <input v-model.number="tfForm.resources.timeout_seconds" type="number" min="10" max="86400"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+              <div>
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">临时磁盘上限</label>
+                <input v-model="tfForm.resources.max_temp_directory_size" placeholder="50GB"
+                  class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 二、数据输入（source.yml 式：字段说明 + 折叠勾选） -->
+          <div class="space-y-3">
+            <div class="flex items-center justify-between">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
+                二、数据输入（{{ tfForm.sources.length }} 个，注册为 DuckDB 别名）
+              </div>
+              <button @click="addTfSource" type="button"
+                class="px-2.5 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加输入</button>
+            </div>
+
+            <div v-for="(s, i) in tfForm.sources" :key="s._uid"
+              class="border rounded-lg transition"
+              :class="s._open ? 'border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900' : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30'">
+              <!-- 收起态摘要 -->
+              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="s._open = !s._open">
+                <span class="text-xs">📥</span>
+                <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">{{ s.alias || '未命名输入' }}</span>
+                <span class="text-[11px] text-slate-400">{{ getConnName(s.datasource_id) }}</span>
+                <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[240px]">{{ s.is_query ? '（查询模式）' : s.source_ref }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
+                  {{ s.columnsText.trim() ? '字段 ' + tfSelectedCount(s) + ' 个' : '全部字段' }}
+                </span>
+                <span v-if="tfDescCount(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300">说明 {{ tfDescCount(s) }} 条</span>
+                <span v-if="tfFilterSummary(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 truncate max-w-[180px]">{{ tfFilterSummary(s) }}</span>
+                <span class="ml-auto text-[10px] text-slate-400">{{ s._open ? '▲ 收起' : '▼ 展开' }}</span>
+                <button @click.stop="removeTfSource(i)" type="button"
+                  class="px-2 py-0.5 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">删除</button>
+              </div>
+
+              <!-- 展开体 -->
+              <div v-if="s._open" class="px-3 pb-3 space-y-2.5 border-t border-slate-100 dark:border-slate-800 pt-2.5">
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">别名</span>
+                  <input v-model="s.alias" placeholder="SQL 中引用，如 sales_input"
+                    class="w-44 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">数据源</span>
+                  <select v-model="s.datasource_id" @change="onTfSourceConnChange(s)"
+                    class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    <option :value="null" disabled>选择数据源</option>
+                    <option v-for="c in connections" :key="c.id" :value="c.id">{{ c.name }} ({{ c.type }})</option>
+                  </select>
+                  <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                    <button type="button" @click="s.is_query = false"
+                      :class="!s.is_query ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'" class="px-2.5 py-1.5">表</button>
+                    <button type="button" @click="s.is_query = true"
+                      :class="s.is_query ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'" class="px-2.5 py-1.5">查询</button>
+                  </div>
+                  <select v-model="s.read_mode"
+                    class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    <option value="materialize">本地物化</option>
+                    <option value="scan">远程扫描</option>
+                  </select>
+                  <span class="ml-auto text-[10px] text-slate-400">{{ s.read_mode === 'scan' ? '每次引用实时扫源库' : '一次拉入内存，多处复用' }}</span>
+                </div>
+
+                <!-- 源表 / 查询 -->
+                <div v-if="!s.is_query" class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">源表</span>
+                  <input v-model="s.source_ref" :list="'tf-tables-' + i" placeholder="[库.]schema.表 或 表名"
+                    @change="loadTfColumns(s)"
+                    class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <datalist :id="'tf-tables-' + i">
+                    <option v-for="tt in (s._tables || [])" :key="tt.src_ref" :value="tt.src_ref"></option>
+                  </datalist>
+                </div>
+                <div v-else>
+                  <div class="flex items-center justify-between mb-1">
+                    <span class="text-[10px] text-slate-400">查询 SQL（mssql 源为 T-SQL 在源库执行；mysql/pg 为 DuckDB 方言）</span>
+                    <button @click="formatTfSource(i)" type="button"
+                      class="px-2 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">格式化</button>
+                  </div>
+                  <textarea v-model="s.source_ref" rows="2"
+                    class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+                </div>
+
+                <!-- 字段（折叠勾选，默认收起） -->
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg">
+                  <div class="flex items-center gap-2 px-2.5 py-1.5">
+                    <span class="text-[10px] text-slate-400 w-10 shrink-0">字段</span>
+                    <button @click="setTfAllCols(s)" type="button"
+                      :class="!s.columnsText.trim() ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-500'"
+                      class="px-2 py-1 text-[11px] rounded-lg border transition">全部字段</button>
+                    <span class="text-[10px] text-slate-400">
+                      {{ s.columnsText.trim() ? `已选 ${tfSelectedCount(s)}${s._cols ? ' / ' + s._cols.length : ''} 个` : (s._cols ? `全部 ${s._cols.length} 个字段` : '全部字段') }}
+                    </span>
+                    <template v-if="!s.is_query">
+                      <button v-if="!s._cols" @click="loadTfColumns(s)" type="button"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">加载字段</button>
+                      <button v-else @click="s._colsOpen = !s._colsOpen" type="button"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">{{ s._colsOpen ? '▴ 收起勾选' : '▾ 展开勾选' }}</button>
+                    </template>
+                    <span v-else class="text-[10px] text-slate-400">查询模式请直接输入字段（逗号分隔）</span>
+                    <input v-if="s.is_query" v-model="s.columnsText" placeholder="逗号分隔，留空 = 全部字段"
+                      class="flex-1 px-2.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                  </div>
+                  <!-- 展开的勾选网格 -->
+                  <div v-if="s._colsOpen && s._cols" class="px-2.5 pb-2.5 space-y-1.5">
+                    <div class="flex items-center gap-2">
+                      <input v-model="s._colFilter" placeholder="搜索字段…"
+                        class="w-44 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                      <button @click="selectTfMatchedCols(s)" type="button"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">全选匹配</button>
+                      <button @click="s.columnsText = ''" type="button"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">全部字段</button>
+                    </div>
+                    <div class="max-h-44 overflow-y-auto border border-slate-100 dark:border-slate-800 rounded-lg p-2 grid grid-cols-3 gap-y-1">
+                      <label v-for="c in tfColMatches(s)" :key="c.name" class="flex items-center gap-1.5 text-xs cursor-pointer"
+                        :title="c.name + (c.type ? ' · ' + c.type : '')">
+                        <input type="checkbox" :checked="isTfColChecked(s, c.name)" @change="toggleTfCol(s, c.name)" class="accent-indigo-600" />
+                        <span class="font-mono text-slate-700 dark:text-slate-300 truncate">{{ c.name }}</span>
+                        <span class="text-[9px] text-slate-400 truncate">{{ c.type }}</span>
+                      </label>
+                      <div v-if="!tfColMatches(s).length" class="text-xs text-slate-400 col-span-3">无匹配字段</div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 过滤条件（简单构建器 / 高级文本） -->
+                <div class="space-y-1.5">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[10px] text-slate-400 w-10 shrink-0">过滤</span>
+                    <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                      <button type="button" @click="switchTfFilterMode(s, 'simple')"
+                        :class="s.filterMode === 'simple' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'" class="px-2.5 py-1">简单</button>
+                      <button type="button" @click="switchTfFilterMode(s, 'advanced')"
+                        :class="s.filterMode === 'advanced' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'" class="px-2.5 py-1">高级</button>
+                    </div>
+                    <span class="text-[10px] text-slate-400">点选列名与运算符自动拼接，留空 = 不过滤</span>
+                  </div>
+                  <div v-if="s.filterMode === 'simple'" class="space-y-1.5 pl-10">
+                    <div v-for="(cd, j) in s.conditions" :key="j" class="flex items-center gap-1.5">
+                      <select v-if="j > 0" v-model="cd.joiner"
+                        class="w-16 px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none">
+                        <option>AND</option><option>OR</option>
+                      </select>
+                      <span v-else class="w-16 text-[10px] text-slate-400 text-center">条件 1</span>
+                      <select v-if="s._cols" v-model="cd.col"
+                        class="w-44 px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none">
+                        <option value="" disabled>选择列</option>
+                        <option v-for="c in s._cols" :key="c.name" :value="c.name">{{ c.name }}</option>
+                      </select>
+                      <input v-else v-model="cd.col" placeholder="列名"
+                        class="w-44 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                      <select v-model="cd.op"
+                        class="w-24 px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-700 dark:text-slate-200 focus:outline-none">
+                        <option v-for="op in TF_OPS" :key="op" :value="op">{{ op }}</option>
+                      </select>
+                      <input v-if="tfOpNeedsValue(cd.op)" v-model="cd.value"
+                        :placeholder="cd.op === 'IN' || cd.op === 'NOT IN' ? '值1, 值2（逗号分隔）' : '值'"
+                        class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                      <button @click="s.conditions.splice(j, 1)" type="button"
+                        class="px-1.5 py-1 text-xs rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">✕</button>
+                    </div>
+                    <div class="flex items-center gap-2">
+                      <button @click="s.conditions.push({ joiner: 'AND', col: '', op: '=', value: '' })" type="button"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">＋ 添加条件</button>
+                      <span v-if="genTfFilter(s.conditions)" class="text-[10px] font-mono text-slate-400 truncate">
+                        WHERE {{ genTfFilter(s.conditions) }}
+                      </span>
+                    </div>
+                  </div>
+                  <textarea v-else v-model="s.filter_sql" rows="2" placeholder="手写 WHERE 条件（不含 WHERE 关键字）"
+                    class="w-full ml-10 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none"></textarea>
+                </div>
+
+                <!-- 字段说明（人工填写业务含义，导出 Git 的 sources.yml） -->
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-2.5 space-y-1.5">
+                  <div class="flex items-center gap-2">
+                    <span class="text-[10px] text-slate-400 w-10 shrink-0">字段说明</span>
+                    <span class="text-[10px] text-slate-400">给业务字段补中文含义，随 Git 导出（sources.yml）</span>
+                    <button @click="addTfDescRow(s)" type="button"
+                      class="ml-auto px-2 py-0.5 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">＋ 添加说明</button>
+                  </div>
+                  <div v-for="(dr, j) in s.descRows" :key="j" class="flex items-center gap-1.5">
+                    <input v-model="dr.col" :list="'tf-cols-' + i" placeholder="字段名"
+                      class="w-48 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                    <input v-model="dr.text" placeholder="中文说明，如：客户名称"
+                      class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none" />
+                    <button @click="s.descRows.splice(j, 1)" type="button"
+                      class="px-1.5 py-1 text-xs rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">✕</button>
+                  </div>
+                  <datalist :id="'tf-cols-' + i">
+                    <option v-for="c in (s._cols || [])" :key="c.name" :value="c.name"></option>
+                  </datalist>
+                  <div v-if="!s.descRows.length" class="text-[10px] text-slate-400">暂无字段说明</div>
+                </div>
+
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">输入说明</span>
+                  <input v-model="s.description" placeholder="这个输入是什么业务数据（导出 Git 的 sources.yml）"
+                    class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">GBK列</span>
+                  <input v-model="s.decodeText" placeholder="GBK 解码列，逗号分隔，留空自动识别（仅 mssql 源）"
+                    class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+              </div>
+            </div>
+            <div v-if="!tfForm.sources.length" class="text-xs text-slate-400 py-2">暂无输入源，点击「添加输入」配置数据来源</div>
+          </div>
+
+          <!-- 三、数据模型（dbt models 式：多模型建模，模型间可调用） -->
+          <div class="space-y-3">
+            <div class="flex items-center justify-between">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
+                三、数据模型（{{ tfForm.models.length }} 个，按序执行，每个模型写一张表）
+              </div>
+              <button @click="addTfModel" type="button"
+                class="px-2.5 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加模型</button>
+            </div>
+
+            <div v-for="(m, i) in tfForm.models" :key="m._uid"
+              class="border rounded-lg transition"
+              :class="m._open ? 'border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900' : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30'">
+              <!-- 收起态摘要 -->
+              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="m._open = !m._open">
+                <span class="text-[10px] w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 flex items-center justify-center font-semibold">{{ i + 1 }}</span>
+                <span class="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100">{{ m.model_key || 'model' }}</span>
+                <span v-if="m.name" class="text-xs text-slate-500 dark:text-slate-300">{{ m.name }}</span>
+                <span class="text-[11px] text-slate-400">→</span>
+                <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400">{{ getConnName(m.datasource_id) }}:{{ m.schema_name || '默认' }}.{{ m.table_name || '（未填表名）' }}</span>
+                <span class="text-[10px] px-1.5 py-0.5 rounded" :class="writeModeBadge(m.write_mode)">{{ m.write_mode }}</span>
+                <span v-if="m.description" class="text-[10px] text-slate-400 truncate max-w-[200px]">“{{ m.description }}”</span>
+                <span class="ml-auto text-[10px] text-slate-400">{{ m._open ? '▲ 收起' : '▼ 展开' }}</span>
+                <button @click.stop="removeTfModel(i)" type="button"
+                  class="px-2 py-0.5 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">删除</button>
+              </div>
+
+              <!-- 展开体 -->
+              <div v-if="m._open" class="px-3 pb-3 space-y-2.5 border-t border-slate-100 dark:border-slate-800 pt-2.5">
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-12 shrink-0">模型 ID</span>
+                  <input v-model="m.model_key" placeholder="下游引用名，如 buyer_daily"
+                    class="w-44 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <span class="text-[10px] text-slate-400 w-12 shrink-0">名称</span>
+                  <input v-model="m.name" placeholder="模型名称（可选）"
+                    class="w-44 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <div class="ml-auto flex items-center gap-1">
+                    <button @click="moveTfModel(i, -1)" :disabled="i === 0" type="button"
+                      class="px-1.5 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40">↑</button>
+                    <button @click="moveTfModel(i, 1)" :disabled="i === tfForm.models.length - 1" type="button"
+                      class="px-1.5 py-1 text-xs rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 disabled:opacity-40">↓</button>
+                  </div>
+                </div>
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-12 shrink-0">模型说明</span>
+                  <input v-model="m.description" placeholder="这个模型算什么、给谁用（导出 Git 的模型文档）"
+                    class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                </div>
+
+                <!-- SQL -->
+                <div>
+                  <div class="flex items-center justify-between mb-1">
+                    <span class="text-[10px] text-slate-400">
+                      SQL（DuckDB 方言，可多语句；<b class="text-slate-500">最后一句 SELECT 为模型输出</b>）
+                      <span class="ml-1 text-indigo-500">可 FROM 上游模型 ID 引用其结果</span>
+                    </span>
+                    <div class="flex items-center gap-1">
+                      <button @click="formatTfModel(i)" type="button"
+                        class="px-2 py-0.5 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">格式化</button>
+                      <button @click="openTfDrawer(i)" type="button"
+                        class="px-2 py-0.5 text-[11px] rounded border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">⛶ 展开编辑</button>
+                    </div>
+                  </div>
+                  <textarea :data-tf-model="i" v-model="m.sql_text" rows="4"></textarea>
+                </div>
+
+                <!-- 输出 -->
+                <div class="grid grid-cols-3 gap-3">
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-1">输出目标库</label>
+                    <select v-model="m.datasource_id"
+                      class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      <option :value="null" disabled>选择目标库</option>
+                      <option v-for="c in tfTargetConns" :key="c.id" :value="c.id">{{ c.name }} ({{ c.type }})</option>
+                    </select>
+                  </div>
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-1">Schema（留空默认）</label>
+                    <input v-model="m.schema_name" placeholder="dbo / public"
+                      class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-1">目标表名 *</label>
+                    <input v-model="m.table_name" placeholder="如 dws_sales_month"
+                      class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-3">
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-1">写入策略</label>
+                    <div class="grid grid-cols-3 gap-1.5">
+                      <button type="button" @click="m.write_mode = 'APPEND'" :class="tfModeBtn(m, 'APPEND')">APPEND 追加</button>
+                      <button type="button" @click="m.write_mode = 'OVERWRITE'" :class="tfModeBtn(m, 'OVERWRITE')">OVERWRITE 覆盖</button>
+                      <button type="button" @click="m.write_mode = 'UPSERT'" :class="tfModeBtn(m, 'UPSERT')">UPSERT 更新</button>
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-[10px] text-slate-400 mb-1">唯一键（UPSERT 必填，逗号分隔）</label>
+                    <input v-model="m.keyText" placeholder="如 customer_id, month" :disabled="m.write_mode !== 'UPSERT'"
+                      class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50" />
+                  </div>
+                </div>
+                <div class="flex items-center gap-6">
+                  <label class="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input type="checkbox" v-model="m.with_audit" class="rounded" /> 附带审计字段
+                  </label>
+                  <label class="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input type="checkbox" v-model="m.allow_empty" class="rounded" /> 允许空结果覆盖（谨慎）
+                  </label>
+                </div>
+              </div>
+            </div>
+            <div v-if="!tfForm.models.length" class="text-xs text-slate-400 py-2">暂无模型，点击「添加模型」开始建模</div>
+            <div class="text-[10px] text-slate-400">
+              💡 模型按序执行并各自写表；下游模型的 SQL 里可直接 <code class="font-mono">FROM 上游模型ID</code> 复用其计算结果（内存复用，不重复读库）。
+            </div>
+          </div>
+
+        </div>
+
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
+          <div class="flex items-center gap-2">
+            <span class="text-xs text-slate-400 whitespace-nowrap">变更说明</span>
+            <input v-model="tfForm.change_note" placeholder="这次改了什么业务内容（记入版本历史，Git 提交信息自动预填；留空自动生成）"
+              class="flex-1 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          </div>
+          <div class="flex items-center justify-between gap-4">
+            <div class="text-xs min-w-0 flex-1">
+              <div v-if="tfEditorMsg" class="whitespace-pre-wrap leading-relaxed max-h-24 overflow-y-auto rounded-lg px-3 py-2"
+                :class="tfEditorMsg.type === 'ok'
+                  ? 'text-emerald-700 dark:text-emerald-300 bg-emerald-50 dark:bg-emerald-950/50'
+                  : (tfEditorMsg.type === 'warn'
+                    ? 'text-amber-700 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/50'
+                    : 'text-rose-700 dark:text-rose-300 bg-rose-50 dark:bg-rose-950/50')">{{ tfEditorMsg.text }}</div>
+            </div>
+            <div class="flex items-center gap-2 shrink-0">
+              <button @click="closeTfEditor"
+                class="px-4 py-2 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">取消</button>
+              <button @click="validateTfForm" :disabled="tfSaving"
+                class="px-4 py-2 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-sm font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">校验</button>
+              <div class="flex items-center gap-1">
+                <select v-model="tfPreviewModelKey"
+                  class="px-2 py-2 bg-white dark:bg-slate-950 border border-indigo-200 dark:border-indigo-900 rounded-lg text-xs text-indigo-600 dark:text-indigo-300 focus:outline-none">
+                  <option value="">预览: 最后模型</option>
+                  <option v-for="m in tfForm.models" :key="m._uid" :value="m.model_key">预览: {{ m.model_key }}</option>
+                </select>
+                <button @click="previewTfForm" :disabled="tfSaving"
+                  class="px-4 py-2 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-sm font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览</button>
+              </div>
+              <button @click="saveTfTask" :disabled="tfSaving"
+                class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold rounded-lg transition disabled:opacity-50">
+                {{ tfSaving ? '保存中…' : '保存' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== Git 同步模态（提交信息可编辑） ==================== -->
+    <div v-if="tfGitVisible" class="fixed inset-0 z-[80] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="tfGitVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">📤 同步 SQL 资产到 Git</h3>
+          <button @click="tfGitVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="p-6 space-y-4">
+          <div class="text-xs text-slate-500 dark:text-slate-400">
+            任务 <b class="text-slate-700 dark:text-slate-200">{{ tfGitTask?.name }}</b> 将导出为 dbt 风格文件并提交推送：
+          </div>
+          <div class="bg-slate-50 dark:bg-slate-950/50 rounded-lg p-3 font-mono text-[11px] text-slate-600 dark:text-slate-300 space-y-0.5">
+            <div>transforms/{{ tfGitTask ? 'task_' + String(tfGitTask.id).padStart(3, '0') + '_' + tfGitTask.name : '' }}/</div>
+            <div class="pl-4">├─ task.json <span class="text-slate-400">（输入 / 模型元信息 / 资源）</span></div>
+            <div class="pl-4">├─ sources.yml <span class="text-slate-400">（输入与字段业务说明）</span></div>
+            <div class="pl-4">└─ models/*.sql <span class="text-slate-400">（每个模型一个 SQL 文件）</span></div>
+          </div>
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">提交信息（写入 git log）</label>
+            <textarea v-model="tfGitMsg" rows="3"
+              class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+            <div class="text-[10px] text-slate-400 mt-1">已自动预填最近一次「变更说明」，可修改为更完整的提交描述</div>
+          </div>
+        </div>
+        <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex items-center justify-end gap-2">
+          <button @click="tfGitVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">取消</button>
+          <button @click="tfGitSubmit" :disabled="tfGitBusy"
+            class="px-4 py-2 bg-emerald-600 hover:bg-emerald-700 text-white text-sm font-semibold rounded-lg transition disabled:opacity-50">
+            {{ tfGitBusy ? '同步中…' : '📤 提交并推送' }}
+          </button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== SQL 大编辑器抽屉（右侧滑出） ==================== -->
+    <div v-if="tfDrawerIdx !== null && tfForm.models[tfDrawerIdx]" class="fixed inset-0 z-[70]">
+      <div class="absolute inset-0 bg-black/40" @click="closeTfDrawer"></div>
+      <div class="absolute right-0 top-0 h-full w-[72vw] bg-white dark:bg-slate-900 shadow-2xl flex flex-col">
+        <div class="px-5 py-3.5 border-b border-slate-100 dark:border-slate-800 flex items-center gap-3">
+          <h3 class="font-semibold text-slate-900 dark:text-white whitespace-nowrap">SQL 步骤 {{ tfDrawerIdx + 1 }}</h3>
+          <input v-model="tfForm.models[tfDrawerIdx].model_key" placeholder="模型 ID"
+            class="w-36 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <input v-model="tfForm.models[tfDrawerIdx].name" placeholder="模型名称（可选）"
+            class="w-44 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <span class="text-[10px] text-slate-400 whitespace-nowrap">最后一句 SELECT 为输出 · 可 FROM 上游模型ID 引用</span>
+          <div class="ml-auto flex items-center gap-2">
+            <button @click="formatTfModel(tfDrawerIdx)" type="button"
+              class="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800">格式化</button>
+            <button @click="closeTfDrawer" type="button"
+              class="px-4 py-1.5 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-medium">完成</button>
+          </div>
+        </div>
+        <div class="flex-1 min-h-0 p-4">
+          <textarea data-tf-drawer></textarea>
+        </div>
+        <div class="px-5 py-2.5 border-t border-slate-100 dark:border-slate-800 text-[11px] text-slate-400 flex items-center gap-4">
+          <span>Ctrl+Space 自动补全（别名 / 临时表 / 字段 / 函数）</span>
+          <span>步骤 SQL 是 <b class="text-slate-500">DuckDB 方言</b>，支持 SELECT / WITH / CREATE TEMP TABLE|VIEW</span>
+          <span class="ml-auto">Esc 或「完成」返回</span>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 转换预览弹窗（只读样例） ==================== -->
+    <div v-if="tfPreviewVisible" class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="tfPreviewVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-5xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">
+            预览结果 <span class="text-xs font-normal text-slate-400 ml-2">只读，不写目标库 · 共 {{ tfPreview?.total_rows ?? 0 }} 行，显示前 {{ tfPreview?.preview_rows ?? 0 }} 行</span>
+          </h3>
+          <button @click="tfPreviewVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="p-6 space-y-4 max-h-[70vh] overflow-y-auto">
+          <div class="overflow-x-auto border border-slate-200 dark:border-slate-800 rounded-lg">
+            <table class="w-full text-xs">
+              <thead>
+                <tr class="bg-slate-50 dark:bg-slate-800/60 text-left text-slate-500">
+                  <th v-for="c in tfPreview?.columns" :key="c.name" class="px-3 py-2 font-mono font-medium whitespace-nowrap">
+                    {{ c.name }} <span class="text-slate-400 font-normal">{{ c.type }}</span>
+                  </th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="(row, ri) in tfPreview?.rows" :key="ri" class="border-t border-slate-100 dark:border-slate-800/70">
+                  <td v-for="(v, ci) in row" :key="ci" class="px-3 py-1.5 font-mono text-slate-700 dark:text-slate-200 whitespace-nowrap max-w-[280px] truncate">{{ v === null ? 'NULL' : v }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <!-- 步骤耗时 -->
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-2" v-if="tfPreview?.steps">
+            <div v-for="s in tfPreview.steps" :key="s.step_key"
+              class="bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
+              <div class="flex items-center justify-between">
+                <span class="font-mono text-[11px] text-slate-700 dark:text-slate-200">{{ s.step_key }}</span>
+                <span class="text-[10px] text-slate-400">{{ s.duration }}s</span>
+              </div>
+              <div class="text-[10px] text-slate-400 mt-1">{{ s.name || '—' }}<span v-if="s.row_count"> · {{ s.row_count }} 行</span></div>
+            </div>
+          </div>
+          <details class="text-xs text-slate-500">
+            <summary class="cursor-pointer select-none">预览日志（{{ tfPreview?.logs?.length || 0 }} 条）</summary>
+            <pre class="mt-2 bg-slate-900 text-slate-200 rounded-lg p-3 font-mono text-[11px] leading-relaxed max-h-64 overflow-y-auto">{{ (tfPreview?.logs || []).join('\n') }}</pre>
+          </details>
         </div>
       </div>
     </div>
@@ -1947,9 +2843,10 @@
         const barPct = (which) => {
           const t = dashboard.value && dashboard.value.today;
           if (!t) return '0%';
-          const total = ((t.incr.rows || 0) + (t.full.rows || 0)) || 1;
+          const total = ((t.incr.rows || 0) + (t.full.rows || 0) + ((t.transform && t.transform.rows) || 0)) || 1;
           return Math.max(3, Math.round((t[which].rows / total) * 100)) + '%';
         };
+        const segPct = (part, total) => total ? Math.max(2, Math.round((part / total) * 100)) + '%' : '0%';
         const topBarPct = (d) => {
           const top = (dashboard.value && dashboard.value.today.top_slow) || [];
           const max = Math.max(...top.map(x => x.duration || 0), 1);
@@ -1977,6 +2874,7 @@
         const backupSources = ref(true);
         const backupTargets = ref(true);
         const backupTasks = ref(true);
+        const backupTransform = ref(true);
         const backupSecrets = ref(true);      // 默认携带 .env 凭据（容灾直连）
         const restoreFile = ref(null);        // 解析后的备份 JSON
         const restoreSummary = ref(null);     // 文件摘要（恢复前展示）
@@ -1984,12 +2882,13 @@
         const restoring = ref(false);
 
         const doExport = async () => {
-          if (!backupSources.value && !backupTargets.value && !backupTasks.value) {
+          if (!backupSources.value && !backupTargets.value && !backupTasks.value && !backupTransform.value) {
             return alert('请至少选择一个备份范围');
           }
           const q = new URLSearchParams({
             sources: backupSources.value, targets: backupTargets.value,
-            tasks: backupTasks.value, with_secrets: backupSecrets.value,
+            tasks: backupTasks.value, transform: backupTransform.value,
+            with_secrets: backupSecrets.value,
           });
           const res = await fetch(`/api/backup/export?${q}`);
           if (!res.ok) return alert('导出失败: ' + await errText(res));
@@ -2011,6 +2910,7 @@
             if (data.format !== 'duckdb-engine-backup') return alert('不是有效的备份文件');
             const conns = data.connections || [];
             const tasksIn = data.tasks || [];
+            const tfIn = data.transform_tasks || [];
             restoreFile.value = data;
             restoreSummary.value = {
               file: file.name,
@@ -2020,6 +2920,8 @@
               targets: conns.filter(c => c.role === 'target').length,
               tasks: tasksIn.length,
               tables: tasksIn.reduce((n, t) => n + ((t.tables || []).length), 0),
+              transform_tasks: tfIn.length,
+              transform_models: tfIn.reduce((n, t) => n + ((t.models || []).length), 0),
               with_secrets: !!(data.env && Object.keys(data.env).length),
             };
           } catch (err) {
@@ -2030,7 +2932,7 @@
         const doRestore = async () => {
           if (!restoreFile.value || restoring.value) return;
           const s = restoreSummary.value;
-          if (!confirm(`确认恢复覆盖配置？\n\n文件：${s.file}（${s.exported_at}）\n源库 ${s.sources} 个 / 目标库 ${s.targets} 个 / 任务 ${s.tasks} 个（${s.tables} 张表）\n\n不在备份中的连接/任务将被删除（含运行历史），此操作不可撤销！`)) return;
+          if (!confirm(`确认恢复覆盖配置？\n\n文件：${s.file}（${s.exported_at}）\n源库 ${s.sources} 个 / 目标库 ${s.targets} 个 / 同步任务 ${s.tasks} 个（${s.tables} 张表）/ 转换任务 ${s.transform_tasks} 个（${s.transform_models} 个模型）\n\n不在备份中的连接/任务将被删除（含运行历史），此操作不可撤销！`)) return;
           restoring.value = true;
           try {
             const res = await fetch('/api/backup/restore', {
@@ -2049,11 +2951,13 @@
             restoreResult.value = {
               ok: true,
               text: `✓ ${data.message}：连接 删除 ${data.connections.deleted} / 写入 ${data.connections.inserted}；`
-                  + `任务 删除 ${data.tasks.deleted} / 写入 ${data.tasks.inserted}（表 ${data.tasks.tables} 张）；`
+                  + `同步任务 删除 ${data.tasks.deleted} / 写入 ${data.tasks.inserted}（表 ${data.tasks.tables} 张）；`
+                  + `转换任务 删除 ${(data.transform || {}).deleted || 0} / 写入 ${(data.transform || {}).inserted || 0}（模型 ${(data.transform || {}).models || 0} 个）；`
                   + `.env 写入 ${data.env_written} 项、清理 ${data.env_cleaned} 项`,
             };
             await loadConnections();
             await loadTasks();
+            await loadTransformTasks();
           } catch (err) {
             restoreResult.value = { ok: false, text: '恢复请求失败: ' + err.message };
           } finally {
@@ -2110,7 +3014,7 @@
         };
 
         const loadAll = async () => {
-          await Promise.all([loadConnections(), loadTasks()]);
+          await Promise.all([loadConnections(), loadTasks(), loadTransformTasks()]);
         };
 
         const currentTask = computed(() => tasks.value.find(t => t.id === selectedTaskId.value));
@@ -2135,6 +3039,728 @@
           }
           await loadRuns(currentTask.value.id);
         };
+        // ==================== 转换任务（DuckDB SQL Transform） ====================
+        let tfUidSeed = 1;
+        const nextTfUid = () => `tf${tfUidSeed++}`;
+        const splitList = (t) => (t || '').split(',').map(x => x.trim()).filter(Boolean);
+        const defaultTfResources = () => ({ threads: 4, memory_limit: '4GB', timeout_seconds: 1800, max_temp_directory_size: '50GB' });
+        const defaultTfTarget = () => ({ datasource_id: null, schema_name: '', table_name: '', write_mode: 'OVERWRITE', keyText: '', allow_empty: false, with_audit: true });
+
+        const tfTasks = ref([]);
+        const tfVisible = ref(false);
+        const tfEditId = ref(null);
+        const tfSaving = ref(false);
+        const tfEditorMsg = ref(null);
+        const tfBusyId = ref(null);
+        const tfHistoryId = ref(null);
+        const tfRuns = ref([]);
+        const tfPreview = ref(null);
+        const tfPreviewVisible = ref(false);
+        const tfForm = ref({ name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '', sources: [], models: [] });
+        const tfPreviewModelKey = ref('');
+
+        const tfTargetConns = computed(() => connections.value.filter(c => ['mssql', 'postgres'].includes(c.type)));
+
+        // --- CodeMirror 管理（步骤 SQL 编辑器） ---
+        const destroyTfCm = () => {
+          document.querySelectorAll('textarea[data-tf-model]').forEach((el) => {
+            if (el.codeMirror) { el.codeMirror.toTextArea(); el.codeMirror = null; }
+          });
+        };
+        const initTfCm = () => {
+          nextTick(() => {
+            document.querySelectorAll('textarea[data-tf-model]').forEach((el) => {
+              if (el.codeMirror) return;
+              const idx = +el.dataset.tfStep;
+              const cm = CodeMirror.fromTextArea(el, {
+                mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
+                tabSize: 2, indentWithTabs: false, lineWrapping: true,
+                hint: tfSqlHint,
+                extraKeys: {
+                  'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+                  'Cmd-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+                },
+              });
+              cm.setSize('100%', 150);
+              cm.on('change', () => {
+                if (tfForm.value.models[idx]) tfForm.value.models[idx].sql_text = cm.getValue();
+              });
+              el.codeMirror = cm;
+            });
+          });
+        };
+        const refreshTfCm = () => { destroyTfCm(); initTfCm(); };
+
+        // --- SQL 自动补全（DuckDB）：别名 / 前置步骤临时表 / 字段 / 关键字 / 函数 ---
+        const TF_SQL_KEYWORDS = [
+          'SELECT', 'FROM', 'WHERE', 'GROUP BY', 'ORDER BY', 'HAVING', 'LIMIT', 'OFFSET',
+          'JOIN', 'LEFT JOIN', 'RIGHT JOIN', 'INNER JOIN', 'FULL JOIN', 'CROSS JOIN', 'ON', 'USING',
+          'WITH', 'UNION ALL', 'UNION', 'DISTINCT', 'AS', 'AND', 'OR', 'NOT', 'IN', 'LIKE', 'BETWEEN',
+          'IS NULL', 'IS NOT NULL', 'CASE', 'WHEN', 'THEN', 'ELSE', 'END', 'ASC', 'DESC', 'NULLS FIRST',
+          'CREATE TEMP TABLE', 'CREATE TEMP VIEW', 'CREATE OR REPLACE TEMP TABLE', 'OVER', 'PARTITION BY',
+          'QUALIFY', 'EXCLUDE', 'REPLACE', 'INTERVAL', 'CAST',
+        ];
+        const TF_SQL_FUNCTIONS = [
+          { text: 'count(', displayText: 'count(*) — 行数' },
+          { text: 'sum(', displayText: 'sum(x) — 求和' },
+          { text: 'avg(', displayText: 'avg(x) — 平均' },
+          { text: 'min(', displayText: 'min(x) — 最小' },
+          { text: 'max(', displayText: 'max(x) — 最大' },
+          { text: 'row_number() OVER (', displayText: 'row_number() OVER (...) — 行号' },
+          { text: 'rank() OVER (', displayText: 'rank() OVER (...) — 排名（并列跳号）' },
+          { text: 'dense_rank() OVER (', displayText: 'dense_rank() OVER (...) — 密集排名' },
+          { text: 'first_value(', displayText: 'first_value(x) OVER (...) — 首值' },
+          { text: 'lag(', displayText: 'lag(x, n) OVER (...) — 前 n 行值' },
+          { text: 'lead(', displayText: 'lead(x, n) OVER (...) — 后 n 行值' },
+          { text: 'coalesce(', displayText: 'coalesce(a, b) — 取首个非空' },
+          { text: 'nullif(', displayText: 'nullif(a, b) — 相等置空' },
+          { text: 'cast(', displayText: 'cast(x AS type) — 类型转换' },
+          { text: 'try_cast(', displayText: 'try_cast(x AS type) — 容错转换（失败返回 NULL）' },
+          { text: 'string_agg(', displayText: "string_agg(x, ',' ORDER BY ...) — 聚合拼接（替代 GROUP_CONCAT）" },
+          { text: 'split_part(', displayText: "split_part(str, delim, n) — 按分隔符取第 n 段（替代 SUBSTRING_INDEX）" },
+          { text: 'strftime(', displayText: "strftime(ts, '%Y-%m-%d') — 日期格式化（替代 DATE_FORMAT）" },
+          { text: 'strptime(', displayText: "strptime(s, '%Y-%m-%d') — 文本转时间（替代 STR_TO_DATE）" },
+          { text: 'date_trunc(', displayText: "date_trunc('month', ts) — 时间截断" },
+          { text: 'date_diff(', displayText: "date_diff('day', a, b) — 时间差（替代 DATEDIFF）" },
+          { text: 'date_part(', displayText: "date_part('year', ts) — 取时间部分" },
+          { text: 'now()', displayText: 'now() / current_timestamp — 当前时间' },
+          { text: 'current_date', displayText: 'current_date — 当前日期' },
+          { text: 'list_sort(', displayText: 'list_sort(list) — 列表排序' },
+          { text: 'arg_max(', displayText: 'arg_max(val, ord) — 按 ord 最大的 val' },
+          { text: 'arg_min(', displayText: 'arg_min(val, ord) — 按 ord 最小的 val' },
+          { text: 'quantile(', displayText: 'quantile(x, 0.5) — 分位数' },
+          { text: 'generate_series(', displayText: 'generate_series(a, b) — 序列生成' },
+          { text: 'regexp_matches(', displayText: "regexp_matches(s, 'pattern') — 正则匹配" },
+        ];
+        const collectTfContextNames = () => {
+          const names = [];
+          for (const s of tfForm.value.sources) {
+            if (s.alias) names.push(s.alias);
+            for (const c of (s._cols || [])) names.push(c);
+            for (const c of tfSelectedCols(s)) names.push(c);
+          }
+          // 前置步骤产出的临时表 / 视图名
+          for (const st of tfForm.value.models) {
+            if (st.model_key) names.push(st.model_key);   // 上游模型可被下游 FROM 引用
+            const re = /create\s+(?:or\s+replace\s+)?temp(?:orary)?\s+(?:table|view)\s+"?([A-Za-z_][A-Za-z0-9_]*)"?/gi;
+            let m;
+            while ((m = re.exec(st.sql_text || '')) !== null) names.push(m[1]);
+          }
+          return [...new Set(names)];
+        };
+        const tfSqlHint = (cm) => {
+          const cur = cm.getCursor();
+          const token = cm.getTokenAt(cur);
+          if (token.type === 'string' || token.type === 'comment') return;
+          const prefix = token.string.trim().toLowerCase();
+          const from = { line: cur.line, ch: token.start + (token.string.length - token.string.trimStart().length) };
+          const list = [];
+          const add = (text, displayText, cls) => {
+            if (!prefix || text.toLowerCase().startsWith(prefix)) list.push({ text, displayText, className: cls });
+          };
+          collectTfContextNames().forEach(n => add(n, `${n}  · 别名/表/字段`, 'cm-hint-ctx'));
+          TF_SQL_FUNCTIONS.forEach(f => add(f.text, f.displayText, 'cm-hint-fn'));
+          TF_SQL_KEYWORDS.forEach(k => add(k, k, 'cm-hint-kw'));
+          return { list: list.slice(0, 60), from, to: cur };
+        };
+        if (typeof CodeMirror !== 'undefined' && CodeMirror.registerHelper) {
+          CodeMirror.registerHelper('hint', 'sql', tfSqlHint);   // 标准 helper 注册（cm.showHint() 直接可用）
+        }
+
+        // --- 方言提示（MySQL / SQL Server → DuckDB 等价写法，非阻断） ---
+        const DIALECT_PATTERNS = [
+          { re: /\bsubstring_index\s*\(/gi, name: 'SUBSTRING_INDEX', tip: 'DuckDB 用 split_part(str, delim, n)' },
+          { re: /\bgroup_concat\s*\(/gi, name: 'GROUP_CONCAT', tip: "DuckDB 推荐 string_agg(x, ',' ORDER BY ...)" },
+          { re: /\bifnull\s*\(/gi, name: 'IFNULL', tip: 'DuckDB 用 COALESCE(a, b)' },
+          { re: /\bisnull\s*\(/gi, name: 'ISNULL', tip: 'DuckDB 用 COALESCE(a, b)' },
+          { re: /\bnvl\s*\(/gi, name: 'NVL', tip: 'DuckDB 用 COALESCE(a, b)' },
+          { re: /\bdate_format\s*\(/gi, name: 'DATE_FORMAT', tip: "DuckDB 用 strftime(ts, '%Y-%m-%d')" },
+          { re: /\bstr_to_date\s*\(/gi, name: 'STR_TO_DATE', tip: "DuckDB 用 strptime(s, fmt)" },
+          { re: /\bgetdate\s*\(/gi, name: 'GETDATE', tip: 'DuckDB 用 now() / current_timestamp' },
+          { re: /\bdateadd\s*\(/gi, name: 'DATEADD', tip: "DuckDB 用 ts + INTERVAL '1' DAY 等" },
+          { re: /\bdatediff\s*\(/gi, name: 'DATEDIFF', tip: "DuckDB 用 date_diff('day', a, b)" },
+          { re: /\bcharindex\s*\(/gi, name: 'CHARINDEX', tip: 'DuckDB 用 strpos(haystack, needle)' },
+          { re: /\bconvert\s*\(/gi, name: 'CONVERT', tip: 'DuckDB 用 CAST(x AS type)，注意参数顺序相反' },
+          { re: /\brownum\b/gi, name: 'ROWNUM', tip: 'DuckDB 用 row_number() OVER (...) 或 LIMIT' },
+          { re: /\btop\s+\d+\b/gi, name: 'TOP n', tip: 'DuckDB 用 LIMIT n' },
+          { re: /\blimit\s+\d+\s*,\s*\d+/gi, name: 'LIMIT x, y（MySQL 分页）', tip: 'DuckDB 用 LIMIT y OFFSET x' },
+        ];
+        const dialectHintsFor = (sql) => {
+          const out = [];
+          const lines = (sql || '').split('\n');
+          for (const p of DIALECT_PATTERNS) {
+            p.re.lastIndex = 0;
+            let m;
+            while ((m = p.re.exec(sql || '')) !== null) {
+              const lineNo = sql.slice(0, m.index).split('\n').length;
+              out.push({ line: lineNo, snippet: (lines[lineNo - 1] || '').trim().slice(0, 50), name: p.name, tip: p.tip });
+              if (out.length > 20) break;
+            }
+          }
+          return out;
+        };
+        const collectDialectHints = () => {
+          const out = [];
+          tfForm.value.models.forEach((st, i) => {
+            for (const h of dialectHintsFor(st.sql_text)) {
+              out.push(`  模型 ${st.model_key || i + 1} 第 ${h.line} 行: ${h.name} → ${h.tip}`);
+            }
+          });
+          return out;
+        };
+
+        // --- SQL 大编辑器抽屉（右侧滑出，编辑单个步骤） ---
+        const tfDrawerIdx = ref(null);
+        let tfDrawerCm = null;
+        const openTfDrawer = (i) => {
+          tfDrawerIdx.value = i;
+          nextTick(() => {
+            const el = document.querySelector('textarea[data-tf-drawer]');
+            if (!el || el.codeMirror) return;
+            const cm = CodeMirror.fromTextArea(el, {
+              mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
+              tabSize: 2, indentWithTabs: false, lineWrapping: false,
+              hint: tfSqlHint,
+              extraKeys: {
+                'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+                'Cmd-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+              },
+            });
+            cm.setSize('100%', 'calc(100vh - 220px)');
+            cm.setValue(tfForm.value.models[i].sql_text || '');
+            cm.on('change', () => {
+              const idx = tfDrawerIdx.value;
+              if (idx !== null && tfForm.value.models[idx]) tfForm.value.models[idx].sql_text = cm.getValue();
+            });
+            el.codeMirror = cm;
+            tfDrawerCm = cm;
+            cm.focus();
+          });
+        };
+        const closeTfDrawer = () => {
+          const idx = tfDrawerIdx.value;
+          if (tfDrawerCm) {
+            const val = tfDrawerCm.getValue();
+            if (idx !== null && tfForm.value.models[idx]) tfForm.value.models[idx].sql_text = val;
+            // 同步小编辑器内容
+            const el = idx !== null ? document.querySelector(`textarea[data-tf-model="${idx}"]`) : null;
+            if (el && el.codeMirror && el.codeMirror.getValue() !== val) el.codeMirror.setValue(val);
+            const drawerEl = document.querySelector('textarea[data-tf-drawer]');
+            if (drawerEl) { tfDrawerCm.toTextArea(); drawerEl.codeMirror = null; }
+            tfDrawerCm = null;
+          }
+          tfDrawerIdx.value = null;
+        };
+
+        const loadTransformTasks = async () => {
+          const res = await fetch('/api/transform/tasks');
+          tfTasks.value = await res.json();
+        };
+
+        const openTfEditor = async (task) => {
+          await loadConnections();
+          const blank = () => ({
+            name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '',
+            sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
+                        filter_sql: '', columnsText: '', decodeText: '', description: '',
+                        _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
+                        _open: true, _colsOpen: false, filterMode: 'simple', conditions: [], descRows: [] }],
+            models: [{ model_key: 'model1', name: '', description: '', sql_text: '',
+                       datasource_id: null, schema_name: '', table_name: '', write_mode: 'OVERWRITE',
+                       keyText: '', allow_empty: false, with_audit: true, _uid: nextTfUid(), _open: true }],
+          });
+          if (task) {
+            const res = await fetch(`/api/transform/tasks/${task.id}`);
+            const d = await res.json();
+            const f = blank();
+            tfEditId.value = task.id;
+            f.name = d.name; f.description = d.description || '';
+            f.enabled = d.enabled !== false;
+            f.resources = { ...defaultTfResources(), ...(d.resources || {}) };
+            f.sources = (d.sources || []).map(s => ({
+              alias: s.alias, datasource_id: s.datasource_id, source_ref: s.source_ref,
+              is_query: !!s.is_query, read_mode: s.read_mode, filter_sql: s.filter_sql || '',
+              columnsText: (s.columns || []).join(', '), decodeText: (s.decode_columns || []).join(', '),
+              description: s.description || '',
+              _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
+              _open: false, _colsOpen: false,
+              filterMode: (s.filter_sql || '').trim() ? 'advanced' : 'simple',
+              conditions: [],
+              descRows: Object.entries(s.column_descriptions || {}).map(([col, text]) => ({ col, text })),
+            }));
+            f.models = (d.models || []).map((m, idx) => ({
+              model_key: m.model_key, name: m.name || '', description: m.description || '',
+              sql_text: m.sql_text, datasource_id: m.datasource_id, schema_name: m.schema_name || '',
+              table_name: m.table_name, write_mode: m.write_mode,
+              keyText: (m.key_columns || []).join(', '),
+              allow_empty: !!m.allow_empty, with_audit: m.with_audit !== false,
+              _uid: nextTfUid(), _open: idx === 0,
+            }));
+            tfForm.value = f;
+            tfForm.value.sources.forEach(s => { onTfSourceConnChange(s); if (!s.is_query && s.source_ref) loadTfColumns(s); });
+          } else {
+            tfEditId.value = null;
+            tfForm.value = blank();
+            tfForm.value.sources.forEach(s => onTfSourceConnChange(s));
+          }
+          tfEditorMsg.value = null;
+          tfVisible.value = true;
+          initTfCm();
+        };
+
+        const closeTfEditor = () => { closeTfDrawer(); destroyTfCm(); tfVisible.value = false; };
+
+        const addTfSource = () => {
+          tfForm.value.sources.push({ alias: '', datasource_id: null, source_ref: '', is_query: false,
+            read_mode: 'materialize', filter_sql: '', columnsText: '', decodeText: '', description: '',
+            _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
+            _open: true, _colsOpen: false, filterMode: 'simple', conditions: [], descRows: [] });
+        };
+        const removeTfSource = (i) => {
+          if (!confirm('确认删除该输入源？')) return;
+          tfForm.value.sources.splice(i, 1);
+        };
+
+        const onTfSourceConnChange = async (s) => {
+          if (!s.datasource_id) { s._tables = []; return; }
+          try {
+            const res = await fetch(`/api/connections/${s.datasource_id}/tables`);
+            s._tables = res.ok ? await res.json() : [];
+          } catch (e) { s._tables = []; }
+        };
+
+        // --- 数据模型 CRUD ---
+        const addTfModel = () => {
+          const n = tfForm.value.models.length + 1;
+          tfForm.value.models.push({ model_key: `model${n}`, name: '', description: '', sql_text: '',
+            datasource_id: tfForm.value.models.length ? tfForm.value.models[tfForm.value.models.length - 1].datasource_id : null,
+            schema_name: '', table_name: '', write_mode: 'OVERWRITE', keyText: '',
+            allow_empty: false, with_audit: true, _uid: nextTfUid(), _open: true });
+          refreshTfCm();
+        };
+        const removeTfModel = (i) => {
+          if (!confirm('确认删除该模型？')) return;
+          tfForm.value.models.splice(i, 1);
+          refreshTfCm();
+        };
+        const moveTfModel = (i, d) => {
+          const arr = tfForm.value.models;
+          const j = i + d;
+          if (j < 0 || j >= arr.length) return;
+          [arr[i], arr[j]] = [arr[j], arr[i]];
+          refreshTfCm();
+        };
+        const tfModeBtn = (m, mode) => m.write_mode === mode
+          ? 'px-2 py-1.5 text-xs rounded-lg bg-indigo-600 text-white font-medium'
+          : 'px-2 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800';
+
+        // --- SQL 格式化（sql-formatter，DuckDB 语法按 postgresql 方言最接近） ---
+        const formatSqlText = (sql) => {
+          if (!sql || !sql.trim()) return sql;
+          try {
+            return sqlFormatter.format(sql, { language: 'postgresql', tabWidth: 2, keywordCase: 'upper' });
+          } catch (e) {
+            tfEditorMsg.value = { type: 'error', text: 'SQL 格式化失败（语法可能不完整）: ' + e.message };
+            return sql;
+          }
+        };
+        const formatTfModel = (i) => {
+          const m = tfForm.value.models[i];
+          if (!m) return;
+          tfEditorMsg.value = null;
+          const formatted = formatSqlText(m.sql_text);
+          m.sql_text = formatted;
+          if (tfDrawerIdx.value === i && tfDrawerCm && tfDrawerCm.getValue() !== formatted) {
+            tfDrawerCm.setValue(formatted);
+          }
+          const el = document.querySelector(`textarea[data-tf-model="${i}"]`);
+          if (el && el.codeMirror && el.codeMirror.getValue() !== formatted) el.codeMirror.setValue(formatted);
+        };
+        const formatTfSource = (i) => {
+          const s = tfForm.value.sources[i];
+          if (!s) return;
+          tfEditorMsg.value = null;
+          s.source_ref = formatSqlText(s.source_ref);
+        };
+
+        // --- 输入源：字段选择器（可视勾选，懒加载列元数据） ---
+        const loadTfColumns = async (s) => {
+          if (!s.datasource_id || !s.source_ref || s.is_query) { s._cols = null; return; }
+          try {
+            const res = await fetch(`/api/connections/${s.datasource_id}/columns?verbose=1&table=${encodeURIComponent(s.source_ref.trim())}`);
+            s._cols = res.ok ? await res.json() : null;
+          } catch (e) { s._cols = null; }
+          if (s._cols && !s._cols.length) s._cols = null;
+          if (s._cols) s._colsOpen = true;
+        };
+        const tfSelectedCols = (s) => (s.columnsText || '').split(',').map(x => x.trim()).filter(Boolean);
+        const tfSelectedCount = (s) => tfSelectedCols(s).length;
+        const isTfColChecked = (s, c) => !s.columnsText.trim() || tfSelectedCols(s).includes(c);
+        const toggleTfCol = (s, c) => {
+          let sel = tfSelectedCols(s);
+          if (!s.columnsText.trim()) sel = (s._cols || []).map(x => x.name);  // 从「全部字段」反选：物化为全量后排除
+          const idx = sel.indexOf(c);
+          if (idx >= 0) sel.splice(idx, 1); else sel.push(c);
+          s.columnsText = sel.join(', ');
+        };
+        const setTfAllCols = (s) => { s.columnsText = ''; };
+        const selectTfMatchedCols = (s) => {
+          let sel = tfSelectedCols(s);
+          if (!s.columnsText.trim()) sel = (s._cols || []).map(x => x.name);
+          for (const c of tfColMatches(s)) if (!sel.includes(c.name)) sel.push(c.name);
+          s.columnsText = sel.join(', ');
+        };
+        const tfColMatches = (s) => {
+          const q = (s._colFilter || '').trim().toLowerCase();
+          if (!s._cols) return [];
+          return q ? s._cols.filter(c => c.name.toLowerCase().includes(q)).slice(0, 60) : s._cols;
+        };
+
+        // --- 输入源：字段说明（人工业务含义 → sources.yml） ---
+        const addTfDescRow = (s) => s.descRows.push({ col: '', text: '' });
+        const tfDescCount = (s) => (s.descRows || []).filter(d => d.col.trim() && d.text.trim()).length;
+
+        // --- 输入源：过滤条件构建器（简单模式拼接 WHERE 条件） ---
+        const TF_OPS = ['=', '<>', '>', '>=', '<', '<=', 'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL'];
+        const tfOpNeedsValue = (op) => !['IS NULL', 'IS NOT NULL'].includes(op);
+        const tfLit = (v) => {
+          const t = (v ?? '').trim();
+          if (t === '') return "''";
+          if (/^-?\d+(\.\d+)?$/.test(t)) return t;
+          return "'" + t.replace(/'/g, "''") + "'";
+        };
+        const genTfFilter = (conds) => {
+          const parts = [];
+          for (const cd of (conds || [])) {
+            const col = (cd.col || '').trim();
+            if (!col) continue;
+            let expr;
+            if (cd.op === 'IS NULL' || cd.op === 'IS NOT NULL') {
+              expr = `${col} ${cd.op}`;
+            } else if (cd.op === 'IN' || cd.op === 'NOT IN') {
+              const vals = (cd.value || '').split(',').map(x => x.trim()).filter(x => x !== '');
+              if (!vals.length) continue;
+              expr = `${col} ${cd.op} (${vals.map(tfLit).join(', ')})`;
+            } else {
+              if (cd.value === undefined || cd.value === '') continue;
+              expr = `${col} ${cd.op} ${tfLit(cd.value)}`;
+            }
+            parts.push({ joiner: cd.joiner || 'AND', expr });
+          }
+          return parts.reduce((acc, p, i) => acc + (i === 0 ? p.expr : ` ${p.joiner} ${p.expr}`), '');
+        };
+        const tfFilterSummary = (s) => {
+          if (s.is_query) return '';
+          if (s.filterMode === 'simple') return genTfFilter(s.conditions) ? '过滤 ' + s.conditions.filter(c => c.col).length + ' 条件' : '';
+          return (s.filter_sql || '').trim() ? '自定义过滤' : '';
+        };
+        const switchTfFilterMode = (s, mode) => {
+          if (s.filterMode === mode) return;
+          if (mode === 'simple') {
+            const cur = (s.filter_sql || '').trim();
+            const gen = genTfFilter(s.conditions);
+            if (cur && cur !== gen) {
+              if (!confirm('切换到简单模式将清空手写的过滤条件（用点选方式重新构建），确定？')) return;
+              s.filter_sql = '';
+              s.conditions = [];
+            }
+          } else {
+            s.filter_sql = genTfFilter(s.conditions);   // 简单 -> 高级：把构建结果带过去继续手改
+          }
+          s.filterMode = mode;
+        };
+
+        // --- 保存 / 校验 / 预览 ---
+        const buildTfPayload = () => {
+          const f = tfForm.value;
+          return {
+            name: f.name, description: f.description || '', enabled: !!f.enabled,
+            change_note: f.change_note || '',
+            resources: {
+              threads: f.resources.threads, memory_limit: f.resources.memory_limit,
+              timeout_seconds: f.resources.timeout_seconds, max_temp_directory_size: f.resources.max_temp_directory_size,
+            },
+            sources: f.sources.map(s => ({
+              alias: s.alias, datasource_id: s.datasource_id,
+              source_ref: s.source_ref, is_query: !!s.is_query, read_mode: s.read_mode,
+              columns: splitList(s.columnsText),
+              filter_sql: s.filterMode === 'simple' ? genTfFilter(s.conditions) : (s.filter_sql || ''),
+              decode_columns: splitList(s.decodeText),
+              column_descriptions: Object.fromEntries(
+                (s.descRows || []).filter(d => d.col.trim() && d.text.trim()).map(d => [d.col.trim(), d.text])),
+              description: s.description || '',
+            })),
+            models: f.models.map((m, i) => ({
+              seq: i + 1, model_key: m.model_key, name: m.name || '', description: m.description || '',
+              sql_text: m.sql_text,
+              datasource_id: m.datasource_id, schema_name: m.schema_name || '',
+              table_name: m.table_name, write_mode: m.write_mode,
+              key_columns: splitList(m.keyText), allow_empty: !!m.allow_empty, with_audit: !!m.with_audit,
+            })),
+          };
+        };
+
+        const validateTfForm = async () => {
+          tfSaving.value = true; tfEditorMsg.value = null;
+          try {
+            const res = await fetch(`/api/transform/tasks/${tfEditId.value || 0}/validate`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildTfPayload()),
+            });
+            const d = await res.json();
+            const hints = collectDialectHints();
+            const hintBlock = hints.length
+              ? `\n⚠ 方言提示（非阻断，MySQL/SQL Server → DuckDB）:\n${hints.join('\n')}` : '';
+            if (res.ok) {
+              const lines = (d.models || []).map(m => `  ${m.model_key}: ${m.columns.map(c => c.name + ' ' + c.type).join(', ')}`);
+              tfEditorMsg.value = {
+                type: hints.length ? 'warn' : 'ok',
+                text: `✅ ${d.message} · 模型输出列:\n${lines.join('\n')}${hintBlock}`,
+              };
+            } else {
+              tfEditorMsg.value = {
+                type: 'error',
+                text: (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail, null, 2)) + hintBlock,
+              };
+            }
+          } finally { tfSaving.value = false; }
+        };
+
+        const previewTfForm = async () => {
+          tfSaving.value = true; tfEditorMsg.value = null;
+          try {
+            const res = await fetch(`/api/transform/tasks/${tfEditId.value || 0}/preview`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ config: buildTfPayload(), model_key: tfPreviewModelKey.value, limit: 50 }),
+            });
+            const d = await res.json();
+            if (!res.ok) {
+              tfEditorMsg.value = { type: 'error', text: '预览失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail, null, 2)) };
+              return;
+            }
+            tfPreview.value = d;
+            tfPreviewVisible.value = true;
+          } finally { tfSaving.value = false; }
+        };
+
+        const saveTfTask = async () => {
+          tfSaving.value = true; tfEditorMsg.value = null;
+          try {
+            const isEdit = !!tfEditId.value;
+            const res = await fetch(isEdit ? `/api/transform/tasks/${tfEditId.value}` : '/api/transform/tasks', {
+              method: isEdit ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildTfPayload()),
+            });
+            const d = await res.json();
+            if (!res.ok) {
+              tfEditorMsg.value = { type: 'error', text: '保存失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail, null, 2)) };
+              return;
+            }
+            closeTfEditor();
+            await loadTransformTasks();
+          } finally { tfSaving.value = false; }
+        };
+
+        const tfPreviewTask = async (t) => {
+          tfBusyId.value = t.id;
+          try {
+            const res = await fetch(`/api/transform/tasks/${t.id}/preview`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ limit: 50 }),
+            });
+            const d = await res.json();
+            if (!res.ok) { alert('预览失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail))); return; }
+            tfPreview.value = d;
+            tfPreviewVisible.value = true;
+          } finally { tfBusyId.value = null; }
+        };
+
+        const sleep = (ms) => new Promise(r => setTimeout(r, ms));
+        const tfRunTask = async (t) => {
+          const tgt = t.target ? `${t.target.schema_name || '默认schema'}.${t.target.table_name}` : '';
+          if (!confirm(`确认运行转换任务「${t.name}」？\n结果将以 ${t.target?.write_mode} 策略发布到 ${tgt}`)) return;
+          tfBusyId.value = t.id;
+          try {
+            const res = await fetch(`/api/transform/tasks/${t.id}/run`, { method: 'POST' });
+            if (!res.ok) { alert('触发失败: ' + await errText(res)); return; }
+            // 轮询至运行结束（最长 2 小时）
+            for (let i = 0; i < 1440; i++) {
+              await sleep(5000);
+              await loadTransformTasks();
+              const cur = tfTasks.value.find(x => x.id === t.id);
+              if (cur?.last_run && cur.last_run.status !== 'RUNNING') break;
+            }
+            await loadTransformTasks();
+          } finally { tfBusyId.value = null; }
+        };
+
+        const toggleTfHistory = async (t) => {
+          if (tfHistoryId.value === t.id) { tfHistoryId.value = null; return; }
+          tfHistoryId.value = t.id;
+          tfHistoryTab.value = 'runs';
+          await loadTfRuns(t.id);
+        };
+
+        const loadTfRuns = async (taskId) => {
+          const res = await fetch(`/api/transform/tasks/${taskId}/runs`);
+          const data = await res.json();
+          tfRuns.value = data.map(r => ({ ...r, expanded: false, detail: null }));
+        };
+
+        const toggleTfRunDetail = async (r) => {
+          if (r.expanded) { r.expanded = false; return; }
+          if (!r.detail) {
+            const res = await fetch(`/api/transform/runs/${r.id}`);
+            r.detail = await res.json();
+          }
+          r.expanded = true;
+        };
+
+        const cancelTfRun = async (r) => {
+          if (!confirm(`确认取消运行 #${r.id}？`)) return;
+          const res = await fetch(`/api/transform/runs/${r.id}/cancel`, { method: 'POST' });
+          if (!res.ok) { alert('取消失败: ' + await errText(res)); return; }
+          await loadTfRuns(tfHistoryId.value);
+        };
+
+        const deleteTfRun = async (r) => {
+          if (!confirm(`确认删除运行记录 #${r.id}？`)) return;
+          const res = await fetch(`/api/transform/runs/${r.id}`, { method: 'DELETE' });
+          if (!res.ok) { alert('删除失败: ' + await errText(res)); return; }
+          await loadTfRuns(tfHistoryId.value);
+        };
+
+        const clearTfRuns = async (t) => {
+          if (!confirm(`确认清空任务「${t.name}」的全部运行记录？`)) return;
+          const res = await fetch(`/api/transform/tasks/${t.id}/runs`, { method: 'DELETE' });
+          if (!res.ok) { alert('清空失败: ' + await errText(res)); return; }
+          await loadTfRuns(t.id);
+        };
+
+        const deleteTfTask = async (t) => {
+          if (!confirm(`确认删除转换任务「${t.name}」？\n将连同运行历史一并删除（目标表数据不受影响）`)) return;
+          const res = await fetch(`/api/transform/tasks/${t.id}`, { method: 'DELETE' });
+          if (!res.ok) { alert('删除失败: ' + await errText(res)); return; }
+          tfHistoryId.value = null;
+          await loadTransformTasks();
+        };
+
+        // --- 版本历史（本地快照，每次保存自动留存，可回滚） ---
+        const tfHistoryTab = ref('runs');
+        const tfVersions = ref([]);
+        const loadTfVersions = async (taskId) => {
+          const res = await fetch(`/api/transform/tasks/${taskId}/versions`);
+          const data = await res.json();
+          tfVersions.value = (Array.isArray(data) ? data : []).map(v => ({ ...v, expanded: false, detail: null }));
+        };
+        const toggleTfVersionDetail = async (v) => {
+          if (v.expanded) { v.expanded = false; return; }
+          if (!v.detail) {
+            const res = await fetch(`/api/transform/tasks/${tfHistoryId.value}/versions/${v.version}`);
+            v.detail = await res.json();
+          }
+          v.expanded = true;
+        };
+        const restoreTfVersion = async (t, v) => {
+          if (!confirm(`确认回滚到版本 v${v.version}？\n当前配置会先自动存为新版本，历史不丢失`)) return;
+          const res = await fetch(`/api/transform/tasks/${t.id}/versions/${v.version}/restore`, { method: 'POST' });
+          if (!res.ok) { alert('回滚失败: ' + await errText(res)); return; }
+          await loadTfVersions(t.id);
+          await loadTransformTasks();
+        };
+
+        // --- Git 同步（SQL 资产导出到 Gitea，手动触发） ---
+        const tfGitVisible = ref(false);
+        const tfGitTask = ref(null);
+        const tfGitMsg = ref('');
+        const tfGitBusy = ref(false);
+        const gitSyncTask = async (t) => {
+          tfGitTask.value = t;
+          tfGitMsg.value = `transform: ${t.name}`;
+          // 预填最近一次「变更说明」，提交信息可再编辑
+          try {
+            const res = await fetch(`/api/transform/tasks/${t.id}/versions?limit=1`);
+            const vers = await res.json();
+            const note = (Array.isArray(vers) && vers[0] && (vers[0].change_note || vers[0].summary)) || '';
+            if (note && note !== '初始版本') tfGitMsg.value = `transform: ${t.name} — ${note}`;
+          } catch (e) { /* 预填失败不阻断 */ }
+          tfGitVisible.value = true;
+        };
+        const tfGitSubmit = async () => {
+          if (!tfGitTask.value) return;
+          tfGitBusy.value = true;
+          try {
+            const res = await fetch(`/api/transform/tasks/${tfGitTask.value.id}/git-sync`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ message: tfGitMsg.value }),
+            });
+            const d = await res.json();
+            if (!res.ok) {
+              alert('同步失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            tfGitVisible.value = false;
+            alert(`✅ 已推送到 Git\ncommit: ${(d.commit || '').slice(0, 8)}\n${d.note}\n文件: ${(d.files || []).join(', ')}`);
+          } catch (e) { alert('同步失败: ' + e.message); }
+          finally { tfGitBusy.value = false; }
+        };
+
+        // --- 系统管理二级菜单 ---
+        const sysSection = ref('backup');
+        const setSysSection = (s) => {
+          sysSection.value = s;
+          if (s === 'git') loadGitConfig();
+        };
+
+        // --- Git 同步设置（系统管理页，写入 .env） ---
+        const gitForm = ref({ repo_url: '', username: '', token: '', branch: 'main', token_set: false,
+                              auth_mode: 'token', ssh_public_key: '' });
+        const gitSaving = ref(false);
+        const gitMsg = ref('');
+        const loadGitConfig = async () => {
+          const res = await fetch('/api/transform/git/config');
+          const d = await res.json();
+          gitForm.value = { repo_url: d.repo_url || '', username: d.username || '', token: '', branch: d.branch || 'main',
+                            token_set: !!d.token_set, auth_mode: d.auth_mode || 'token',
+                            ssh_public_key: d.ssh_public_key || '' };
+          gitMsg.value = '';
+        };
+        const copyGitSshKey = async () => {
+          const key = gitForm.value.ssh_public_key;
+          if (!key) return;
+          try {
+            await navigator.clipboard.writeText(key);
+            gitMsg.value = '✅ 公钥已复制到剪贴板';
+          } catch (e) {
+            // 剪贴板不可用时选中文本方便手动复制
+            const ta = [...document.querySelectorAll('textarea')].find(t => (t.value || '').startsWith('ssh-'));
+            if (ta) { ta.focus(); ta.select(); }
+          }
+        };
+        const saveGitConfig = async () => {
+          gitSaving.value = true;
+          try {
+            const res = await fetch('/api/transform/git/config', {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(gitForm.value),
+            });
+            const d = await res.json();
+            gitMsg.value = res.ok ? '✅ ' + d.message
+              : '❌ ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
+            if (res.ok) await loadGitConfig();
+          } finally { gitSaving.value = false; }
+        };
+
+        const tfStatusText = (s) => ({
+          SUCCESS: '成功', RUNNING: '运行中', FAILED: '失败', CANCELLED: '已取消', TIMEOUT: '超时', IDLE: '待运行'
+        }[s] || s);
+
+        const writeModeBadge = (m) => ({
+          APPEND: 'bg-amber-50 dark:bg-amber-950/60 text-amber-700 dark:text-amber-300',
+          OVERWRITE: 'bg-indigo-50 dark:bg-indigo-950/60 text-indigo-700 dark:text-indigo-300',
+          UPSERT: 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-700 dark:text-emerald-300',
+        }[m] || 'bg-slate-100 dark:bg-slate-800 text-slate-500');
+
         const getConnName = (id) => connections.value.find(c => c.id === id)?.name || `#${id}`;
 
         const statusBadge = (s) => ({
@@ -2774,6 +4400,12 @@
           curlVisible.value = true;
           curlCopied.value = await copyText(curlCommand.value);
         };
+        const copyTfCurl = async (t) => {
+          const origin = window.location.origin;
+          curlCommand.value = `curl -f -sS -X POST "${origin}/api/transform/tasks/${t.id}/run?wait=true&pretty=true"`;
+          curlVisible.value = true;
+          curlCopied.value = await copyText(curlCommand.value);
+        };
         const retryCopyCurl = async () => {
           curlCopied.value = await copyText(curlCommand.value);
         };
@@ -2851,15 +4483,31 @@
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
-          dashboard, loadDashboard, fmtRows, fmtDur, barPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
+          dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           trendBar, trendPeak, dailyAxis,
-          backupSources, backupTargets, backupTasks, backupSecrets,
+          backupSources, backupTargets, backupTasks, backupTransform, backupSecrets,
           restoreFile, restoreSummary, restoreResult, restoring,
           doExport, onRestoreFile, doRestore,
           getConnName, gotoConn, statusBadge, statusText, openTask,
           triggerOneTable, copyTableCurl,
-          toggleTable, testConnection, triggerSync, copyCurl,
-          openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn
+          toggleTable, testConnection, triggerSync, copyCurl, copyTfCurl,
+          openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn,
+          tfTasks, tfVisible, tfEditId, tfSaving, tfEditorMsg, tfBusyId, tfHistoryId, tfRuns,
+          tfPreview, tfPreviewVisible, tfForm, tfTargetConns,
+          tfDrawerIdx, openTfDrawer, closeTfDrawer,
+          loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange,
+          addTfModel, removeTfModel, moveTfModel, tfModeBtn, removeTfSource,
+          addTfDescRow, tfDescCount, tfFilterSummary, tfPreviewModelKey,
+          formatTfModel, formatTfSource,
+          TF_OPS, loadTfColumns, tfSelectedCount, isTfColChecked, toggleTfCol,
+          setTfAllCols, selectTfMatchedCols, tfColMatches, tfOpNeedsValue, genTfFilter, switchTfFilterMode,
+          validateTfForm, previewTfForm, saveTfTask, tfPreviewTask, tfRunTask,
+          toggleTfHistory, loadTfRuns, toggleTfRunDetail, cancelTfRun, deleteTfRun, clearTfRuns,
+          deleteTfTask, tfStatusText, writeModeBadge,
+          tfHistoryTab, tfVersions, loadTfVersions, toggleTfVersionDetail, restoreTfVersion,
+          sysSection, setSysSection,
+          gitSyncTask, gitForm, gitSaving, gitMsg, loadGitConfig, saveGitConfig,
+          tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey
         };
       }
     }).mount('#app');

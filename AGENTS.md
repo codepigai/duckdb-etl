@@ -1,6 +1,6 @@
 # AGENTS.md — 项目开发备忘（续接上下文用）
 
-> 供 AI 会话 / 开发者快速恢复上下文。最近一次状态快照：2026-11-30，commit `001d052`。
+> 供 AI 会话 / 开发者快速恢复上下文。最近一次状态快照：2026-12-04（DuckDB SQL Transform 全量落地：多模型建模 / 编排界面 / Git 管理 / 看板集成，详见 git log）。
 > 新会话续接开发时：先读本文件 → `git log --oneline` 看演进 → `docker ps` 确认服务在跑。
 
 ## 1. 项目简介
@@ -23,8 +23,13 @@
 |---|---|
 | `backend/main.py` | FastAPI 全部接口 + PrettyJSON 中间件 |
 | `backend/engine.py` | 核心同步引擎 `run_task()` |
+| `backend/transform_engine.py` | **转换引擎**（DuckDB SQL Transform：输入注册/步骤执行/结果校验/事务发布/深度校验） |
+| `backend/transform_api.py` | 转换任务 REST API（`/api/transform/*`，APIRouter） |
+| `backend/transform_git.py` | 转换任务 SQL 资产 Git 导出（dulwich，对接内网 Gitea） |
 | `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
-| `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 弹窗表单） |
+| `backend/mssql_ddl.py` | SQL Server DDL/DML 直连（pymssql） |
+| `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 转换任务 / 弹窗表单） |
+| `backend/static/vendor/` | 本地化前端依赖（Vue / Tailwind / **CodeMirror 5** SQL 编辑器） |
 | `.env` | 连接凭据（gitignore，由 API 创建连接时自动回写；**root 所有**） |
 | `extensions/` | 预编译 DuckDB 扩展（避免容器重建重复下载） |
 
@@ -79,6 +84,17 @@
 - `task_tables`：表配置（src/dst_table、mode、pk_cols JSON、cursor_col、lookback_minutes、columns JSON、description、enabled）
 - `task_runs` / `task_run_details`：运行批次与单表明细（含日志、水位线、行数、耗时、错误）
 - `admin_user` / `auth_sessions`：登录认证（唯一管理员 PBKDF2 哈希、会话令牌哈希），见 API 一览"登录认证"
+- **转换任务（DuckDB SQL Transform）**：
+  `transform_tasks`（name、description、resources JSON、enabled、last_status）、
+  `transform_sources`（alias、datasource_id、source_ref 表/查询、is_query、read_mode scan|materialize、
+  columns/decode_columns JSON、**column_descriptions JSON 人工字段说明**、filter_sql）、
+  `transform_models`（**多模型**：seq、model_key 下游引用名、name/description、sql_text 多语句末句 SELECT 为输出、
+  每模型独立输出 datasource_id/schema/table、write_mode APPEND|OVERWRITE|UPSERT、key_columns、
+  allow_empty、with_audit）、
+  `transform_runs`（config_snapshot 配置快照、status、publication_state COMMITTED|ABORTED|COMMIT_UNKNOWN、
+  rows_written、logs）、`transform_step_runs`（按模型记录状态/行数/耗时/错误）、
+  `transform_task_versions`（version、summary、change_note 业务变更说明、snapshot）
+  （旧 `transform_steps`/`transform_targets` 保留兼容，启动时一次性迁移到 transform_models）
 
 ## 7. API 一览
 
@@ -98,6 +114,22 @@ POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/
 （冷却秒数可用环境变量 `TRIGGER_RATE_LIMIT_SECONDS` 调整，默认 600）；上次运行**失败**允许立即重试；
 `?force=true` 绕过冷却（Web 手动触发默认携带；调度平台 curl 模板**不带**，保持严格限流）。限流状态存内存，进程重启清零
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
+**转换任务（DuckDB SQL Transform，`/api/transform/*`）**：GET/POST `/tasks`（列表/创建，整体保存 sources+**models**，
+含 change_note 业务变更说明）、GET/PUT/DELETE `/tasks/{id}`、POST `/tasks/{id}/validate`（**深度校验**：结构+SQL 安全+
+空数据预执行——输入注册为 LIMIT 0 空视图真实跑全部模型，语法/列/函数/类型错误在校验阶段全部暴露，返回各模型输出列清单；
+不拉源数据、不碰目标库）、
+POST `/tasks/{id}/preview`（只读预览 LIMIT 样例，**model_key 指定模型**（缺省最后一个，上游模型计算但不发布），
+独立小资源会话不挂载目标库；body 可带未保存 config）、
+POST `/tasks/{id}/run?wait=&force=&trigger=`（触发运行，限流/并发/目标表互斥与同步一致，429+force 逃生口）、
+GET `/tasks/{id}/runs`、GET `/runs/{run_id}`（含 config_snapshot 与逐步骤）、GET `/runs/{run_id}/logs`、
+POST `/runs/{run_id}/cancel`（超时同理由看门狗 interrupt）、DELETE `/runs/{run_id}`、DELETE `/tasks/{id}/runs`
+**转换任务版本/Git（`/api/transform/*`）**：GET `/tasks/{id}/versions`、GET `/tasks/{id}/versions/{v}`（快照+模型 SQL）、
+POST `/tasks/{id}/versions/{v}/restore`（回滚为新版本，历史不丢失）；GET/PUT `/git/config`（GIT_REPO_URL/GIT_TOKEN/
+GIT_USERNAME/GIT_BRANCH 写 .env，令牌留空保持）、POST `/tasks/{id}/git-sync`、POST `/git/sync-all`（手动触发：
+导出 transforms/task_xxx/{task.json,sources.yml,models/*.sql} → commit → push，提交信息可编辑且预填变更说明，
+失败不覆盖已保存配置）；认证支持**两种**：https+令牌（GIT_TOKEN）或 **SSH 密钥**（仓库地址 ssh:// 或 git@ 时
+自动启用，私钥在 `data/git-ssh/id_ed25519`，公钥经 GET `/git/config` 的 ssh_public_key 展示于系统管理页，
+需注册到 Gitea「设置 → SSH 密钥」；容器需 openssh-client，Dockerfile 已含）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
@@ -140,6 +172,29 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   **处理量趋势**（近 30 天每日 / 近 12 月每月柱状图，黄色柱=含失败批次，悬停看明细）、
   耗时 TOP5 批次表格、资产概览（源库/目标库/任务/表 + 类型与表模式分布条）；
   纯 CSS 可视化无图表依赖，数据来自 GET /api/dashboard/overview（支持 ?date= 查历史日）
+- **转换任务（DuckDB SQL Transform，2026-12 新增）**：**多模型建模（dbt models 式）**——一个任务多个模型按序执行，
+  每模型写一张表，下游模型 SQL 可 `FROM 上游模型ID` 引用其结果（内存复用，不重复读库）；
+  多源输入注册（每源一 ATTACH 别名 cdb{id}，表/查询两种模式，scan 远程视图 / materialize 本地物化，
+  mysql/pg 查询模式自动设 search_path 支持未限定表名）→ 模型 SQL 多语句执行（duckdb.extract_statements
+  引擎级切分，最后一句 SELECT 为模型输出；语句白名单 + 危险函数黑名单 + enable_external_access=false
+  纵深防御）→ 结果校验（复杂类型/重复列名/UPSERT 空键重复键/空结果保护）→ staging 暂存 → 目标库事务发布
+  （APPEND / OVERWRITE DELETE+INSERT / UPSERT 键级 Upsert 保留 createtime，COMMIT_UNKNOWN 可识别，
+  staging 留存供核对）；运行冻结 config_snapshot、按模型记录耗时、超时看门狗与取消（con.interrupt）、
+  资源预算（threads/memory_limit/temp_directory/max_temp_directory_size）、触发限流+目标表互斥锁；
+  **mssql 源 GBK 列在输入注册处解码**（mojibake_blob_expr 还原字节 + Python UDF gbk_decode，
+  字节语义与同步引擎服务端 TRY_CONVERT 等价已实测；坏字节行优雅 NULL），解码列自动识别
+  （表模式 INFORMATION_SCHEMA / 查询模式 DESCRIBE 启发式，可 decode_columns 手动指定）
+- **转换任务 Web 编排界面（2026-12 重构）**：任务=建模项目，编辑弹窗分「基本信息 / 数据输入 / 数据模型」三区，
+  输入与模型均为**折叠卡片**（收起态摘要：别名/表/字段数/说明数/过滤徽标）；字段**折叠勾选**（默认收起，
+  全部字段态/已选 n/m、搜索、全选匹配、懒加载列元数据带类型）；过滤「简单构建器（列/运算符/值行式拼接，
+  实时 WHERE 预览）+ 高级文本」双模式（切换保护手写条件）；**字段说明**（人工填写业务含义，随 Git 导出
+  sources.yml，source.yml 式文档）；模型卡片（模型 ID/名称/业务说明/SQL/独立输出配置/写入策略/键列）；
+  SQL CodeMirror 5 编辑器（本地化 vendor，大编辑器右侧抽屉 ⛶、Ctrl+Space 自动补全含模型 ID 引用、
+  格式化、方言提示 16 组非阻断）；底部**变更说明**（记入版本历史，Git 提交信息自动预填）
+- **转换任务版本历史 + Git 管理**：每次保存自动存配置快照到 `transform_task_versions`（变更摘要 /
+  change_note 业务说明、⏪ 回滚为新版本）；「同步到 Git」模态手动推送 SQL 资产到内网 Gitea（dbt 式布局
+  transforms/task_xxx/task.json + sources.yml + models/NN_key.sql，dulwich 克隆/提交/推送，中文目录名 OK，
+  提交信息可编辑）；Git 凭据配置在系统管理页写 .env
 
 ## 9. 已知技术债 / 待办
 
@@ -162,6 +217,19 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
    （见 engine.py 的 _CP1252_INV），按码点直接拆字节会损坏 GBK1 区生僻字（如 數/庫）。
    已知取数通道缺陷实例：DrawingDB_MO_ORDER_CHECK_View_For_Rate 的 MO_text
    MO_ID 298697 尾字节在字节模式取数时丢失（末字缺 1 字节，18 万行仅此 1 行）
+9. **转换模块技术债**：① 步骤 SQL 安全 = 白名单+黑名单+禁外部访问，非完整沙箱
+   （恶意 SQL 应走独立 Worker，当前仅防误用；目标库在会话初始化时挂载，靠语句白名单
+   防绕过发布器写入）；② mssql 查询模式的解码列识别是 DESCRIBE 启发式（表达式列
+   VARCHAR 一律视为乱码列，查询里字符串字面量/表达式建议显式 CAST 成 nvarchar 或用
+   decode_columns 指定）；③ mysql/pg 源查询用 DuckDB 方言在联邦层执行（非源库方言，
+   mssql 源查询才是 T-SQL 下推），跨库同名表时 search_path 先匹配先生效；
+   ④ 转换模块 GBK 解码走 Python UDF（与同步引擎服务端解码字节等价但路径不同），
+   大行数解码有 CPU 开销（27.9 万行约 8s）；⑤ 并发锁/限流状态在内存（uvicorn 单进程），
+   进程重启清零；⑥ 转换任务无定时调度（沿用外部 Rust 平台 HTTP 触发），任务依赖/同步后触发 P1；
+   ⑦ Git 导出是**单向**（系统→Gitea），Gitea 上的修改不会回流（回流导入 P1）；提交者身份固定
+   duckdb-engine；转换任务的备份/恢复暂未纳入 `/api/backup`（版本历史在 meta.db 里随库走）。
+   （已改进：校验=深度预执行可抓语法/引用错误，错误信息按 语法/引用/类型/执行 归类并带行号，
+   见 transform_engine.classify_sql_error / precheck_transform）
 
 ## 10. 开发与验证流程
 

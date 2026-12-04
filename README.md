@@ -18,6 +18,11 @@
 - **同实例跨库取表**：mssql 源支持 `库.schema.表` 三段限定名，无需额外配置连接
 - **可靠性**：触发限流 / 并发保护（防调度风暴）、运行日志逐表记录（行数 / 耗时 / 水位线 / 错误）
 - **运行看板**：当日与累计运行统计、每日 / 每月处理量趋势图、耗时 TOP5、资产概览
+- **转换任务（DuckDB SQL Transform）**：多源输入注册（别名引用，支持表 / 查询两种模式）→ 多步骤 SQL
+  计算（共享 DuckDB 会话，支持临时表 / 视图）→ 结果校验 → 目标库事务发布（APPEND / OVERWRITE / UPSERT），
+  只读预览、超时 / 取消、逐步骤耗时与运行历史；GBK 乱码列自动解码（mssql 源）；
+  字段勾选 / 过滤构建器 / SQL 大编辑器 / 自动补全与方言提示；配置版本历史可回滚，
+  SQL 资产一键同步内网 Gitea（git 管理变更）
 - **备份恢复**：连接 / 任务 / 表配置导出 JSON（可选携带凭据），一键覆盖恢复（先校验后执行）
 - **登录认证**：Web 控制台门禁（业务 API 保持无鉴权，供调度平台调用）
 
@@ -84,6 +89,12 @@ curl -X POST "http://<host>:8111/api/tasks/1/run?wait=true&table_id=3"
 
 # CCI 索引重组子任务（仅 SQL Server 目标库）
 curl -X POST "http://<host>:8111/api/tasks/1/reorg?wait=true"
+
+# 转换任务触发（DuckDB SQL Transform，wait 阻塞返回逐步骤结果）
+curl -X POST "http://<host>:8111/api/transform/tasks/1/run?wait=true"
+
+# 转换任务只读预览（LIMIT 样例，不写目标库）
+curl -X POST "http://<host>:8111/api/transform/tasks/1/preview" -H 'Content-Type: application/json' -d '{"limit": 50}'
 ```
 
 - 不带 `table_id` = 跑全部启用表（向后兼容）；`wait=true` 阻塞返回，适合调度平台
@@ -96,9 +107,11 @@ curl -X POST "http://<host>:8111/api/tasks/1/reorg?wait=true"
 ├── backend/
 │   ├── main.py            # FastAPI 接口 + 中间件
 │   ├── engine.py          # 同步引擎（ATTACH / 抽取 / 写入 / 索引）
+│   ├── transform_engine.py # 转换引擎（SQL Transform：输入注册 / 步骤执行 / 事务发布）
+│   ├── transform_api.py   # 转换任务 REST API
 │   ├── models.py          # SQLite 元数据模型（启动自动迁移）
 │   ├── mssql_ddl.py       # SQL Server DDL 通道（索引 / 干净删表）
-│   └── static/index.html  # Web 控制台（单文件 Vue3 + Tailwind）
+│   └── static/            # Web 控制台（单文件 Vue3 + Tailwind + CodeMirror，依赖本地化）
 ├── extensions/            # 预编译 DuckDB 扩展
 ├── data/                  # 运行元数据（meta.db，gitignore）
 ├── docker-compose.yaml
