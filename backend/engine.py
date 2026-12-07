@@ -167,9 +167,11 @@ def mssql_columns_meta(con, alias: str, tbl: str):
 
 
 def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
-                 alias: str = "src") -> str:
+                 alias: str = "src", tbl_alias: str = "") -> str:
     """生成 FROM 子句中的源数据关系，where_sql 为不含 WHERE 关键字的过滤条件。
     alias 为 ATTACH 时的数据库别名（transform 模块多数据源时使用，默认 'src' 保持原行为）。
+    tbl_alias 为源表的关系别名（transform 输入别名）：给了之后过滤条件里可用
+    `别名.列名` 限定（如 pir.fbk11='1'），默认 '' 不加别名保持原行为。
 
     - mysql / postgres：`alias.表` 引用，过滤条件下推由 DuckDB 处理
     - mssql：走 `mssql_scan('alias', '<T-SQL>')`，非 Unicode 字符列在服务端
@@ -179,6 +181,8 @@ def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
     """
     if src_conn["type"] != "mssql":
         ref = src_ref(src_t, alias)
+        if tbl_alias:
+            ref = f"{ref} AS {qid(tbl_alias)}"
         return f"{ref} WHERE {where_sql}" if where_sql else ref
 
     db, schema, tbl = split_src_name(src_t)
@@ -197,6 +201,8 @@ def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
     # （对非法字节行报提供程序 7339 错误）。字节模式返回 GBK 乱码（可逆），
     # 由调用方经 BLOB 还原 + 服务端 TRY_CONVERT 解码（见 run_task）。
     tbl_ref = f"{qts(db)}.{qts(schema)}.{qts(tbl)}" if db else f"{qts(schema)}.{qts(tbl)}"
+    if tbl_alias:
+        tbl_ref += f" AS {qts(tbl_alias)}"
     inner = f"SELECT {', '.join(proj)} FROM {tbl_ref}"
     if where_sql:
         inner += f" WHERE {where_sql}"

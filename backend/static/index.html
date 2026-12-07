@@ -2030,7 +2030,7 @@
                       </span>
                     </div>
                   </div>
-                  <textarea v-else v-model="s.filter_sql" rows="2" placeholder="手写 WHERE 条件（不含 WHERE 关键字）"
+                  <textarea v-else v-model="s.filter_sql" rows="2" placeholder="手写 WHERE 条件（不含 WHERE 关键字；列名用裸名或输入别名限定，如 列名 / 别名.列名）"
                     class="w-full ml-10 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none"></textarea>
                   <!-- 过滤说明（人工填写过滤条件的业务含义，导出 Git 的 sources.yml） -->
                   <div class="flex items-center gap-2">
@@ -3199,6 +3199,8 @@
         // --- 方言提示（MySQL / SQL Server → DuckDB 等价写法，非阻断） ---
         const DIALECT_PATTERNS = [
           { re: /\bsubstring_index\s*\(/gi, name: 'SUBSTRING_INDEX', tip: 'DuckDB 用 split_part(str, delim, n)' },
+          { re: /\bfind_in_set\s*\(/gi, name: 'FIND_IN_SET', tip: "DuckDB 用 list_contains(string_split(列表列, ','), 值)" },
+          { re: /\bsysdate\s*\(/gi, name: 'SYSDATE', tip: 'DuckDB 用 now() / current_timestamp' },
           { re: /\bgroup_concat\s*\(/gi, name: 'GROUP_CONCAT', tip: "DuckDB 推荐 string_agg(x, ',' ORDER BY ...)" },
           { re: /\bifnull\s*\(/gi, name: 'IFNULL', tip: 'DuckDB 用 COALESCE(a, b)' },
           { re: /\bisnull\s*\(/gi, name: 'ISNULL', tip: 'DuckDB 用 COALESCE(a, b)' },

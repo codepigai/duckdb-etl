@@ -63,6 +63,9 @@
    **引擎拼 SQL 时所有标识符（表/列/游标/主键）统一双引号引用**（engine.py 的 qid/qname），
    兼容 `group`/`type`/`user` 等保留字列名；配置里历史遗留的 MySQL 反引号包裹名
    （如 `` `position` ``）由 norm_ident 自动剥除，语义不变
+   **转换输入的过滤条件/查询可用输入别名限定列**（如 `pir.fbk11='1'`，源关系注册为
+   `... AS 输入别名`；mysql/pg 走 DuckDB 方言、mssql 过滤在 T-SQL 服务端执行）；
+   未定义别名报错带友好提示（transform_engine.register_inputs）
 
 ## 5. 环境与注意事项（重要）
 

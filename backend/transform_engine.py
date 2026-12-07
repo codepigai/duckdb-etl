@@ -358,7 +358,7 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
         if is_query:
             # 源查询走 T-SQL（mssql_scan），类型识别用 DESCRIBE 启发式：
             # MSSQL_NVARCHAR/NCHAR 干净返回；其余字符列按乱码列处理（字节模式可逆）
-            rel = f"mssql_scan('{alias_db}', '{tsql_literal(s['source_ref'])}')"
+            rel = f"mssql_scan('{alias_db}', '{tsql_literal(s['source_ref'])}') AS {qid(alias)}"
             desc = _desc_types(con, rel)
             all_cols = [c for c, _ in desc]
             if not decode_cols:
@@ -368,7 +368,8 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
             if not cols:
                 _, ty_map = mssql_columns_meta(con, alias_db, s["source_ref"])
                 cols = list(ty_map.keys())
-            rel = src_relation(con, conn_row, s["source_ref"], cols, filter_sql, alias=alias_db)
+            rel = src_relation(con, conn_row, s["source_ref"], cols, filter_sql,
+                               alias=alias_db, tbl_alias=alias)
             all_cols = cols
             if not decode_cols:
                 decode_cols = non_uni_columns(con, s["source_ref"], cols, alias=alias_db)
@@ -378,10 +379,10 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
         # mysql / postgres：联邦查询（过滤条件由 DuckDB 下推）
         if is_query:
             # 源查询在联邦层以 DuckDB 方言执行（scanner 不透传原生方言）
-            rel = f"({s['source_ref']})"
+            rel = f"({s['source_ref']}) AS {qid(alias)}"
         else:
             from backend.engine import src_ref
-            ref = src_ref(s["source_ref"], alias_db)
+            ref = f"{src_ref(s['source_ref'], alias_db)} AS {qid(alias)}"
             rel = f"{ref} WHERE {filter_sql}" if filter_sql else ref
         if not cols and decode_cols:
             desc = _desc_types(con, rel)
@@ -453,7 +454,15 @@ def register_inputs(con, cfg: dict, logs: list, precheck: bool = False):
 
         for s in cfg["sources"]:
             conn_row, alias_db = attached[s["datasource_id"]]
-            _register_one(con, s, conn_row, alias_db, logs, precheck=precheck)
+            try:
+                _register_one(con, s, conn_row, alias_db, logs, precheck=precheck)
+            except Exception as e:
+                msg = str(e)
+                hint = ""
+                if "referenced table" in msg.lower():
+                    hint = (f"：过滤条件/查询里引用了未定义的表别名，"
+                            f"请改用裸列名或输入别名 `{s['alias']}` 限定（如 {s['alias']}.列名）")
+                raise ValueError(f"输入 `{s['alias']}` 注册失败{hint}，原始错误: {msg}") from e
     finally:
         db.close()
 
