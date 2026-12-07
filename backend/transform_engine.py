@@ -560,8 +560,9 @@ def execute_model(con, model: dict, out_table: str, logs: list,
     return cols, rows
 
 
-def check_result_schema(key: str, cols: list):
-    """结果字段校验：列名非空不重复、类型可映射（复杂类型明确拒绝，禁止静默截断）"""
+def check_result_schema(key: str, cols: list, logs: list | None = None):
+    """结果字段校验：列名非空不重复、类型可映射（复杂类型明确拒绝，禁止静默截断）。
+    TIMESTAMPTZ 不阻断但告警：落库 datetimeoffset 按 UTC 存储，显示会差时区"""
     if not cols:
         raise ValueError(f"模型 `{key}` 没有输出列")
     seen = set()
@@ -576,6 +577,9 @@ def check_result_schema(key: str, cols: list):
         if base in ("LIST", "STRUCT", "MAP", "UNION", "ARRAY", "ENUM") or "[" in str(ty):
             raise ValueError(
                 f"模型 `{key}` 输出列 `{name}` 类型 {ty} 不支持写入目标库（复杂类型），请展平为标量")
+        if logs is not None and "TIME ZONE" in str(ty).upper():
+            _log(logs, f"模型 `{key}` 输出列 `{name}` 为 TIMESTAMPTZ：落库 datetimeoffset 会按 UTC 存储，"
+                       f"显示会差时区；要本地时间请写 CAST(now() AS TIMESTAMP)", "WARN")
 
 
 def check_upsert_result(con, result_table: str, key: str, key_columns: list):
@@ -617,7 +621,7 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
     allow_empty = bool(model.get("allow_empty", 0))
 
     # 发布前校验（全部在本地结果集上完成，失败不触碰目标库）
-    check_result_schema(key, result_cols)
+    check_result_schema(key, result_cols, logs)
     if mode == "OVERWRITE" and rows == 0 and not allow_empty:
         raise ValueError(f"模型 `{key}` 空结果默认阻止全量覆盖：确认无误后开启 allow_empty 显式授权")
     if mode == "UPSERT":
@@ -835,7 +839,7 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
             try:
                 _check_stop(state)
                 result_cols, _rows = execute_model(con, m, out_table, logs, state, model_runs)
-                check_result_schema(key, result_cols)
+                check_result_schema(key, result_cols, logs)
                 conn_row, alias = target_conns[m["datasource_id"]]
                 sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 written = publish(con, out_table, m, conn_row, alias, logs, sync_ts, pub_state)
@@ -943,7 +947,7 @@ def precheck_transform(cfg: dict) -> dict:
         for i, m in enumerate(cfg["models"]):
             out_table = f"__model_out_{i}"
             result_cols, _ = execute_model(con, m, out_table, logs, state, model_runs)
-            check_result_schema(m["model_key"], result_cols)
+            check_result_schema(m["model_key"], result_cols, logs)
             register_model_view(con, m["model_key"], out_table)
             out.append({"model_key": m["model_key"],
                         "columns": [{"name": c, "type": t} for c, t in result_cols]})

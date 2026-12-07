@@ -124,6 +124,8 @@ POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/
 POST `/tasks/{id}/preview`（只读预览 LIMIT 样例，**model_key 指定模型**（缺省最后一个，上游模型计算但不发布），
 独立小资源会话不挂载目标库；body 可带未保存 config）、
 POST `/tasks/{id}/run?wait=&force=&trigger=`（触发运行，限流/并发/目标表互斥与同步一致，429+force 逃生口）、
+GET `/tasks/{id}/run`（**GET 触发入口**：供 Superset 等看板 markdown `<a href=".../run?wait=true">` 点击更新数据；
+浏览器 Accept:text/html 返回可视化结果页（状态/行数/模型明细/日志尾部+重新获取按钮），其余客户端返回与 POST 相同 JSON）、
 GET `/tasks/{id}/runs`、GET `/runs/{run_id}`（含 config_snapshot 与逐步骤）、GET `/runs/{run_id}/logs`、
 POST `/runs/{run_id}/cancel`（超时同理由看门狗 interrupt）、DELETE `/runs/{run_id}`、DELETE `/tasks/{id}/runs`
 **转换任务版本/Git（`/api/transform/*`）**：GET `/tasks/{id}/versions`、GET `/tasks/{id}/versions/{v}`（快照+模型 SQL）、
@@ -201,6 +203,12 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   change_note 业务说明、⏪ 回滚为新版本）；「同步到 Git」模态手动推送 SQL 资产到内网 Gitea（dbt 式布局
   transforms/task_xxx/task.json + sources.yml + models/NN_key.sql，dulwich 克隆/提交/推送，中文目录名 OK，
   提交信息可编辑）；Git 凭据配置在系统管理页写 .env
+- **转换任务列表布局（2026-12 优化）**：行高一致——输入源收起只显示前 2 个（+N 展开全部/▲ 收起，
+  截断带 title）；最近运行只显示时间单行（耗时/行数进 title）；操作按钮 nowrap 不换行；
+  表格 min-w 1080px + 容器 overflow-x-auto（窄窗口横向滚动不裁切）
+- **TIMESTAMPTZ 时区语义（2026-12）**：模型输出 TIMESTAMPTZ（如 `now()`）落库 datetimeoffset
+  且按 UTC 存储，显示会差 8 小时；要本地墙钟时间写 `CAST(now() AS TIMESTAMP)`（落 datetime2）。
+  结果校验对 TIMESTAMPTZ 输出列自动 WARN 提示（transform_engine.check_result_schema）
 
 ## 9. 已知技术债 / 待办
 

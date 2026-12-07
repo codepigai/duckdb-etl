@@ -6,11 +6,13 @@ wait 阻塞模式给 Rust 调度平台、异步模式给 Web 页面。
 并增加目标表级互斥锁（同目标表不允许并发发布，防 staging 冲突）。
 """
 import os
+import html
 import json
 import time
 import threading
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, BackgroundTasks
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from backend.models import get_db
 from backend import transform_engine as te
@@ -499,10 +501,9 @@ def preview_transform_task(task_id: int, req: PreviewReq = PreviewReq()):
     return res
 
 
-@router.post("/tasks/{task_id}/run")
-def trigger_transform_task(task_id: int, background_tasks: BackgroundTasks,
-                           wait: bool = False, trigger: str = "API", force: bool = False):
-    """触发转换任务：wait=true 同步执行（Rust 调度平台），否则后台执行（Web 按钮）"""
+def _do_trigger(task_id: int, background_tasks: BackgroundTasks | None,
+                wait: bool, trigger: str, force: bool):
+    """触发执行（POST / GET 共用）：配置校验 → 限流/并发闸 → 同步或后台执行"""
     try:
         cfg = te.load_task_config(task_id)
         te.validate_config(cfg)
@@ -519,8 +520,110 @@ def trigger_transform_task(task_id: int, background_tasks: BackgroundTasks,
         if res["status"] != "SUCCESS":
             raise HTTPException(status_code=500, detail=res)
         return res
-    background_tasks.add_task(_run_guarded, te.run_transform, task_id, st, tgts, trigger_by="MANUAL")
-    return {"message": f"Transform task #{task_id} started in background"}
+    if background_tasks is not None:
+        background_tasks.add_task(_run_guarded, te.run_transform, task_id, st, tgts, trigger_by="MANUAL")
+        return {"message": f"Transform task #{task_id} started in background"}
+    # 无 BackgroundTasks（非 FastAPI 请求上下文）：直接同步跑完
+    return _run_guarded(te.run_transform, task_id, st, tgts, trigger_by=trigger)
+
+
+@router.post("/tasks/{task_id}/run")
+def trigger_transform_task(task_id: int, background_tasks: BackgroundTasks,
+                           wait: bool = False, trigger: str = "API", force: bool = False):
+    """触发转换任务：wait=true 同步执行（Rust 调度平台），否则后台执行（Web 按钮）"""
+    return _do_trigger(task_id, background_tasks, wait, trigger, force)
+
+
+def _run_page(task_id: int, detail, ok: bool) -> str:
+    """浏览器触发入口的结果页（Superset 等看板 <a href> 点开看）"""
+    def esc(v):
+        return html.escape("" if v is None else str(v))
+
+    task = _task_row(task_id)
+    name = task["name"] if task else ""
+    res = detail if isinstance(detail, dict) else {"error": str(detail)}
+    status = res.get("status") or ("SUCCESS" if ok else "FAILED")
+    ok = status == "SUCCESS"
+    pill = ("✅ 数据获取成功" if ok else ("⏳ 已触发，后台运行中" if status == "STARTED"
+            else "❌ 数据获取失败"))
+    color = "#16a34a" if ok else ("#2563eb" if status == "STARTED" else "#dc2626")
+
+    run = _run_row(res["run_id"]) if res.get("run_id") else None
+    logs = (run or {}).get("logs") or ""
+    tail = "\n".join(logs.splitlines()[-40:])
+
+    rows = ""
+    for m in res.get("models") or []:
+        st_ok = m.get("status") == "SUCCESS"
+        err = m.get("error_msg") or ""
+        rows += (f"<tr><td>{esc(m.get('step_key'))}</td><td>{esc(m.get('name') or '—')}</td>"
+                 f"<td style='color:{'#16a34a' if st_ok else '#dc2626'}'>{esc(m.get('status'))}</td>"
+                 f"<td class='num'>{esc(m.get('row_count'))}</td><td class='num'>{esc(m.get('duration'))}s</td>"
+                 f"<td class='err'>{esc(err)}</td></tr>")
+
+    stats = [("运行 ID", res.get("run_id") or "—"),
+             ("状态", status),
+             ("写入行数", res.get("rows_written", "—")),
+             ("耗时", f"{res.get('duration', '—')}s"),
+             ("发布状态", res.get("publication_state") or "—"),
+             ("完成时间", (run or {}).get("finished_at") or datetime.now().strftime("%Y-%m-%d %H:%M:%S"))]
+    stats_html = "".join(
+        f"<div class='stat'><div class='k'>{esc(k)}</div><div class='v'>{esc(v)}</div></div>" for k, v in stats)
+
+    err = res.get("error") or ("" if ok else res.get("detail") or "")
+    err_html = f"<div class='errbox'>{esc(err)}</div>" if err else ""
+
+    return f"""<!DOCTYPE html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{esc(pill)} · 转换任务 #{task_id}</title>
+<style>
+  body{{font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;background:#f1f5f9;margin:0;padding:24px;color:#0f172a}}
+  .card{{max-width:860px;margin:0 auto 16px;background:#fff;border-radius:12px;padding:20px 24px;box-shadow:0 1px 3px rgba(0,0,0,.08)}}
+  h1{{font-size:18px;margin:0 0 4px}} .sub{{color:#64748b;font-size:13px;margin:0 0 14px}}
+  .pill{{display:inline-block;padding:6px 14px;border-radius:999px;color:#fff;font-size:14px;font-weight:600;background:{color}}}
+  .grid{{display:grid;grid-template-columns:repeat(3,1fr);gap:12px;margin-top:16px}}
+  .stat{{background:#f8fafc;border-radius:8px;padding:10px 12px}} .k{{font-size:11px;color:#94a3b8}}
+  .v{{font-size:15px;font-weight:600;margin-top:2px}}
+  table{{width:100%;border-collapse:collapse;font-size:13px;margin-top:8px}}
+  th{{text-align:left;color:#94a3b8;font-weight:500;padding:6px 8px;border-bottom:1px solid #e2e8f0}}
+  td{{padding:6px 8px;border-bottom:1px solid #f1f5f9}} .num{{text-align:right;font-variant-numeric:tabular-nums}}
+  .err{{color:#dc2626;max-width:260px}} .errbox{{background:#fef2f2;color:#b91c1c;border-radius:8px;padding:12px 14px;margin-top:14px;font-size:13px;white-space:pre-wrap}}
+  pre{{background:#0f172a;color:#e2e8f0;border-radius:8px;padding:14px;font-size:12px;overflow:auto;max-height:340px;white-space:pre-wrap}}
+  .btn{{display:inline-block;padding:9px 18px;border-radius:8px;background:#4f46e5;color:#fff;text-decoration:none;font-size:14px;font-weight:600;margin-right:10px}}
+  .btn2{{display:inline-block;padding:9px 18px;border-radius:8px;background:#fff;color:#475569;border:1px solid #cbd5e1;text-decoration:none;font-size:14px}}
+</style></head><body>
+  <div class="card">
+    <h1>{esc(pill)}</h1>
+    <p class="sub">转换任务 #{task_id}「{esc(name)}」 · {esc((run or {}).get('started_at') or datetime.now().strftime('%Y-%m-%d %H:%M:%S'))} 触发</p>
+    <span class="pill" style="background:{color}">{esc(status)}</span>
+    <div class="grid">{stats_html}</div>
+    {err_html}
+  </div>
+  {f'<div class="card"><h1>模型执行明细</h1><table><tr><th>模型</th><th>名称</th><th>状态</th><th class="num">行数</th><th class="num">耗时</th><th>错误</th></tr>{rows}</table></div>' if rows else ''}
+  {f'<div class="card"><h1>运行日志（末尾 40 行）</h1><pre>{esc(tail)}</pre></div>' if tail else ''}
+  <div class="card">
+    <a class="btn" href="/api/transform/tasks/{task_id}/run?wait=true&pretty=true">🔄 重新获取数据</a>
+    {'' if ok else f'<a class="btn2" href="/api/transform/tasks/{task_id}/run?wait=true&force=true" style="margin-right:10px">⚡ 强制刷新（跳过冷却）</a>'}
+    <a class="btn2" href="/api/transform/tasks/{task_id}/runs?pretty=true">📋 查看运行历史</a>
+    <span style="color:#94a3b8;font-size:12px;margin-left:8px">数据已写入目标表，可回看板刷新查看</span>
+  </div>
+</body></html>"""
+
+
+@router.get("/tasks/{task_id}/run")
+def trigger_transform_task_get(task_id: int, request: Request, background_tasks: BackgroundTasks,
+                               wait: bool = False, trigger: str = "API", force: bool = False):
+    """GET 触发入口：供 Superset 等看板用 markdown <a href=".../run?wait=true"> 直接点击更新数据。
+    浏览器（Accept: text/html）返回可读结果页，其余客户端返回与 POST 相同的 JSON"""
+    if "text/html" not in (request.headers.get("accept") or "").lower():
+        return _do_trigger(task_id, background_tasks, wait, trigger, force)
+    try:
+        res = _do_trigger(task_id, background_tasks, wait, trigger, force)
+    except HTTPException as e:
+        return HTMLResponse(_run_page(task_id, e.detail, ok=False), status_code=200)
+    started = isinstance(res, dict) and "message" in res and "run_id" not in res
+    return HTMLResponse(_run_page(task_id, res, ok=not started), status_code=200)
 
 
 @router.post("/runs/{run_id}/cancel")
