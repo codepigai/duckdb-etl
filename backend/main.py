@@ -880,7 +880,7 @@ def _backup_tf_source_dict(s) -> dict:
         "id": s["id"], "alias": s["alias"], "datasource_id": s["datasource_id"],
         "source_ref": s["source_ref"], "is_query": bool(s["is_query"]),
         "read_mode": s["read_mode"], "columns": json.loads(s["columns"] or "[]"),
-        "filter_sql": s["filter_sql"] or "",
+        "filter_sql": s["filter_sql"] or "", "filter_note": s["filter_note"] if "filter_note" in s.keys() else "",
         "decode_columns": json.loads(s["decode_columns"] or "[]"),
         "column_descriptions": json.loads(s["column_descriptions"] or "{}"),
         "description": s["description"] or "",
@@ -1142,11 +1142,12 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
             for s in t.get("sources") or []:
                 db.execute(
                     "INSERT INTO transform_sources (id, task_id, alias, datasource_id, source_ref, is_query, "
-                    "read_mode, columns, filter_sql, decode_columns, column_descriptions, description) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (s["id"], t["id"], s["alias"], s["datasource_id"], s["source_ref"],
                      1 if s.get("is_query") else 0, s.get("read_mode") or "materialize",
                      json.dumps(s.get("columns") or [], ensure_ascii=False), s.get("filter_sql") or "",
+                     s.get("filter_note") or "",
                      json.dumps(s.get("decode_columns") or [], ensure_ascii=False),
                      json.dumps(s.get("column_descriptions") or {}, ensure_ascii=False),
                      s.get("description") or ""),

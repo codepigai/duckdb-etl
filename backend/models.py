@@ -118,6 +118,7 @@ def init_db():
         read_mode TEXT DEFAULT 'materialize',  -- 'scan' 远程扫描 | 'materialize' 本地物化
         columns TEXT DEFAULT '[]',       -- JSON 数组（空 = 全部列）
         filter_sql TEXT DEFAULT '',      -- 不含 WHERE 关键字的过滤条件（仅表模式）
+        filter_note TEXT DEFAULT '',     -- 过滤条件的业务说明（人工填写，导出 Git 的 sources.yml）
         decode_columns TEXT DEFAULT '[]',-- JSON 数组：需 GBK 解码的列（空 = 表模式自动识别）
         description TEXT DEFAULT ''
     );
@@ -212,6 +213,7 @@ def init_db():
         "ALTER TABLE task_runs ADD COLUMN kind TEXT DEFAULT 'SYNC'",
         "ALTER TABLE tasks ADD COLUMN dst_prefix TEXT DEFAULT 'ods_'",
         "ALTER TABLE transform_sources ADD COLUMN column_descriptions TEXT DEFAULT '{}'",
+        "ALTER TABLE transform_sources ADD COLUMN filter_note TEXT DEFAULT ''",
         "ALTER TABLE transform_task_versions ADD COLUMN change_note TEXT DEFAULT ''",
     ):
         try:

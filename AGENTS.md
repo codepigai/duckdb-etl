@@ -87,7 +87,7 @@
 - **转换任务（DuckDB SQL Transform）**：
   `transform_tasks`（name、description、resources JSON、enabled、last_status）、
   `transform_sources`（alias、datasource_id、source_ref 表/查询、is_query、read_mode scan|materialize、
-  columns/decode_columns JSON、**column_descriptions JSON 人工字段说明**、filter_sql）、
+  columns/decode_columns JSON、**column_descriptions JSON 人工字段说明**、**filter_note 过滤条件业务说明**、filter_sql）、
   `transform_models`（**多模型**：seq、model_key 下游引用名、name/description、sql_text 多语句末句 SELECT 为输出、
   每模型独立输出 datasource_id/schema/table、write_mode APPEND|OVERWRITE|UPSERT、key_columns、
   allow_empty、with_audit）、
@@ -185,10 +185,13 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   字节语义与同步引擎服务端 TRY_CONVERT 等价已实测；坏字节行优雅 NULL），解码列自动识别
   （表模式 INFORMATION_SCHEMA / 查询模式 DESCRIBE 启发式，可 decode_columns 手动指定）
 - **转换任务 Web 编排界面（2026-12 重构）**：任务=建模项目，编辑弹窗分「基本信息 / 数据输入 / 数据模型」三区，
-  输入与模型均为**折叠卡片**（收起态摘要：别名/表/字段数/说明数/过滤徽标）；字段**折叠勾选**（默认收起，
-  全部字段态/已选 n/m、搜索、全选匹配、懒加载列元数据带类型）；过滤「简单构建器（列/运算符/值行式拼接，
-  实时 WHERE 预览）+ 高级文本」双模式（切换保护手写条件）；**字段说明**（人工填写业务含义，随 Git 导出
-  sources.yml，source.yml 式文档）；模型卡片（模型 ID/名称/业务说明/SQL/独立输出配置/写入策略/键列）；
+  输入与模型均为**折叠卡片**（收起态摘要：别名/表/字段数/说明数缺 n/过滤徽标含"缺说明"提醒）；
+  字段**折叠勾选**（默认收起，全部字段态/已选 n/m、搜索、**✔ 全选 / ✖ 全不选 / 全选匹配**批量操作、
+  懒加载列元数据带类型；「全部字段」=空清单跟随源表，全不选后只勾需要的字段，0 字段保存被拦截）；
+  **字段说明列表**（勾选区下方自动按勾选字段逐行列出「字段名+类型+说明输入框」，缺说明行黄框高亮 +
+  已填 n/m 计数；另有「＋ 其他字段说明」手工行；保存/校验仅提示不阻断）；
+  过滤「简单构建器（列/运算符/值行式拼接，实时 WHERE 预览）+ 高级文本」双模式（切换保护手写条件）+
+  **过滤说明**（filter_note，过滤条件的业务含义，与字段说明一起导出 Git 的 sources.yml）；模型卡片（模型 ID/名称/业务说明/SQL/独立输出配置/写入策略/键列）；
   SQL CodeMirror 5 编辑器（本地化 vendor，大编辑器右侧抽屉 ⛶、Ctrl+Space 自动补全含模型 ID 引用、
   格式化、方言提示 16 组非阻断）；底部**变更说明**（记入版本历史，Git 提交信息自动预填）
 - **转换任务版本历史 + Git 管理**：每次保存自动存配置快照到 `transform_task_versions`（变更摘要 /

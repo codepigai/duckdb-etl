@@ -1882,11 +1882,14 @@
                 <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">{{ s.alias || '未命名输入' }}</span>
                 <span class="text-[11px] text-slate-400">{{ getConnName(s.datasource_id) }}</span>
                 <span class="text-[11px] font-mono text-slate-500 dark:text-slate-400 truncate max-w-[240px]">{{ s.is_query ? '（查询模式）' : s.source_ref }}</span>
-                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">
-                  {{ s.columnsText.trim() ? '字段 ' + tfSelectedCount(s) + ' 个' : '全部字段' }}
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800"
+                  :class="tfColEmpty(s) ? 'text-rose-500 font-medium' : 'text-slate-500'">{{ tfColsSummary(s) }}</span>
+                <span v-if="tfDescCount(s) || tfDescMissing(s)" class="text-[10px] px-1.5 py-0.5 rounded"
+                  :class="tfDescMissing(s) ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300' : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300'">
+                  说明 {{ tfDescCount(s) }}{{ tfDescMissing(s) ? ' · 缺 ' + tfDescMissing(s) : '' }}
                 </span>
-                <span v-if="tfDescCount(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300">说明 {{ tfDescCount(s) }} 条</span>
-                <span v-if="tfFilterSummary(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 truncate max-w-[180px]">{{ tfFilterSummary(s) }}</span>
+                <span v-if="tfFilterSummary(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 truncate max-w-[180px]"
+                  :title="s.filter_note || '未填过滤说明'">{{ tfFilterSummary(s) }}{{ (s.filter_note || '').trim() ? '' : '（缺说明）' }}</span>
                 <span class="ml-auto text-[10px] text-slate-400">{{ s._open ? '▲ 收起' : '▼ 展开' }}</span>
                 <button @click.stop="removeTfSource(i)" type="button"
                   class="px-2 py-0.5 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">删除</button>
@@ -1942,11 +1945,11 @@
                 <div class="border border-slate-100 dark:border-slate-800 rounded-lg">
                   <div class="flex items-center gap-2 px-2.5 py-1.5">
                     <span class="text-[10px] text-slate-400 w-10 shrink-0">字段</span>
-                    <button @click="setTfAllCols(s)" type="button"
-                      :class="!s.columnsText.trim() ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-500'"
+                    <button @click="setTfAllCols(s)" type="button" title="不固定字段清单，源表新增字段自动包含"
+                      :class="tfColAll(s) ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-500'"
                       class="px-2 py-1 text-[11px] rounded-lg border transition">全部字段</button>
-                    <span class="text-[10px] text-slate-400">
-                      {{ s.columnsText.trim() ? `已选 ${tfSelectedCount(s)}${s._cols ? ' / ' + s._cols.length : ''} 个` : (s._cols ? `全部 ${s._cols.length} 个字段` : '全部字段') }}
+                    <span class="text-[10px]" :class="tfColEmpty(s) ? 'text-rose-500 font-medium' : 'text-slate-400'">
+                      {{ tfColAll(s) ? (s._cols ? `全部 ${s._cols.length} 个字段（新字段自动包含）` : '全部字段') : `已选 ${tfSelectedCount(s)}${s._cols ? ' / ' + s._cols.length : ''} 个` }}
                     </span>
                     <template v-if="!s.is_query">
                       <button v-if="!s._cols" @click="loadTfColumns(s)" type="button"
@@ -1965,8 +1968,11 @@
                         class="w-44 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
                       <button @click="selectTfMatchedCols(s)" type="button"
                         class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">全选匹配</button>
-                      <button @click="s.columnsText = ''" type="button"
-                        class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">全部字段</button>
+                      <button @click="selectAllTfCols(s)" type="button" title="勾上全部字段（固定清单）"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">✔ 全选</button>
+                      <button @click="clearTfCols(s)" type="button" title="清空全部勾选，之后只勾需要的字段"
+                        class="px-2 py-1 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">✖ 全不选</button>
+                      <span class="ml-auto text-[10px] text-slate-400">勾选的字段在下方逐个填写说明</span>
                     </div>
                     <div class="max-h-44 overflow-y-auto border border-slate-100 dark:border-slate-800 rounded-lg p-2 grid grid-cols-3 gap-y-1">
                       <label v-for="c in tfColMatches(s)" :key="c.name" class="flex items-center gap-1.5 text-xs cursor-pointer"
@@ -2026,28 +2032,51 @@
                   </div>
                   <textarea v-else v-model="s.filter_sql" rows="2" placeholder="手写 WHERE 条件（不含 WHERE 关键字）"
                     class="w-full ml-10 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none"></textarea>
+                  <!-- 过滤说明（人工填写过滤条件的业务含义，导出 Git 的 sources.yml） -->
+                  <div class="flex items-center gap-2">
+                    <span class="text-[10px] text-slate-400 w-10 shrink-0">过滤说明</span>
+                    <input v-model="s.filter_note" placeholder="过滤条件的业务含义，如：只取未删除且已审核的单据（导出 Git 的 sources.yml）"
+                      class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none" />
+                    <span v-if="tfFilterSummary(s) && !(s.filter_note || '').trim()"
+                      class="text-[10px] text-amber-600 dark:text-amber-300 shrink-0">有过滤条件但缺说明</span>
+                  </div>
                 </div>
 
-                <!-- 字段说明（人工填写业务含义，导出 Git 的 sources.yml） -->
+                <!-- 字段说明（勾选字段逐个补业务含义，导出 Git 的 sources.yml） -->
                 <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-2.5 space-y-1.5">
                   <div class="flex items-center gap-2">
                     <span class="text-[10px] text-slate-400 w-10 shrink-0">字段说明</span>
-                    <span class="text-[10px] text-slate-400">给业务字段补中文含义，随 Git 导出（sources.yml）</span>
+                    <span class="text-[10px] text-slate-400">勾选的字段逐个补业务含义，随 Git 导出（sources.yml）</span>
+                    <span v-if="tfDescFields(s).length" class="text-[10px] px-1.5 py-0.5 rounded"
+                      :class="tfDescMissing(s) ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300' : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300'">
+                      已填 {{ tfDescFields(s).length - tfDescMissing(s) }} / {{ tfDescFields(s).length }}
+                    </span>
                     <button @click="addTfDescRow(s)" type="button"
-                      class="ml-auto px-2 py-0.5 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">＋ 添加说明</button>
+                      class="ml-auto px-2 py-0.5 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50">＋ 其他字段说明</button>
                   </div>
-                  <div v-for="(dr, j) in s.descRows" :key="j" class="flex items-center gap-1.5">
-                    <input v-model="dr.col" :list="'tf-cols-' + i" placeholder="字段名"
-                      class="w-48 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
-                    <input v-model="dr.text" placeholder="中文说明，如：客户名称"
-                      class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none" />
-                    <button @click="s.descRows.splice(j, 1)" type="button"
-                      class="px-1.5 py-1 text-xs rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">✕</button>
+                  <div class="max-h-60 overflow-y-auto border border-slate-100 dark:border-slate-800 rounded-lg">
+                    <div v-for="dr in tfDescDisplay(s)" :key="dr.key" class="flex items-center gap-1.5 px-2 py-1">
+                      <span class="w-40 shrink-0 font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate" :title="dr.name">{{ dr.name }}</span>
+                      <span class="w-20 shrink-0 text-[9px] text-slate-400 truncate" :title="dr.type">{{ dr.type }}</span>
+                      <template v-if="dr.kind === 'manual'">
+                        <input v-model="dr.row.col" :list="'tf-cols-' + i" placeholder="字段名"
+                          class="w-36 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
+                        <input v-model="dr.row.text" placeholder="中文说明，如：客户名称"
+                          class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none" />
+                      </template>
+                      <input v-else v-model="s.descMap[dr.name]" placeholder="待补充说明，如：客户名称"
+                        class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 rounded-lg text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none border"
+                        :class="(s.descMap[dr.name] || '').trim() ? 'border-slate-200 dark:border-slate-700' : 'border-amber-200 dark:border-amber-900 bg-amber-50/40 dark:bg-amber-950/20'" />
+                      <button v-if="dr.kind !== 'field'" @click="removeTfDesc(s, dr)" type="button" title="删除该条说明"
+                        class="px-1.5 py-1 text-xs rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">✕</button>
+                    </div>
+                    <div v-if="!tfDescDisplay(s).length" class="px-2 py-2 text-[10px] text-slate-400">
+                      {{ s.is_query ? '先在上方输入字段（逗号分隔），或点「＋ 其他字段说明」手动添加' : '先「加载字段」并勾选，勾选的字段会在这里逐个填写说明' }}
+                    </div>
                   </div>
                   <datalist :id="'tf-cols-' + i">
                     <option v-for="c in (s._cols || [])" :key="c.name" :value="c.name"></option>
                   </datalist>
-                  <div v-if="!s.descRows.length" class="text-[10px] text-slate-400">暂无字段说明</div>
                 </div>
 
                 <div class="flex items-center gap-2">
@@ -3262,9 +3291,10 @@
           const blank = () => ({
             name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '',
             sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
-                        filter_sql: '', columnsText: '', decodeText: '', description: '',
+                        filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
                         _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
-                        _open: true, _colsOpen: false, filterMode: 'simple', conditions: [], descRows: [] }],
+                        _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
+                        colMode: 'all', descMap: {}, extraDescRows: [] }],
             models: [{ model_key: 'model1', name: '', description: '', sql_text: '',
                        datasource_id: null, schema_name: '', table_name: '', write_mode: 'OVERWRITE',
                        keyText: '', allow_empty: false, with_audit: true, _uid: nextTfUid(), _open: true }],
@@ -3280,13 +3310,16 @@
             f.sources = (d.sources || []).map(s => ({
               alias: s.alias, datasource_id: s.datasource_id, source_ref: s.source_ref,
               is_query: !!s.is_query, read_mode: s.read_mode, filter_sql: s.filter_sql || '',
+              filter_note: s.filter_note || '',
               columnsText: (s.columns || []).join(', '), decodeText: (s.decode_columns || []).join(', '),
               description: s.description || '',
               _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
               _open: false, _colsOpen: false,
               filterMode: (s.filter_sql || '').trim() ? 'advanced' : 'simple',
               conditions: [],
-              descRows: Object.entries(s.column_descriptions || {}).map(([col, text]) => ({ col, text })),
+              colMode: (s.columns || []).length ? 'custom' : 'all',
+              descMap: { ...(s.column_descriptions || {}) },
+              extraDescRows: [],
             }));
             f.models = (d.models || []).map((m, idx) => ({
               model_key: m.model_key, name: m.name || '', description: m.description || '',
@@ -3312,9 +3345,10 @@
 
         const addTfSource = () => {
           tfForm.value.sources.push({ alias: '', datasource_id: null, source_ref: '', is_query: false,
-            read_mode: 'materialize', filter_sql: '', columnsText: '', decodeText: '', description: '',
+            read_mode: 'materialize', filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
             _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
-            _open: true, _colsOpen: false, filterMode: 'simple', conditions: [], descRows: [] });
+            _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
+            colMode: 'all', descMap: {}, extraDescRows: [] });
         };
         const removeTfSource = (i) => {
           if (!confirm('确认删除该输入源？')) return;
@@ -3394,20 +3428,31 @@
           if (s._cols) s._colsOpen = true;
         };
         const tfSelectedCols = (s) => (s.columnsText || '').split(',').map(x => x.trim()).filter(Boolean);
-        const tfSelectedCount = (s) => tfSelectedCols(s).length;
-        const isTfColChecked = (s, c) => !s.columnsText.trim() || tfSelectedCols(s).includes(c);
+        // 「全部字段」模式 = 不固定字段清单（空 columns，源表新增字段自动包含）；「自定义」= 勾选清单（可为 0 个，保存前会拦截）
+        const tfColAll = (s) => s.is_query ? !s.columnsText.trim() : s.colMode === 'all';
+        const tfColEmpty = (s) => !s.is_query && s.colMode === 'custom' && !tfSelectedCols(s).length;
+        const tfSelectedCount = (s) => (tfColAll(s) && s._cols ? s._cols.length : tfSelectedCols(s).length);
+        const tfColsSummary = (s) => {
+          if (tfColAll(s)) return s._cols ? `全部 ${s._cols.length} 个字段` : '全部字段';
+          const n = tfSelectedCount(s);
+          return n ? `字段 ${n} 个` : '未勾选字段';
+        };
+        const isTfColChecked = (s, c) => tfColAll(s) || tfSelectedCols(s).includes(c);
         const toggleTfCol = (s, c) => {
           let sel = tfSelectedCols(s);
-          if (!s.columnsText.trim()) sel = (s._cols || []).map(x => x.name);  // 从「全部字段」反选：物化为全量后排除
+          if (tfColAll(s)) sel = (s._cols || []).map(x => x.name);  // 从「全部字段」反选：物化为全量后排除
           const idx = sel.indexOf(c);
           if (idx >= 0) sel.splice(idx, 1); else sel.push(c);
+          s.colMode = 'custom';
           s.columnsText = sel.join(', ');
         };
-        const setTfAllCols = (s) => { s.columnsText = ''; };
+        const setTfAllCols = (s) => { s.colMode = 'all'; s.columnsText = ''; };
+        const selectAllTfCols = (s) => { s.colMode = 'custom'; s.columnsText = (s._cols || []).map(x => x.name).join(', '); };
+        const clearTfCols = (s) => { s.colMode = 'custom'; s.columnsText = ''; };
         const selectTfMatchedCols = (s) => {
-          let sel = tfSelectedCols(s);
-          if (!s.columnsText.trim()) sel = (s._cols || []).map(x => x.name);
+          let sel = tfColAll(s) ? (s._cols || []).map(x => x.name) : tfSelectedCols(s);
           for (const c of tfColMatches(s)) if (!sel.includes(c.name)) sel.push(c.name);
+          s.colMode = 'custom';
           s.columnsText = sel.join(', ');
         };
         const tfColMatches = (s) => {
@@ -3416,9 +3461,34 @@
           return q ? s._cols.filter(c => c.name.toLowerCase().includes(q)).slice(0, 60) : s._cols;
         };
 
-        // --- 输入源：字段说明（人工业务含义 → sources.yml） ---
-        const addTfDescRow = (s) => s.descRows.push({ col: '', text: '' });
-        const tfDescCount = (s) => (s.descRows || []).filter(d => d.col.trim() && d.text.trim()).length;
+        // --- 输入源：字段说明（勾选字段逐个补业务含义 → sources.yml） ---
+        const tfDescFields = (s) => {
+          const types = Object.fromEntries((s._cols || []).map(c => [c.name, c.type || '']));
+          const names = s.is_query ? splitList(s.columnsText)
+            : (s.colMode === 'all' ? (s._cols || []).map(c => c.name) : splitList(s.columnsText));
+          return names.map(n => ({ name: n, type: types[n] || '' }));
+        };
+        const tfDescDisplay = (s) => {
+          const fields = tfDescFields(s);
+          const seen = new Set(fields.map(f => f.name));
+          const rows = fields.map(f => ({ key: 'f:' + f.name, name: f.name, type: f.type, kind: 'field' }));
+          for (const k of Object.keys(s.descMap || {})) {
+            if (k.trim() && !seen.has(k)) { rows.push({ key: 'e:' + k, name: k, type: '', kind: 'extra' }); seen.add(k); }
+          }
+          (s.extraDescRows || []).forEach((r, idx) => rows.push({ key: 'm:' + idx, name: r.col, type: '', kind: 'manual', row: r }));
+          return rows;
+        };
+        const addTfDescRow = (s) => s.extraDescRows.push({ col: '', text: '' });
+        const removeTfDesc = (s, dr) => {
+          if (dr.kind === 'extra') delete s.descMap[dr.name];
+          else if (dr.kind === 'manual') {
+            const idx = s.extraDescRows.indexOf(dr.row);
+            if (idx >= 0) s.extraDescRows.splice(idx, 1);
+          }
+        };
+        const tfDescCount = (s) => Object.values(s.descMap || {}).filter(v => (v || '').trim()).length
+          + (s.extraDescRows || []).filter(r => r.col.trim() && r.text.trim()).length;
+        const tfDescMissing = (s) => tfDescFields(s).filter(f => !(((s.descMap || {})[f.name]) || '').trim()).length;
 
         // --- 输入源：过滤条件构建器（简单模式拼接 WHERE 条件） ---
         const TF_OPS = ['=', '<>', '>', '>=', '<', '<=', 'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL'];
@@ -3483,11 +3553,16 @@
             sources: f.sources.map(s => ({
               alias: s.alias, datasource_id: s.datasource_id,
               source_ref: s.source_ref, is_query: !!s.is_query, read_mode: s.read_mode,
-              columns: splitList(s.columnsText),
+              columns: tfColAll(s) ? [] : splitList(s.columnsText),
               filter_sql: s.filterMode === 'simple' ? genTfFilter(s.conditions) : (s.filter_sql || ''),
+              filter_note: s.filter_note || '',
               decode_columns: splitList(s.decodeText),
-              column_descriptions: Object.fromEntries(
-                (s.descRows || []).filter(d => d.col.trim() && d.text.trim()).map(d => [d.col.trim(), d.text])),
+              column_descriptions: (() => {
+                const d = {};
+                for (const [k, v] of Object.entries(s.descMap || {})) if (k.trim() && (v || '').trim()) d[k.trim()] = v.trim();
+                for (const r of (s.extraDescRows || [])) if (r.col.trim() && r.text.trim()) d[r.col.trim()] = r.text.trim();
+                return d;
+              })(),
               description: s.description || '',
             })),
             models: f.models.map((m, i) => ({
@@ -3500,7 +3575,37 @@
           };
         };
 
+        // --- 配置检查（硬错误拦截保存/校验/预览；说明缺失仅提示不阻断） ---
+        const tfFormErrors = () => {
+          const out = [];
+          tfForm.value.sources.forEach((s, i) => {
+            const label = s.alias || `输入${i + 1}`;
+            if (!s.is_query && s.colMode === 'custom' && !splitList(s.columnsText).length) {
+              out.push(`「${label}」勾选了 0 个字段：请勾选需要的字段，或点「全部字段」恢复全量`);
+            }
+          });
+          return out;
+        };
+        const tfDocWarnings = () => {
+          const out = [];
+          for (const s of tfForm.value.sources) {
+            const label = s.alias || '未命名输入';
+            const miss = tfDescMissing(s);
+            if (miss) out.push(`「${label}」还有 ${miss} 个勾选字段未填说明`);
+            const hasFilter = s.filterMode === 'simple' ? !!genTfFilter(s.conditions) : !!(s.filter_sql || '').trim();
+            if (hasFilter && !(s.filter_note || '').trim()) out.push(`「${label}」有过滤条件但未填过滤说明`);
+          }
+          return out;
+        };
+        const guardTfForm = () => {
+          const errs = tfFormErrors();
+          if (!errs.length) return true;
+          tfEditorMsg.value = { type: 'error', text: '配置有误：\n' + errs.map(e => '  · ' + e).join('\n') };
+          return false;
+        };
+
         const validateTfForm = async () => {
+          if (!guardTfForm()) return;
           tfSaving.value = true; tfEditorMsg.value = null;
           try {
             const res = await fetch(`/api/transform/tasks/${tfEditId.value || 0}/validate`, {
@@ -3511,22 +3616,26 @@
             const hints = collectDialectHints();
             const hintBlock = hints.length
               ? `\n⚠ 方言提示（非阻断，MySQL/SQL Server → DuckDB）:\n${hints.join('\n')}` : '';
+            const warns = tfDocWarnings();
+            const warnBlock = warns.length
+              ? `\n⚠ 说明待补（不阻断，建议保存前补齐）:\n${warns.map(w => '  · ' + w).join('\n')}` : '';
             if (res.ok) {
               const lines = (d.models || []).map(m => `  ${m.model_key}: ${m.columns.map(c => c.name + ' ' + c.type).join(', ')}`);
               tfEditorMsg.value = {
-                type: hints.length ? 'warn' : 'ok',
-                text: `✅ ${d.message} · 模型输出列:\n${lines.join('\n')}${hintBlock}`,
+                type: (hints.length || warns.length) ? 'warn' : 'ok',
+                text: `✅ ${d.message} · 模型输出列:\n${lines.join('\n')}${hintBlock}${warnBlock}`,
               };
             } else {
               tfEditorMsg.value = {
                 type: 'error',
-                text: (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail, null, 2)) + hintBlock,
+                text: (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail, null, 2)) + hintBlock + warnBlock,
               };
             }
           } finally { tfSaving.value = false; }
         };
 
         const previewTfForm = async () => {
+          if (!guardTfForm()) return;
           tfSaving.value = true; tfEditorMsg.value = null;
           try {
             const res = await fetch(`/api/transform/tasks/${tfEditId.value || 0}/preview`, {
@@ -3544,6 +3653,8 @@
         };
 
         const saveTfTask = async () => {
+          if (!guardTfForm()) return;
+          const warns = tfDocWarnings();
           tfSaving.value = true; tfEditorMsg.value = null;
           try {
             const isEdit = !!tfEditId.value;
@@ -3558,6 +3669,9 @@
             }
             closeTfEditor();
             await loadTransformTasks();
+            if (warns.length) {
+              alert('✅ 任务已保存\n\n⚠ 说明待补（不影响运行，建议尽快补齐）：\n' + warns.map(w => '  · ' + w).join('\n'));
+            }
           } finally { tfSaving.value = false; }
         };
 
@@ -4497,10 +4611,12 @@
           tfDrawerIdx, openTfDrawer, closeTfDrawer,
           loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange,
           addTfModel, removeTfModel, moveTfModel, tfModeBtn, removeTfSource,
-          addTfDescRow, tfDescCount, tfFilterSummary, tfPreviewModelKey,
+          addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay,
+          tfFilterSummary, tfPreviewModelKey,
           formatTfModel, formatTfSource,
-          TF_OPS, loadTfColumns, tfSelectedCount, isTfColChecked, toggleTfCol,
-          setTfAllCols, selectTfMatchedCols, tfColMatches, tfOpNeedsValue, genTfFilter, switchTfFilterMode,
+          TF_OPS, loadTfColumns, tfSelectedCount, tfColsSummary, tfColAll, tfColEmpty,
+          isTfColChecked, toggleTfCol,
+          setTfAllCols, selectAllTfCols, clearTfCols, selectTfMatchedCols, tfColMatches, tfOpNeedsValue, genTfFilter, switchTfFilterMode,
           validateTfForm, previewTfForm, saveTfTask, tfPreviewTask, tfRunTask,
           toggleTfHistory, loadTfRuns, toggleTfRunDetail, cancelTfRun, deleteTfRun, clearTfRuns,
           deleteTfTask, tfStatusText, writeModeBadge,

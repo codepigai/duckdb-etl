@@ -33,6 +33,7 @@ class SourceReq(BaseModel):
     read_mode: str = "materialize"       # 'scan' | 'materialize'
     columns: list[str] = []
     filter_sql: str = ""
+    filter_note: str = ""              # 过滤条件的业务说明（人工填写，导出 Git 的 sources.yml）
     decode_columns: list[str] = []
     column_descriptions: dict = {}       # 人工字段说明（source.yml 式，{列名: 中文说明}）
     description: str = ""
@@ -166,7 +167,7 @@ def _dump_config(cfg: dict) -> dict:
         "last_status": task.get("last_status", "IDLE"),
         "last_run_at": task.get("last_run_at", ""),
         "sources": [
-            {**{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "description")},
+            {**{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "filter_note", "description")},
              "is_query": bool(s["is_query"]),
              "read_mode": s["read_mode"],
              "columns": json.loads(s.get("columns") or "[]"),
@@ -200,6 +201,7 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
              "is_query": 1 if s.is_query else 0, "read_mode": s.read_mode,
              "columns": json.dumps(s.columns, ensure_ascii=False),
              "filter_sql": s.filter_sql,
+             "filter_note": s.filter_note,
              "decode_columns": json.dumps(s.decode_columns, ensure_ascii=False),
              "column_descriptions": json.dumps(s.column_descriptions or {}, ensure_ascii=False),
              "description": s.description}
@@ -290,6 +292,7 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         alias=s["alias"], datasource_id=s["datasource_id"], source_ref=s["source_ref"],
         is_query=bool(s["is_query"]), read_mode=s["read_mode"],
         columns=json.loads(s.get("columns") or "[]"), filter_sql=s.get("filter_sql") or "",
+        filter_note=s.get("filter_note") or "",
         decode_columns=json.loads(s.get("decode_columns") or "[]"),
         column_descriptions=json.loads(s.get("column_descriptions") or "{}"),
         description=s.get("description") or "") for s in cfg["sources"]]
@@ -346,10 +349,11 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
         for s in cfg["sources"]:
             db.execute(
                 "INSERT INTO transform_sources (task_id, alias, datasource_id, source_ref, is_query, "
-                "read_mode, columns, filter_sql, decode_columns, column_descriptions, description) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, s["alias"], s["datasource_id"], s["source_ref"], s["is_query"],
-                 s["read_mode"], s["columns"], s["filter_sql"], s["decode_columns"],
+                 s["read_mode"], s["columns"], s["filter_sql"], s.get("filter_note") or "",
+                 s["decode_columns"],
                  s.get("column_descriptions") or "{}", s["description"]))
         for m in cfg["models"]:
             db.execute(

@@ -132,6 +132,7 @@ def export_task_files(cfg: dict) -> str:
              "is_query": bool(s["is_query"]), "read_mode": s["read_mode"],
              "columns": json.loads(s.get("columns") or "[]"),
              "filter_sql": s.get("filter_sql") or "",
+             "filter_note": s.get("filter_note") or "",
              "decode_columns": json.loads(s.get("decode_columns") or "[]"),
              "description": s.get("description") or ""}
             for s in cfg["sources"]
@@ -169,11 +170,13 @@ def export_task_files(cfg: dict) -> str:
             lines.append(f"    description: {yq(s['description'])}")
         if s.get("filter_sql"):
             lines.append(f"    filter: {yq(s['filter_sql'])}")
+            if s.get("filter_note"):
+                lines.append(f"    filter_note: {yq(s['filter_note'])}")
         if cols:
             lines.append(f"    columns: [{', '.join(cols)}]")
         if descs:
             lines.append("    column_descriptions:")
-            for c in (cols or list(descs.keys())):
+            for c in list(cols) + [c for c in descs if c not in cols]:
                 if c in descs:
                     lines.append(f"      {c}: {yq(descs[c])}")
         lines.append("")
