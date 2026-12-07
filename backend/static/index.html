@@ -891,16 +891,16 @@
           </div>
         </div>
 
-        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
-          <table class="w-full text-sm">
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto">
+          <table class="w-full min-w-[1080px] text-sm">
             <thead>
               <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
-                <th class="px-4 py-3 font-medium">ID</th>
-                <th class="px-4 py-3 font-medium">任务</th>
-                <th class="px-4 py-3 font-medium">输入源</th>
-                <th class="px-4 py-3 font-medium">输出目标</th>
-                <th class="px-4 py-3 font-medium">最近运行</th>
-                <th class="px-4 py-3 font-medium text-right">操作</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">ID</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">任务</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">输入源</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">输出目标</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">最近运行</th>
+                <th class="px-4 py-3 font-medium text-right whitespace-nowrap">操作</th>
               </tr>
             </thead>
             <tbody>
@@ -908,46 +908,56 @@
                 <tr class="border-b border-slate-50 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
                   <td class="px-4 py-3 text-xs text-slate-400">#{{ t.id }}</td>
                   <td class="px-4 py-3">
-                    <div class="font-medium text-slate-800 dark:text-slate-100">{{ t.name }}</div>
-                    <div class="text-xs text-slate-400 truncate max-w-[220px]">{{ t.description || '—' }}</div>
+                    <div class="font-medium text-slate-800 dark:text-slate-100 truncate max-w-[200px]" :title="t.name">{{ t.name }}</div>
+                    <div class="text-xs text-slate-400 truncate max-w-[180px]" :title="t.description">{{ t.description || '—' }}</div>
                   </td>
                   <td class="px-4 py-3">
-                    <div class="flex flex-wrap gap-1">
-                      <span v-for="s in t.sources" :key="s.alias"
-                        class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300">
+                    <div class="flex items-center gap-1" :class="tfSrcExpanded[t.id] ? 'flex-wrap' : 'flex-nowrap overflow-hidden'">
+                      <span v-for="s in (tfSrcExpanded[t.id] ? t.sources : t.sources.slice(0, 2))" :key="s.alias"
+                        class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        :class="tfSrcExpanded[t.id] ? '' : 'truncate max-w-[110px]'"
+                        :title="s.alias + '（' + (s.read_mode === 'scan' ? '远程扫描' : '本地物化') + '）'">
                         {{ s.alias }}<span class="text-slate-400">·{{ s.read_mode === 'scan' ? '扫描' : '物化' }}</span>
                       </span>
+                      <button v-if="t.sources.length > 2" @click.stop="toggleTfSrc(t)" type="button"
+                        class="shrink-0 px-1.5 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-[10px] text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">
+                        {{ tfSrcExpanded[t.id] ? '▲ 收起' : '+' + (t.sources.length - 2) }}
+                      </button>
                     </div>
                   </td>
                   <td class="px-4 py-3">
                     <template v-if="t.target">
-                      <div class="text-xs font-mono text-slate-700 dark:text-slate-200">{{ getConnName(t.target.datasource_id) }}</div>
-                      <div class="text-[11px] text-slate-400 font-mono">{{ t.target.schema_name || '—' }}.{{ t.target.table_name }}
-                        <span class="ml-1 px-1 rounded" :class="writeModeBadge(t.target.write_mode)">{{ t.target.write_mode }}</span>
+                      <div class="text-xs font-mono text-slate-700 dark:text-slate-200 truncate max-w-[180px]" :title="getConnName(t.target.datasource_id)">{{ getConnName(t.target.datasource_id) }}</div>
+                      <div class="text-[11px] text-slate-400 font-mono flex items-center gap-1">
+                        <span class="truncate max-w-[150px]" :title="`${t.target.schema_name || ''}.${t.target.table_name}`">{{ t.target.schema_name || '—' }}.{{ t.target.table_name }}</span>
+                        <span class="px-1 rounded shrink-0" :class="writeModeBadge(t.target.write_mode)">{{ t.target.write_mode }}</span>
                       </div>
                     </template>
                   </td>
-                  <td class="px-4 py-3">
+                  <td class="px-4 py-3 whitespace-nowrap">
                     <template v-if="t.last_run">
                       <span :class="statusBadge(t.last_run.status)" class="px-2 py-0.5 rounded-full text-xs font-medium">{{ tfStatusText(t.last_run.status) }}</span>
-                      <div class="text-[11px] text-slate-400 mt-1">{{ t.last_run.finished_at || t.last_run.started_at }} · {{ t.last_run.duration }}s · {{ t.last_run.rows_written }} 行</div>
+                      <div class="text-[11px] text-slate-400 mt-1 whitespace-nowrap"
+                        :title="`${t.last_run.finished_at || t.last_run.started_at} · 耗时 ${t.last_run.duration}s · 写入 ${t.last_run.rows_written} 行`">
+                        {{ t.last_run.finished_at || t.last_run.started_at }}
+                      </div>
                     </template>
                     <span v-else class="text-xs text-slate-400">未运行</span>
                   </td>
                   <td class="px-4 py-3">
-                    <div class="flex items-center justify-end gap-1.5">
+                    <div class="flex items-center justify-end gap-1 flex-nowrap whitespace-nowrap">
                       <button @click="tfPreviewTask(t)" :disabled="tfBusyId === t.id"
-                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50">预览</button>
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50">预览</button>
                       <button @click="tfRunTask(t)" :disabled="tfBusyId === t.id"
-                        class="px-2.5 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50">{{ tfBusyId === t.id ? '执行中…' : '▶ 运行' }}</button>
+                        class="px-2 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50">{{ tfBusyId === t.id ? '执行中…' : '▶ 运行' }}</button>
                       <button @click="copyTfCurl(t)"
-                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📋 调度</button>
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📋 调度</button>
                       <button @click="openTfEditor(t)"
-                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">编辑</button>
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">编辑</button>
                       <button @click="toggleTfHistory(t)"
-                        class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">{{ tfHistoryId === t.id ? '收起历史' : '历史' }}</button>
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">{{ tfHistoryId === t.id ? '收起历史' : '历史' }}</button>
                       <button @click="deleteTfTask(t)"
-                        class="px-2.5 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
+                        class="px-2 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
                     </div>
                   </td>
                 </tr>
@@ -1870,7 +1880,7 @@
                 二、数据输入（{{ tfForm.sources.length }} 个，注册为 DuckDB 别名）
               </div>
               <button @click="addTfSource" type="button"
-                class="px-2.5 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加输入</button>
+                class="px-2 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加输入</button>
             </div>
 
             <div v-for="(s, i) in tfForm.sources" :key="s._uid"
@@ -2101,7 +2111,7 @@
                 三、数据模型（{{ tfForm.models.length }} 个，按序执行，每个模型写一张表）
               </div>
               <button @click="addTfModel" type="button"
-                class="px-2.5 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加模型</button>
+                class="px-2 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加模型</button>
             </div>
 
             <div v-for="(m, i) in tfForm.models" :key="m._uid"
@@ -3082,6 +3092,8 @@
         const tfEditorMsg = ref(null);
         const tfBusyId = ref(null);
         const tfHistoryId = ref(null);
+        const tfSrcExpanded = ref({});   // 任务行「输入源」展开态（收起只显示前 2 个，行高一致）
+        const toggleTfSrc = (t) => { tfSrcExpanded.value[t.id] = !tfSrcExpanded.value[t.id]; };
         const tfRuns = ref([]);
         const tfPreview = ref(null);
         const tfPreviewVisible = ref(false);
@@ -4609,6 +4621,7 @@
           toggleTable, testConnection, triggerSync, copyCurl, copyTfCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn,
           tfTasks, tfVisible, tfEditId, tfSaving, tfEditorMsg, tfBusyId, tfHistoryId, tfRuns,
+          tfSrcExpanded, toggleTfSrc,
           tfPreview, tfPreviewVisible, tfForm, tfTargetConns,
           tfDrawerIdx, openTfDrawer, closeTfDrawer,
           loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange,
