@@ -230,6 +230,9 @@ def conn_default_db(row) -> str:
 @app.on_event("startup")
 def on_startup():
     init_db()
+    # 资产库迁移（幂等）：现有转换配置自动登记 SOURCE/MODEL 资产、字段说明上移
+    from backend.assets import migrate_assets
+    migrate_assets()
 
 # 托管单文件前端页面
 @app.get("/")
@@ -881,6 +884,7 @@ def _backup_tf_source_dict(s) -> dict:
         "source_ref": s["source_ref"], "is_query": bool(s["is_query"]),
         "read_mode": s["read_mode"], "columns": json.loads(s["columns"] or "[]"),
         "filter_sql": s["filter_sql"] or "", "filter_note": s["filter_note"] if "filter_note" in s.keys() else "",
+        "asset_id": s["asset_id"] if "asset_id" in s.keys() else None,
         "decode_columns": json.loads(s["decode_columns"] or "[]"),
         "column_descriptions": json.loads(s["column_descriptions"] or "{}"),
         "description": s["description"] or "",
@@ -895,6 +899,17 @@ def _backup_tf_model_dict(m) -> dict:
         "table_name": m["table_name"], "write_mode": m["write_mode"],
         "key_columns": json.loads(m["key_columns"] or "[]"),
         "allow_empty": bool(m["allow_empty"]), "with_audit": bool(m["with_audit"]),
+    }
+
+
+def _backup_asset_dict(a, columns: list) -> dict:
+    return {
+        "id": a["id"], "asset_type": a["asset_type"] or "SOURCE", "name": a["name"],
+        "datasource_id": a["datasource_id"], "schema_name": a["schema_name"] or "",
+        "source_ref": a["source_ref"], "is_query": bool(a["is_query"]),
+        "description": a["description"] or "",
+        "producer_task_id": a["producer_task_id"], "producer_model_key": a["producer_model_key"] or "",
+        "columns": columns,
     }
 
 
@@ -932,10 +947,13 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
         task_rows = db.execute("SELECT * FROM tasks ORDER BY id").fetchall()
         table_rows = db.execute("SELECT * FROM task_tables ORDER BY task_id, id").fetchall()
     tf_tasks, tf_sources, tf_models = [], [], []
+    asset_rows, asset_cols = [], []
     if transform:
         tf_tasks = db.execute("SELECT * FROM transform_tasks ORDER BY id").fetchall()
         tf_sources = db.execute("SELECT * FROM transform_sources ORDER BY task_id, id").fetchall()
         tf_models = db.execute("SELECT * FROM transform_models ORDER BY task_id, seq, id").fetchall()
+        asset_rows = db.execute("SELECT * FROM data_assets ORDER BY id").fetchall()
+        asset_cols = db.execute("SELECT * FROM data_asset_columns ORDER BY asset_id, id").fetchall()
     db.close()
 
     tf_src_by_task, tf_model_by_task = {}, {}
@@ -943,6 +961,11 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
         tf_src_by_task.setdefault(s["task_id"], []).append(_backup_tf_source_dict(s))
     for m in tf_models:
         tf_model_by_task.setdefault(m["task_id"], []).append(_backup_tf_model_dict(m))
+    cols_by_asset = {}
+    for c in asset_cols:
+        cols_by_asset.setdefault(c["asset_id"], []).append(
+            {"column_name": c["column_name"], "data_type": c["data_type"] or "",
+             "description": c["description"] or ""})
 
     tbls_by_task = {}
     for t in table_rows:
@@ -972,6 +995,7 @@ def backup_export(sources: bool = True, targets: bool = True, tasks: bool = True
             }
             for t in tf_tasks
         ],
+        "data_assets": [_backup_asset_dict(a, cols_by_asset.get(a["id"], [])) for a in asset_rows],
     }
     if with_secrets and conn_rows:
         # 连接凭据只存于 .env：按各连接的环境变量前缀收集（备份文件将含明文密码）
@@ -1081,7 +1105,7 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
 
     summary = {"connections": {"deleted": 0, "inserted": 0},
                "tasks": {"deleted": 0, "inserted": 0, "tables": 0},
-               "transform": {"deleted": 0, "inserted": 0, "sources": 0, "models": 0},
+               "transform": {"deleted": 0, "inserted": 0, "sources": 0, "models": 0, "assets": 0},
                "env_written": 0, "env_cleaned": 0}
 
     # --- 1. 任务整体替换（先任务后连接，引用不悬空；日志仅清理被删除任务的） ---
@@ -1131,6 +1155,26 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
         db.execute("DELETE FROM transform_sources")
         db.execute("DELETE FROM transform_tasks")
         summary["transform"]["deleted"] = len(del_tf_ids)
+        # 数据资产（字段字典随备份恢复，输入的 asset_id 引用保持有效）
+        db.execute("DELETE FROM data_asset_columns")
+        db.execute("DELETE FROM data_assets")
+        for a in payload.get("data_assets") or []:
+            db.execute(
+                "INSERT INTO data_assets (id, asset_type, name, datasource_id, schema_name, source_ref, "
+                "is_query, description, producer_task_id, producer_model_key, created_at, updated_at) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (a["id"], a.get("asset_type") or "SOURCE", a["name"], a["datasource_id"],
+                 a.get("schema_name") or "", a["source_ref"], 1 if a.get("is_query") else 0,
+                 a.get("description") or "", a.get("producer_task_id"),
+                 a.get("producer_model_key") or "", time.strftime("%Y-%m-%d %H:%M:%S"),
+                 time.strftime("%Y-%m-%d %H:%M:%S")),
+            )
+            summary["transform"]["assets"] = summary["transform"].get("assets", 0) + 1
+            for c in a.get("columns") or []:
+                db.execute(
+                    "INSERT INTO data_asset_columns (asset_id, column_name, data_type, description) "
+                    "VALUES (?, ?, ?, ?)",
+                    (a["id"], c["column_name"], c.get("data_type") or "", c.get("description") or ""))
         for t in tf_p:
             db.execute(
                 "INSERT INTO transform_tasks (id, name, description, enabled, resources, "
@@ -1142,15 +1186,16 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
             for s in t.get("sources") or []:
                 db.execute(
                     "INSERT INTO transform_sources (id, task_id, alias, datasource_id, source_ref, is_query, "
-                    "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description) "
-                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description, "
+                    "asset_id) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                     (s["id"], t["id"], s["alias"], s["datasource_id"], s["source_ref"],
                      1 if s.get("is_query") else 0, s.get("read_mode") or "materialize",
                      json.dumps(s.get("columns") or [], ensure_ascii=False), s.get("filter_sql") or "",
                      s.get("filter_note") or "",
                      json.dumps(s.get("decode_columns") or [], ensure_ascii=False),
                      json.dumps(s.get("column_descriptions") or {}, ensure_ascii=False),
-                     s.get("description") or ""),
+                     s.get("description") or "", s.get("asset_id")),
                 )
                 summary["transform"]["sources"] += 1
             for m in t.get("models") or []:

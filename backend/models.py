@@ -202,6 +202,31 @@ def init_db():
         allow_empty INTEGER DEFAULT 0,
         with_audit INTEGER DEFAULT 1
     );
+
+    -- 16. 数据资产（跨任务共享的表：源头表/视图 + 转换模型产出表，统一字段字典）
+    CREATE TABLE IF NOT EXISTS data_assets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        asset_type TEXT DEFAULT 'SOURCE',   -- 'SOURCE' 源头表/视图 | 'MODEL' 转换模型产出表
+        name TEXT NOT NULL,                 -- 展示名（默认表名）
+        datasource_id INTEGER NOT NULL,     -- connections.id（SOURCE=源库连接；MODEL=输出目标连接）
+        schema_name TEXT DEFAULT '',
+        source_ref TEXT NOT NULL,           -- SOURCE: [库.]schema.表 | MODEL: 表名
+        is_query INTEGER DEFAULT 0,         -- 查询输入不登记资产（任务私有）
+        description TEXT DEFAULT '',        -- 业务说明（人工维护）
+        producer_task_id INTEGER,           -- MODEL: 产出任务（SOURCE 为空）
+        producer_model_key TEXT DEFAULT '', -- MODEL: 产出模型
+        created_at TEXT DEFAULT '',
+        updated_at TEXT DEFAULT ''
+    );
+
+    -- 17. 资产字段字典（列业务说明：任务侧共享联动，任务级覆盖优先）
+    CREATE TABLE IF NOT EXISTS data_asset_columns (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        asset_id INTEGER NOT NULL,
+        column_name TEXT NOT NULL,
+        data_type TEXT DEFAULT '',
+        description TEXT DEFAULT ''
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
@@ -214,6 +239,7 @@ def init_db():
         "ALTER TABLE tasks ADD COLUMN dst_prefix TEXT DEFAULT 'ods_'",
         "ALTER TABLE transform_sources ADD COLUMN column_descriptions TEXT DEFAULT '{}'",
         "ALTER TABLE transform_sources ADD COLUMN filter_note TEXT DEFAULT ''",
+        "ALTER TABLE transform_sources ADD COLUMN asset_id INTEGER DEFAULT NULL",
         "ALTER TABLE transform_task_versions ADD COLUMN change_note TEXT DEFAULT ''",
     ):
         try:

@@ -24,6 +24,7 @@ import threading
 import duckdb
 from datetime import datetime
 from backend.models import get_db
+from backend import assets as bassets
 from backend.engine import (
     render_env,
     attach_mssql_db,
@@ -840,6 +841,7 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
                 _check_stop(state)
                 result_cols, _rows = execute_model(con, m, out_table, logs, state, model_runs)
                 check_result_schema(key, result_cols, logs)
+                bassets.sync_model_columns(task_id, key, result_cols)   # MODEL 资产字典补齐列名/类型
                 conn_row, alias = target_conns[m["datasource_id"]]
                 sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 written = publish(con, out_table, m, conn_row, alias, logs, sync_ts, pub_state)

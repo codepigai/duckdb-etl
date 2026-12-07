@@ -98,6 +98,11 @@
   rows_written、logs）、`transform_step_runs`（按模型记录状态/行数/耗时/错误）、
   `transform_task_versions`（version、summary、change_note 业务变更说明、snapshot）
   （旧 `transform_steps`/`transform_targets` 保留兼容，启动时一次性迁移到 transform_models）
+- **数据资产（跨任务共享）**：`data_assets`（asset_type SOURCE 源头表/视图 | MODEL 模型产出表、
+  name、datasource_id、schema_name、source_ref、description、producer_task_id/producer_model_key）、
+  `data_asset_columns`（字段字典：column_name、data_type、description）；
+  `transform_sources.asset_id` 引用资产（NULL=任务私有输入）；
+  说明合并=资产字典+任务覆盖（覆盖优先），启动时 migrate_assets 幂等迁移存量配置
 
 ## 7. API 一览
 
@@ -128,6 +133,10 @@ GET `/tasks/{id}/run`（**GET 触发入口**：供 Superset 等看板 markdown `
 浏览器 Accept:text/html 返回可视化结果页（状态/行数/模型明细/日志尾部+重新获取按钮），其余客户端返回与 POST 相同 JSON）、
 GET `/tasks/{id}/runs`、GET `/runs/{run_id}`（含 config_snapshot 与逐步骤）、GET `/runs/{run_id}/logs`、
 POST `/runs/{run_id}/cancel`（超时同理由看门狗 interrupt）、DELETE `/runs/{run_id}`、DELETE `/tasks/{id}/runs`
+**数据资产/血缘（`/api/transform/*`）**：GET `/assets`（列表含引用数/说明完备度）、GET `/assets/{id}`
+（字段字典+引用明细+差异提示）、POST `/assets`（登记公共资产）、PUT `/assets/{id}`（改字典，引用任务联动）、
+DELETE（被引用/模型产出拒绝）、GET `/lineage`（资产→任务输入→模型含依赖→产出资产）；
+模型产出表保存任务时自动登记 MODEL 资产，运行后自动补字典列名/类型
 **转换任务版本/Git（`/api/transform/*`）**：GET `/tasks/{id}/versions`、GET `/tasks/{id}/versions/{v}`（快照+模型 SQL）、
 POST `/tasks/{id}/versions/{v}/restore`（回滚为新版本，历史不丢失）；GET/PUT `/git/config`（GIT_REPO_URL/GIT_TOKEN/
 GIT_USERNAME/GIT_BRANCH 写 .env，令牌留空保持）、POST `/tasks/{id}/git-sync`、POST `/git/sync-all`（手动触发：
@@ -209,6 +218,24 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
 - **TIMESTAMPTZ 时区语义（2026-12）**：模型输出 TIMESTAMPTZ（如 `now()`）落库 datetimeoffset
   且按 UTC 存储，显示会差 8 小时；要本地墙钟时间写 `CAST(now() AS TIMESTAMP)`（落 datetime2）。
   结果校验对 TIMESTAMPTZ 输出列自动 WARN 提示（transform_engine.check_result_schema）
+- **数据资产与血缘（2026-12 新增）**：侧栏「数据资产」页统一管理跨任务共享的表——SOURCE（源头表/视图，
+  **显式共享**：任务里「存为公共资产」/「从资产库选」才成为资产）与 MODEL（模型产出表，保存任务自动登记、
+  运行后补字典列名）。字段字典一处维护、引用任务联动生效，任务级说明为覆盖层（编辑器标「共享/覆盖」徽标）；
+  资产**删除 = 取消与任务的关联**（字典说明回写任务级不丢失）；详情页含引用明细与差异警示，
+  「血缘视图」显示**全部输入表**（连接+表去重，📚=资产）→ 任务 → 产出表（模型间依赖、跨任务下游消费），
+  **图谱/表格双视图**：图谱为 force-graph 散点（vendor 本地化 force-graph.min.js），单击节点聚焦
+  上下游链路（无关节点淡化 12%）、只看上游/下游、搜索定位、类型/任务/仅资产筛选（仅资产保留
+  相连任务节点；过滤后自动取景）、拖拽/缩放/hover 详情，资产详情「🔗 在图谱中查看」跳转聚焦；
+  布局约定：输入/资产表聚左、任务聚右、产出表最右（种子+自定义列向约束力）；复位=清聚焦+重新取景。
+  **点击选中为自实现**（pointerdown/up 位移<6px + 几何拾取）——该构建 force-graph 的 pointermove
+  门控会把按下后的轻微移动判成拖拽、吃掉 onNodeClick；图谱配色跟随暗色模式（背景/节点色
+  随主题切换重绘、不重排不取景）；**小图力模拟到不了稳态会持续漂移**——
+  过滤/聚焦视图固定节点坐标（fx/fy 沿用全图布局）保证稳定，全图首渲染自然布局后取景（引擎停止+延时兜底）。
+  备份/恢复含资产库。同步任务的表设计兼容、暂未接入
+- **转换编辑器性能（2026-12 修复）**：① CodeMirror 实例改为注册表统一销毁（折叠卡片 v-if 卸载后
+  DOM 查找回收不到，旧实现每次开关泄漏实例→越用越慢）；② 远程元数据（/tables /columns 打源库）
+  改**缓存 + 懒加载**（展开输入卡片才拉，同连接去重、结果按会话缓存）——修复"点编辑没响应"：
+  旧实现每次开编辑器发 22 个远程元数据请求，塞满浏览器每域名 6 并发连接池，后续点击排队 8 秒+
 
 ## 9. 已知技术债 / 待办
 

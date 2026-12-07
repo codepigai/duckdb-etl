@@ -17,6 +17,7 @@ from pydantic import BaseModel
 from backend.models import get_db
 from backend import transform_engine as te
 from backend import transform_git as tg
+from backend import assets as bassets
 
 router = APIRouter(prefix="/api/transform", tags=["transform"])
 
@@ -37,8 +38,9 @@ class SourceReq(BaseModel):
     filter_sql: str = ""
     filter_note: str = ""              # 过滤条件的业务说明（人工填写，导出 Git 的 sources.yml）
     decode_columns: list[str] = []
-    column_descriptions: dict = {}       # 人工字段说明（source.yml 式，{列名: 中文说明}）
+    column_descriptions: dict = {}       # 任务级字段说明（资产字典之上的覆盖层）
     description: str = ""
+    asset_id: int | None = None          # 数据资产引用（NULL=任务私有输入）
 
 
 class ModelReq(BaseModel):
@@ -157,9 +159,31 @@ def _task_row(task_id: int):
 
 
 def _dump_config(cfg: dict) -> dict:
-    """引擎 cfg 结构（{task, sources, models}）→ API 展示结构"""
+    """引擎 cfg 结构（{task, sources, models}）→ API 展示结构。
+    字段说明合并：资产字典 + 任务覆盖（覆盖优先），另带 asset_* 供前端标注来源"""
     task = cfg["task"]
     res = task.get("resources") or {}
+    db = get_db()
+    try:
+        srcs = []
+        for s in cfg["sources"]:
+            info = bassets.resolve_source_asset(db, s)
+            overrides = json.loads(s.get("column_descriptions") or "{}")
+            srcs.append({
+                **{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "filter_note", "description")},
+                "is_query": bool(s["is_query"]),
+                "read_mode": s["read_mode"],
+                "columns": json.loads(s.get("columns") or "[]"),
+                "decode_columns": json.loads(s.get("decode_columns") or "[]"),
+                "asset_id": s.get("asset_id"),
+                "asset_type": info["asset_type"],
+                "asset_name": info["asset_name"],
+                "asset_descriptions": info["asset_descriptions"],
+                "column_descriptions": {**info["asset_descriptions"],
+                                        **{c: d for c, d in overrides.items() if str(d or "").strip()}},
+            })
+    finally:
+        db.close()
     return {
         "id": task["id"],
         "name": task["name"],
@@ -168,15 +192,7 @@ def _dump_config(cfg: dict) -> dict:
         "resources": res if isinstance(res, dict) else json.loads(res or "{}"),
         "last_status": task.get("last_status", "IDLE"),
         "last_run_at": task.get("last_run_at", ""),
-        "sources": [
-            {**{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "filter_note", "description")},
-             "is_query": bool(s["is_query"]),
-             "read_mode": s["read_mode"],
-             "columns": json.loads(s.get("columns") or "[]"),
-             "decode_columns": json.loads(s.get("decode_columns") or "[]"),
-             "column_descriptions": json.loads(s.get("column_descriptions") or "{}")}
-            for s in cfg["sources"]
-        ],
+        "sources": srcs,
         "models": [
             {**{k: m[k] for k in ("seq", "model_key", "name", "description", "sql_text",
                                   "datasource_id", "schema_name", "table_name", "write_mode")},
@@ -204,6 +220,7 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
              "columns": json.dumps(s.columns, ensure_ascii=False),
              "filter_sql": s.filter_sql,
              "filter_note": s.filter_note,
+             "asset_id": s.asset_id,
              "decode_columns": json.dumps(s.decode_columns, ensure_ascii=False),
              "column_descriptions": json.dumps(s.column_descriptions or {}, ensure_ascii=False),
              "description": s.description}
@@ -295,6 +312,7 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         is_query=bool(s["is_query"]), read_mode=s["read_mode"],
         columns=json.loads(s.get("columns") or "[]"), filter_sql=s.get("filter_sql") or "",
         filter_note=s.get("filter_note") or "",
+        asset_id=s.get("asset_id"),
         decode_columns=json.loads(s.get("decode_columns") or "[]"),
         column_descriptions=json.loads(s.get("column_descriptions") or "{}"),
         description=s.get("description") or "") for s in cfg["sources"]]
@@ -349,15 +367,29 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
                  json.dumps(req.resources or {}, ensure_ascii=False)))
             task_id = cur.lastrowid
         for s in cfg["sources"]:
+            descs = json.loads(s.get("column_descriptions") or "{}")
+            cols = json.loads(s.get("columns") or "[]")
+            aid = s.get("asset_id")
+            if not s.get("is_query") and not aid:
+                # 输入=别的任务模型产出表时自动挂接 MODEL 资产（消费链）；
+                # SOURCE 资产为显式共享（任务里「存为公共资产」），不自动登记
+                aid = bassets.match_model_asset(db, s["datasource_id"], s["source_ref"])
+            if aid:
+                shared = bassets.asset_columns(db, aid)
+                bassets.merge_asset_columns(db, aid, [(c, "") for c in cols], descs)
+                # 与资产字典一致的说明不进覆盖层（保持共享联动）
+                descs = {c: d for c, d in descs.items() if (shared.get(c) or "") != (d or "").strip()}
             db.execute(
                 "INSERT INTO transform_sources (task_id, alias, datasource_id, source_ref, is_query, "
-                "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description, "
+                "asset_id) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, s["alias"], s["datasource_id"], s["source_ref"], s["is_query"],
                  s["read_mode"], s["columns"], s["filter_sql"], s.get("filter_note") or "",
                  s["decode_columns"],
-                 s.get("column_descriptions") or "{}", s["description"]))
+                 json.dumps(descs, ensure_ascii=False), s["description"], aid))
         for m in cfg["models"]:
+            bassets.upsert_model_asset(db, task_id, m)   # 模型产出表自动登记 MODEL 资产
             db.execute(
                 "INSERT INTO transform_models (task_id, seq, model_key, name, description, sql_text, "
                 "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit) "
@@ -868,3 +900,161 @@ def git_sync_all(req: GitSyncReq = GitSyncReq()):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return res
+
+
+# ---------------------------------------------------------------------------
+# 数据资产（跨任务共享的表配置 + 字段字典 + 血缘）
+# ---------------------------------------------------------------------------
+
+class AssetColumnReq(BaseModel):
+    column_name: str
+    data_type: str = ""
+    description: str = ""
+
+
+class AssetReq(BaseModel):
+    name: str = ""
+    description: str = ""
+    columns: list[AssetColumnReq] = []
+
+
+class AssetCreateReq(BaseModel):
+    datasource_id: int
+    source_ref: str
+    name: str = ""
+    description: str = ""
+    columns: list[str] = []
+    column_descriptions: dict = {}
+
+
+def _asset_dict(db, a) -> dict:
+    cols = [dict(r) for r in db.execute(
+        "SELECT column_name, data_type, description FROM data_asset_columns "
+        "WHERE asset_id=? ORDER BY id", (a["id"],))]
+    refs = db.execute("SELECT COUNT(*) FROM transform_sources WHERE asset_id=?", (a["id"],)).fetchone()[0]
+    producer = None
+    if a["producer_task_id"]:
+        t = db.execute("SELECT name FROM transform_tasks WHERE id=?", (a["producer_task_id"],)).fetchone()
+        producer = {"task_id": a["producer_task_id"], "task_name": t["name"] if t else "（任务已删除）",
+                    "model_key": a["producer_model_key"] or ""}
+    return {"id": a["id"], "asset_type": a["asset_type"] or "SOURCE", "name": a["name"],
+            "datasource_id": a["datasource_id"], "schema_name": a["schema_name"] or "",
+            "source_ref": a["source_ref"], "is_query": bool(a["is_query"]),
+            "description": a["description"] or "", "columns": cols,
+            "refs": refs, "producer": producer,
+            "updated_at": a["updated_at"] if "updated_at" in a.keys() else ""}
+
+
+@router.get("/assets")
+def list_assets(q: str = "", type: str = ""):
+    """资产列表：SOURCE（源头表/视图）+ MODEL（模型产出表），含引用数与字段字典完备度"""
+    db = get_db()
+    try:
+        out = []
+        for a in db.execute("SELECT * FROM data_assets ORDER BY asset_type, name").fetchall():
+            if type and a["asset_type"] != type:
+                continue
+            if q and q.lower() not in f"{a['name']} {a['source_ref']}".lower():
+                continue
+            out.append(_asset_dict(db, a))
+        return out
+    finally:
+        db.close()
+
+
+@router.get("/assets/{asset_id}")
+def get_asset(asset_id: int):
+    """资产详情：字段字典 + 引用明细（哪些任务/输入在用、覆盖与过滤差异）"""
+    db = get_db()
+    try:
+        a = db.execute("SELECT * FROM data_assets WHERE id=?", (asset_id,)).fetchone()
+        if not a:
+            raise HTTPException(status_code=404, detail=f"资产 ID={asset_id} 不存在")
+        out = _asset_dict(db, a)
+        refs = []
+        for s in db.execute(
+                "SELECT s.*, t.name AS task_name FROM transform_sources s "
+                "JOIN transform_tasks t ON t.id = s.task_id WHERE s.asset_id=? ORDER BY s.task_id",
+                (asset_id,)).fetchall():
+            overrides = json.loads(s["column_descriptions"] or "{}")
+            refs.append({"task_id": s["task_id"], "task_name": s["task_name"], "alias": s["alias"],
+                         "columns": json.loads(s["columns"] or "[]"),
+                         "filter_sql": s["filter_sql"] or "",
+                         "overrides": overrides,
+                         "description": s["description"] or ""})
+        out["references"] = refs
+        return out
+    finally:
+        db.close()
+
+
+@router.post("/assets")
+def create_asset(req: AssetCreateReq):
+    """登记公共资产（把某张表的配置收进资产库），返回 asset_id"""
+    db = get_db()
+    try:
+        aid = bassets.upsert_source_asset(db, req.datasource_id, req.source_ref,
+                                          req.columns, req.column_descriptions,
+                                          description=req.description or "")
+        if req.name:
+            db.execute("UPDATE data_assets SET name=? WHERE id=?", (req.name, aid))
+        db.commit()
+        return {"asset_id": aid, "message": f"资产登记成功（ID={aid}）"}
+    finally:
+        db.close()
+
+
+@router.put("/assets/{asset_id}")
+def update_asset(asset_id: int, req: AssetReq):
+    """更新资产：名称/业务说明/字段字典（字典说明是共享层，改动对所有引用任务生效）"""
+    db = get_db()
+    try:
+        a = db.execute("SELECT * FROM data_assets WHERE id=?", (asset_id,)).fetchone()
+        if not a:
+            raise HTTPException(status_code=404, detail=f"资产 ID={asset_id} 不存在")
+        if req.name:
+            db.execute("UPDATE data_assets SET name=?, updated_at=? WHERE id=?",
+                       (req.name, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), asset_id))
+        db.execute("UPDATE data_assets SET description=?, updated_at=? WHERE id=?",
+                   (req.description or "", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), asset_id))
+        for c in req.columns:
+            cur = db.execute(
+                "UPDATE data_asset_columns SET data_type=?, description=? "
+                "WHERE asset_id=? AND column_name=?",
+                (c.data_type or "", c.description or "", asset_id, c.column_name))
+            if cur.rowcount == 0:
+                db.execute(
+                    "INSERT INTO data_asset_columns (asset_id, column_name, data_type, description) "
+                    "VALUES (?, ?, ?, ?)", (asset_id, c.column_name, c.data_type or "", c.description or ""))
+        db.commit()
+        return {"message": f"资产 #{asset_id} 已更新（引用任务的字段说明联动生效）"}
+    finally:
+        db.close()
+
+
+@router.delete("/assets/{asset_id}")
+def delete_asset(asset_id: int):
+    """删除资产 = 取消与转换任务的关联：
+    字典说明回写到各引用输入（覆盖优先不丢信息）→ 解除引用 → 删资产。
+    MODEL 资产删除后，产出任务下次保存时会重新登记"""
+    db = get_db()
+    try:
+        a = db.execute("SELECT * FROM data_assets WHERE id=?", (asset_id,)).fetchone()
+        if not a:
+            raise HTTPException(status_code=404, detail=f"资产 ID={asset_id} 不存在")
+        n = bassets.unlink_and_delete_asset(db, asset_id)
+        db.commit()
+        note = "（模型产出资产在产出任务下次保存时会重新登记）" if a["asset_type"] == "MODEL" else ""
+        return {"message": f"资产 #{asset_id} 已删除，解除 {n} 个任务输入关联（说明已回写任务级）{note}"}
+    finally:
+        db.close()
+
+
+@router.get("/lineage")
+def get_lineage():
+    """数据血缘：资产 → 任务输入 → 模型（含模型间依赖）→ 模型产出资产"""
+    db = get_db()
+    try:
+        return bassets.lineage(db)
+    finally:
+        db.close()

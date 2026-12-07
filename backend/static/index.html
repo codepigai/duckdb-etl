@@ -15,6 +15,7 @@
   <script src="/static/vendor/codemirror/sql.min.js"></script>
   <script src="/static/vendor/codemirror/show-hint.min.js"></script>
   <script src="/static/vendor/codemirror/sql-formatter.min.js"></script>
+  <script src="/static/vendor/force-graph.min.js"></script>
   <style>
     /* SQL 自动补全下拉（暗色适配 + 分类标识） */
     .CodeMirror-hints {
@@ -115,6 +116,11 @@
           :class="activeMenu === 'transform' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🧩</span> 转换任务 (Transform)
+        </button>
+        <button @click="activeMenu = 'assets'; loadAssets()"
+          :class="activeMenu === 'assets' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>📚</span> 数据资产 (Assets)
         </button>
         <button @click="activeMenu = 'sources'; loadConnections()"
           :class="activeMenu === 'sources' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
@@ -1110,6 +1116,274 @@
         </div>
       </div>
 
+      <!-- ==================== 数据资产（共享表配置 + 字段字典 + 血缘） ==================== -->
+      <div v-if="activeMenu === 'assets'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6 flex items-start justify-between gap-4">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">数据资产</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">跨任务共享的表配置与字段字典（源头表 + 模型产出表）：说明改一处，所有引用任务联动生效</p>
+          </div>
+          <div class="flex items-center gap-2">
+            <button @click="toggleAssetView()"
+              class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
+              {{ assetView === 'lineage' ? '📋 资产列表' : '🔗 血缘视图' }}
+            </button>
+            <button @click="loadAssets"
+              class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
+              ↻ 刷新
+            </button>
+          </div>
+        </div>
+
+        <!-- 血缘视图：图谱（force-graph 散点）/ 表格 双视图 -->
+        <div v-if="assetView === 'lineage'" class="space-y-4">
+          <!-- 图谱工具栏 -->
+          <div class="flex items-center gap-2 flex-wrap bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm px-3 py-2">
+            <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+              <button @click="lineageView = 'graph'; renderTfGraph()"
+                :class="lineageView === 'graph' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                class="px-3 py-1.5 whitespace-nowrap">🗺 图谱</button>
+              <button @click="lineageView = 'table'"
+                :class="lineageView === 'table' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                class="px-3 py-1.5 whitespace-nowrap">📋 表格</button>
+            </div>
+            <template v-if="lineageView === 'graph'">
+              <input v-model="graphQuery" @keydown.enter="graphSearch" placeholder="搜索表 / 任务…回车定位"
+                class="w-52 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none" />
+              <button @click="graphFocusDir('up')" title="聚焦当前选中节点的全部上游链路"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">只看上游</button>
+              <button @click="graphFocusDir('down')" title="聚焦当前选中节点的全部下游链路"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">只看下游</button>
+              <button @click="graphClear"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 whitespace-nowrap">复位</button>
+              <span class="text-slate-300 dark:text-slate-600">|</span>
+              <button @click="toggleGraphKind('input')" :class="graphKindCls('input')"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">输入表</button>
+              <button @click="toggleGraphKind('task')" :class="graphKindCls('task')"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">任务</button>
+              <button @click="toggleGraphKind('output')" :class="graphKindCls('output')"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">产出表</button>
+              <button @click="graphFilters.assetOnly = !graphFilters.assetOnly; graphReframe()"
+                :class="graphFilters.assetOnly ? 'bg-emerald-600 text-white border-emerald-600' : 'border-slate-200 dark:border-slate-700 text-slate-500'"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">📚 仅资产</button>
+              <template v-if="graphTaskOptions.length > 1">
+                <span class="text-slate-300 dark:text-slate-600">|</span>
+                <button v-for="t in graphTaskOptions" :key="t.id" @click="toggleGraphTask(t.id)"
+                  :class="graphFilters.tasks.includes(t.id) ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-500'"
+                  class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">{{ t.name }}</button>
+              </template>
+            </template>
+          </div>
+
+          <!-- 图谱画布 -->
+          <div v-show="lineageView === 'graph'" id="tf-graph"
+            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden" style="height: 640px;"></div>
+
+          <template v-if="lineageView === 'table'">
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto">
+            <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
+              <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">📥 输入表（{{ (lineageData ? lineageData.inputs : []).length }} 张，每张只出现一次；📚 = 共享资产）</h2>
+            </div>
+            <table class="w-full min-w-[760px] text-sm">
+              <thead>
+                <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
+                  <th class="px-4 py-2.5 font-medium whitespace-nowrap w-[320px]">表</th>
+                  <th class="px-4 py-2.5 font-medium whitespace-nowrap">使用它的任务</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="i in (lineageData ? lineageData.inputs : [])" :key="i.datasource_id + '.' + i.table"
+                  class="border-b border-slate-50 dark:border-slate-800/60 last:border-0">
+                  <td class="px-4 py-2.5">
+                    <div class="flex items-center gap-1.5">
+                      <span v-if="i.asset_id" class="text-emerald-500" title="共享资产（说明联动）">📚</span>
+                      <span class="font-mono text-xs text-slate-800 dark:text-slate-100 truncate max-w-[220px]" :title="i.source_ref">{{ i.table }}</span>
+                      <span v-if="i.producer" class="shrink-0 px-1.5 py-0.5 rounded bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-300 text-[10px] whitespace-nowrap"
+                        :title="'该表由任务「' + i.producer.task_name + '」的模型 ' + i.producer.model_key + ' 产出'">
+                        产出: 任务#{{ i.producer.task_id }}·{{ i.producer.model_key }}
+                      </span>
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span v-for="(c, ci) in i.consumers" :key="ci"
+                        class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap"
+                        :title="`别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? ' · 过滤: ' + c.filter_sql : '')">
+                        {{ c.task_name }}<span class="text-slate-400 font-mono">（{{ c.alias }}·{{ c.cols }}列）</span>
+                      </span>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!(lineageData && lineageData.inputs.length)"><td colspan="2" class="px-4 py-4 text-center text-xs text-slate-400">暂无输入</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto">
+            <div class="px-4 py-3 border-b border-slate-100 dark:border-slate-800">
+              <h2 class="text-sm font-semibold text-slate-700 dark:text-slate-200">📤 产出表（{{ (lineageData ? lineageData.outputs : []).length }} 张，模型写出）</h2>
+            </div>
+            <table class="w-full min-w-[760px] text-sm">
+              <thead>
+                <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
+                  <th class="px-4 py-2.5 font-medium whitespace-nowrap w-[320px]">产出表</th>
+                  <th class="px-4 py-2.5 font-medium whitespace-nowrap">产出方（任务·模型）</th>
+                  <th class="px-4 py-2.5 font-medium whitespace-nowrap">下游消费</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="o in (lineageData ? lineageData.outputs : [])" :key="o.task_id + '.' + o.model_key"
+                  class="border-b border-slate-50 dark:border-slate-800/60 last:border-0">
+                  <td class="px-4 py-2.5">
+                    <div class="flex items-center gap-1.5">
+                      <span v-if="o.asset_id" class="text-emerald-500" title="模型产出资产">📚</span>
+                      <span class="font-mono text-xs text-slate-800 dark:text-slate-100 truncate max-w-[240px]">{{ o.schema_name ? o.schema_name + '.' : '' }}{{ o.table_name }}</span>
+                    </div>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <span class="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950/60 text-indigo-600 dark:text-indigo-300 text-[11px]">
+                      {{ o.task_name }} · {{ o.model_key }}<template v-if="o.name">（{{ o.name }}）</template>
+                    </span>
+                    <span v-if="o.model_refs.length" class="ml-1 px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 text-[10px]"
+                      :title="'依赖上游模型: ' + o.model_refs.join(', ')">
+                      模型依赖 {{ o.model_key }}←{{ o.model_refs.join(',') }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-2.5">
+                    <div class="flex items-center gap-1.5 flex-wrap">
+                      <span v-for="(c, ci) in o.consumers" :key="ci"
+                        class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300 text-[11px] whitespace-nowrap">
+                        {{ c.task_name }}<span class="opacity-70 font-mono">（{{ c.alias }}）</span>
+                      </span>
+                      <span v-if="!o.consumers.length" class="text-[11px] text-slate-400">—</span>
+                    </div>
+                  </td>
+                </tr>
+                <tr v-if="!(lineageData && lineageData.outputs.length)"><td colspan="3" class="px-4 py-4 text-center text-xs text-slate-400">暂无模型产出</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div class="text-xs text-slate-400 leading-relaxed pt-1">
+            <p>💡 输入表按「连接 + 表」去重，被多个任务使用时只出现一次；带 📚 的是共享资产（字段说明联动），其余为任务私有输入。</p>
+            <p>「产出: 任务#X·模型」标注该表由哪个模型写出——其他任务消费它时即形成跨任务链路，见「下游消费」列。</p>
+          </div>
+          </template>
+        </div>
+
+        <!-- 资产列表 -->
+        <div v-else class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-x-auto">
+          <table class="w-full min-w-[980px] text-sm">
+            <thead>
+              <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
+                <th class="px-4 py-3 font-medium whitespace-nowrap">类型</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">资产（表）</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">连接</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">业务说明</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">引用</th>
+                <th class="px-4 py-3 font-medium whitespace-nowrap">字段说明</th>
+                <th class="px-4 py-3 font-medium text-right whitespace-nowrap">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="a in assetList" :key="a.id">
+                <tr class="border-b border-slate-50 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
+                  <td class="px-4 py-3 whitespace-nowrap">
+                    <span class="px-1.5 py-0.5 rounded text-[10px] font-medium"
+                      :class="a.asset_type === 'MODEL' ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'">
+                      {{ a.asset_type === 'MODEL' ? '模型产出' : '源头表' }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3">
+                    <div class="font-mono text-xs text-slate-800 dark:text-slate-100 truncate max-w-[240px]" :title="a.schema_name ? a.schema_name + '.' + a.source_ref : a.source_ref">
+                      {{ a.schema_name ? a.schema_name + '.' : '' }}{{ a.source_ref }}
+                    </div>
+                    <div v-if="a.producer" class="text-[10px] text-violet-500">由任务 #{{ a.producer.task_id }}「{{ a.producer.task_name }}」模型 {{ a.producer.model_key }} 产出</div>
+                  </td>
+                  <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">{{ getConnName(a.datasource_id) }}</td>
+                  <td class="px-4 py-3 text-xs text-slate-500"><div class="truncate max-w-[220px]" :title="a.description">{{ a.description || '—' }}</div></td>
+                  <td class="px-4 py-3 text-xs whitespace-nowrap">
+                    <span class="px-1.5 py-0.5 rounded"
+                      :class="a.refs ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-400'">
+                      {{ a.refs }} 个输入
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-xs whitespace-nowrap">
+                    <span :class="(a.columns.filter(c => (c.description || '').trim()).length === a.columns.length && a.columns.length) ? 'text-emerald-600 dark:text-emerald-300' : 'text-amber-600 dark:text-amber-300'">
+                      {{ a.columns.filter(c => (c.description || '').trim()).length }} / {{ a.columns.length }}
+                    </span>
+                  </td>
+                  <td class="px-4 py-3 text-right whitespace-nowrap">
+                    <div class="flex items-center justify-end gap-1.5 flex-nowrap">
+                      <button @click="toggleAsset(a)"
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition whitespace-nowrap">
+                        {{ assetOpenId === a.id ? '▲ 收起' : '📖 详情' }}
+                      </button>
+                      <button @click="viewAssetInGraph(a)" title="在血缘图谱中聚焦该资产的上下游链路"
+                        class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition whitespace-nowrap">🔗 图谱</button>
+                      <button @click="deleteAsset(a)" title="删除资产 = 取消与转换任务的关联（字段说明回写任务级，不丢失）"
+                        class="px-2 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition whitespace-nowrap">🗑 删除</button>
+                    </div>
+                  </td>
+                </tr>
+                <!-- 详情：字段字典 + 引用明细 -->
+                <tr v-if="assetOpenId === a.id && assetDetail">
+                  <td colspan="7" class="px-4 py-4 bg-slate-50/70 dark:bg-slate-950/40">
+                    <div class="grid grid-cols-2 gap-5">
+                      <div>
+                        <div class="flex items-center justify-between mb-2">
+                          <h3 class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">字段字典（共享说明，改动对所有引用任务生效）</h3>
+                          <div class="flex items-center gap-1.5">
+                            <button @click="viewAssetInGraph(assetDetail)" title="在血缘图谱中聚焦该资产的上下游链路"
+                              class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition whitespace-nowrap">🔗 在图谱中查看</button>
+                            <button @click="saveAssetDetail" :disabled="assetSaving"
+                              class="px-2.5 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50">{{ assetSaving ? '保存中…' : '保存字典' }}</button>
+                          </div>
+                        </div>
+                        <div class="max-h-72 overflow-y-auto border border-slate-100 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900">
+                          <div v-for="c in assetDetail.columns" :key="c.column_name" class="flex items-center gap-2 px-2.5 py-1 border-b border-slate-50 dark:border-slate-800/60 last:border-0">
+                            <span class="w-44 shrink-0 font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate" :title="c.column_name">{{ c.column_name }}</span>
+                            <span class="w-24 shrink-0 text-[9px] text-slate-400 truncate">{{ c.data_type }}</span>
+                            <input v-model="c.description" placeholder="业务说明"
+                              class="flex-1 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none"
+                              :class="(c.description || '').trim() ? '' : 'border-amber-200 dark:border-amber-900 bg-amber-50/40 dark:bg-amber-950/20'" />
+                          </div>
+                          <div v-if="!assetDetail.columns.length" class="px-2.5 py-3 text-[11px] text-slate-400">字典为空（运行一次转换任务后自动补列名，或在任务里「存为资产」带上字段）</div>
+                        </div>
+                      </div>
+                      <div>
+                        <h3 class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide mb-2">引用明细（{{ assetDetail.references.length }} 个任务输入在用）</h3>
+                        <div class="max-h-72 overflow-y-auto border border-slate-100 dark:border-slate-800 rounded-lg bg-white dark:bg-slate-900">
+                          <div v-for="r in assetDetail.references" :key="r.task_id + '-' + r.alias" class="px-2.5 py-1.5 border-b border-slate-50 dark:border-slate-800/60 last:border-0">
+                            <div class="flex items-center gap-2">
+                              <span class="text-xs font-medium text-slate-700 dark:text-slate-200">{{ r.task_name }}</span>
+                              <span class="text-[10px] font-mono text-slate-400">别名 {{ r.alias }}</span>
+                              <span class="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-slate-500">勾选 {{ r.columns.length }} 列</span>
+                              <span v-if="Object.keys(r.overrides || {}).length" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300"
+                                :title="Object.entries(r.overrides || {}).map(([k, v]) => k + ': ' + v).join('\n')">
+                                覆盖说明 {{ Object.keys(r.overrides).length }} 条
+                              </span>
+                            </div>
+                            <div v-if="r.filter_sql" class="text-[10px] font-mono text-slate-400 truncate mt-0.5" :title="r.filter_sql">过滤: {{ r.filter_sql }}</div>
+                          </div>
+                          <div v-if="!assetDetail.references.length" class="px-2.5 py-3 text-[11px] text-slate-400">暂无任务引用</div>
+                        </div>
+                        <div v-if="assetDiffHint(assetDetail)" class="mt-2 text-[11px] text-amber-600 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 rounded-lg px-2.5 py-1.5">
+                          ⚠ {{ assetDiffHint(assetDetail) }}
+                        </div>
+                      </div>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+          <div v-if="!assetList.length" class="px-4 py-8 text-center text-sm text-slate-400">
+            暂无资产——转换任务保存时会自动登记表资产与模型产出资产
+          </div>
+        </div>
+      </div>
+
       <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
       <div v-if="activeMenu === 'sources' || activeMenu === 'targets'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
@@ -1887,7 +2161,7 @@
               class="border rounded-lg transition"
               :class="s._open ? 'border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900' : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30'">
               <!-- 收起态摘要 -->
-              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="s._open = !s._open">
+              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="toggleTfSourceCard(s)">
                 <span class="text-xs">📥</span>
                 <span class="text-xs font-semibold text-slate-800 dark:text-slate-100">{{ s.alias || '未命名输入' }}</span>
                 <span class="text-[11px] text-slate-400">{{ getConnName(s.datasource_id) }}</span>
@@ -1949,6 +2223,29 @@
                   </div>
                   <textarea v-model="s.source_ref" rows="2"
                     class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+                </div>
+
+                <!-- 资产（共享表配置：从资产库选 / 存为资产，字段说明共享联动） -->
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">资产</span>
+                  <template v-if="s.asset_id">
+                    <span class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300 text-[10px] whitespace-nowrap">
+                      📚 {{ s.asset_name || '已挂资产' }}<template v-if="s.asset_type === 'MODEL'">（模型产出）</template>
+                    </span>
+                    <button @click="s.asset_id = null; s.asset_descriptions = {}; s.asset_name = ''; s.asset_type = ''" type="button"
+                      class="px-2 py-0.5 text-[11px] rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">解除</button>
+                    <span class="text-[10px] text-slate-400">字段说明随资产共享联动（改资产一处，全部引用任务生效）</span>
+                  </template>
+                  <template v-else>
+                    <select :value="''" @change="applyTfAsset(s, $event.target.value)"
+                      class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none">
+                      <option value="" disabled>从资产库选择…</option>
+                      <option v-for="a in assetList" :key="a.id" :value="a.id">📚 {{ a.asset_type === 'MODEL' ? '[模型产出] ' : '' }}{{ a.name }}</option>
+                    </select>
+                    <button v-if="!s.is_query && s.datasource_id && s.source_ref" @click="saveTfSourceAsAsset(s)" type="button"
+                      class="px-2 py-0.5 text-[11px] rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-500 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 whitespace-nowrap">存为公共资产</button>
+                    <span class="text-[10px] text-slate-400">同一张表多任务共用时，存为资产统一维护字段说明</span>
+                  </template>
                 </div>
 
                 <!-- 字段（折叠勾选，默认收起） -->
@@ -2068,6 +2365,8 @@
                     <div v-for="dr in tfDescDisplay(s)" :key="dr.key" class="flex items-center gap-1.5 px-2 py-1">
                       <span class="w-40 shrink-0 font-mono text-[11px] text-slate-700 dark:text-slate-300 truncate" :title="dr.name">{{ dr.name }}</span>
                       <span class="w-20 shrink-0 text-[9px] text-slate-400 truncate" :title="dr.type">{{ dr.type }}</span>
+                      <span v-if="tfDescKind(s, dr.name) === 'shared'" class="shrink-0 px-1 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300 text-[9px]" title="说明来自共享资产，改「数据资产」页的字典可全量联动">共享</span>
+                      <span v-else-if="tfDescKind(s, dr.name) === 'override'" class="shrink-0 px-1 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 text-[9px]" title="本任务的覆盖说明（与资产字典不同），仅对本任务生效">覆盖</span>
                       <template v-if="dr.kind === 'manual'">
                         <input v-model="dr.row.col" :list="'tf-cols-' + i" placeholder="字段名"
                           class="w-36 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-[11px] font-mono text-slate-800 dark:text-slate-200 focus:outline-none" />
@@ -2118,7 +2417,7 @@
               class="border rounded-lg transition"
               :class="m._open ? 'border-indigo-200 dark:border-indigo-900 bg-white dark:bg-slate-900' : 'border-slate-200 dark:border-slate-800 bg-slate-50/60 dark:bg-slate-950/30'">
               <!-- 收起态摘要 -->
-              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="m._open = !m._open">
+              <div class="flex items-center gap-2 px-3 py-2 cursor-pointer select-none" @click="toggleTfModelCard(m)">
                 <span class="text-[10px] w-5 h-5 rounded-full bg-indigo-100 dark:bg-indigo-950 text-indigo-600 dark:text-indigo-300 flex items-center justify-center font-semibold">{{ i + 1 }}</span>
                 <span class="text-xs font-mono font-semibold text-slate-800 dark:text-slate-100">{{ m.model_key || 'model' }}</span>
                 <span v-if="m.name" class="text-xs text-slate-500 dark:text-slate-300">{{ m.name }}</span>
@@ -2674,7 +2973,7 @@
   </div>
 
   <script>
-    const { createApp, ref, computed, onMounted, nextTick } = Vue;
+    const { createApp, ref, computed, onMounted, nextTick, watch } = Vue;
 
     createApp({
       setup() {
@@ -2991,7 +3290,7 @@
               ok: true,
               text: `✓ ${data.message}：连接 删除 ${data.connections.deleted} / 写入 ${data.connections.inserted}；`
                   + `同步任务 删除 ${data.tasks.deleted} / 写入 ${data.tasks.inserted}（表 ${data.tasks.tables} 张）；`
-                  + `转换任务 删除 ${(data.transform || {}).deleted || 0} / 写入 ${(data.transform || {}).inserted || 0}（模型 ${(data.transform || {}).models || 0} 个）；`
+                  + `转换任务 删除 ${(data.transform || {}).deleted || 0} / 写入 ${(data.transform || {}).inserted || 0}（模型 ${(data.transform || {}).models || 0} 个、资产 ${(data.transform || {}).assets || 0} 个）；`
                   + `.env 写入 ${data.env_written} 项、清理 ${data.env_cleaned} 项`,
             };
             await loadConnections();
@@ -3103,16 +3402,21 @@
         const tfTargetConns = computed(() => connections.value.filter(c => ['mssql', 'postgres'].includes(c.type)));
 
         // --- CodeMirror 管理（步骤 SQL 编辑器） ---
+        // CodeMirror 实例注册表：折叠卡片的 textarea 会随 v-if 卸载，
+        // 靠 DOM 查找回收会漏掉已卸载实例（越开越慢的根源），统一登记在此销毁
+        const tfCmRegistry = new Map();
         const destroyTfCm = () => {
-          document.querySelectorAll('textarea[data-tf-model]').forEach((el) => {
-            if (el.codeMirror) { el.codeMirror.toTextArea(); el.codeMirror = null; }
-          });
+          for (const [el, cm] of tfCmRegistry) {
+            try { cm.toTextArea(); } catch (e) { /* 元素已卸载时忽略 */ }
+            if (el) el.codeMirror = null;
+          }
+          tfCmRegistry.clear();
         };
         const initTfCm = () => {
           nextTick(() => {
             document.querySelectorAll('textarea[data-tf-model]').forEach((el) => {
-              if (el.codeMirror) return;
-              const idx = +el.dataset.tfStep;
+              if (tfCmRegistry.has(el) || el.codeMirror) return;
+              const idx = +el.dataset.tfModel;
               const cm = CodeMirror.fromTextArea(el, {
                 mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
                 tabSize: 2, indentWithTabs: false, lineWrapping: true,
@@ -3127,10 +3431,13 @@
                 if (tfForm.value.models[idx]) tfForm.value.models[idx].sql_text = cm.getValue();
               });
               el.codeMirror = cm;
+              tfCmRegistry.set(el, cm);
             });
           });
         };
         const refreshTfCm = () => { destroyTfCm(); initTfCm(); };
+        // 模型卡片展开时补挂编辑器（实例统一在注册表，关闭编辑器时销毁）
+        const toggleTfModelCard = (m) => { m._open = !m._open; if (m._open) initTfCm(); };
 
         // --- SQL 自动补全（DuckDB）：别名 / 前置步骤临时表 / 字段 / 关键字 / 函数 ---
         const TF_SQL_KEYWORDS = [
@@ -3302,10 +3609,12 @@
 
         const openTfEditor = async (task) => {
           await loadConnections();
+          loadAssets();   // 资产库选项（输入卡片「从资产库选择」）
           const blank = () => ({
             name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '',
             sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
                         filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
+                        asset_id: null, asset_descriptions: {}, asset_name: '', asset_type: '',
                         _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
                         _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
                         colMode: 'all', descMap: {}, extraDescRows: [] }],
@@ -3327,6 +3636,8 @@
               filter_note: s.filter_note || '',
               columnsText: (s.columns || []).join(', '), decodeText: (s.decode_columns || []).join(', '),
               description: s.description || '',
+              asset_id: s.asset_id || null, asset_descriptions: s.asset_descriptions || {},
+              asset_name: s.asset_name || '', asset_type: s.asset_type || '',
               _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
               _open: false, _colsOpen: false,
               filterMode: (s.filter_sql || '').trim() ? 'advanced' : 'simple',
@@ -3344,7 +3655,7 @@
               _uid: nextTfUid(), _open: idx === 0,
             }));
             tfForm.value = f;
-            tfForm.value.sources.forEach(s => { onTfSourceConnChange(s); if (!s.is_query && s.source_ref) loadTfColumns(s); });
+            // 远程元数据（表清单/字段）懒加载：展开输入卡片时才拉，避免一次 22 个远程元数据请求
           } else {
             tfEditId.value = null;
             tfForm.value = blank();
@@ -3360,6 +3671,7 @@
         const addTfSource = () => {
           tfForm.value.sources.push({ alias: '', datasource_id: null, source_ref: '', is_query: false,
             read_mode: 'materialize', filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
+            asset_id: null, asset_descriptions: {}, asset_name: '', asset_type: '',
             _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
             _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
             colMode: 'all', descMap: {}, extraDescRows: [] });
@@ -3371,10 +3683,20 @@
 
         const onTfSourceConnChange = async (s) => {
           if (!s.datasource_id) { s._tables = []; return; }
+          if (tfTablesCache.has(s.datasource_id)) { s._tables = tfTablesCache.get(s.datasource_id); return; }
           try {
             const res = await fetch(`/api/connections/${s.datasource_id}/tables`);
             s._tables = res.ok ? await res.json() : [];
           } catch (e) { s._tables = []; }
+          if (s._tables.length) tfTablesCache.set(s.datasource_id, s._tables);
+        };
+        // 输入卡片展开时才拉远程元数据（懒加载）；收起不影响
+        const toggleTfSourceCard = (s) => {
+          s._open = !s._open;
+          if (s._open) {
+            if (!s._tables || !s._tables.length) onTfSourceConnChange(s);
+            if (!s.is_query && s.source_ref && !s._cols) loadTfColumns(s);
+          }
         };
 
         // --- 数据模型 CRUD ---
@@ -3432,14 +3754,24 @@
         };
 
         // --- 输入源：字段选择器（可视勾选，懒加载列元数据） ---
-        const loadTfColumns = async (s) => {
+        // 远程元数据请求（/tables、/columns 打源库）结果按会话缓存：
+        // 否则每次开编辑器对全部输入各发 2 个远程请求，连接池被打满后再点按钮会排队数秒（卡顿根源）
+        const tfTablesCache = new Map();   // datasource_id -> 表清单
+        const tfColsCache = new Map();     // datasource_id::表 -> 字段清单
+        const loadTfColumns = async (s, force) => {
           if (!s.datasource_id || !s.source_ref || s.is_query) { s._cols = null; return; }
+          const key = `${s.datasource_id}::${s.source_ref.trim()}`;
+          if (!force && tfColsCache.has(key)) {
+            s._cols = tfColsCache.get(key);
+            if (s._cols) s._colsOpen = true;
+            return;
+          }
           try {
             const res = await fetch(`/api/connections/${s.datasource_id}/columns?verbose=1&table=${encodeURIComponent(s.source_ref.trim())}`);
             s._cols = res.ok ? await res.json() : null;
           } catch (e) { s._cols = null; }
           if (s._cols && !s._cols.length) s._cols = null;
-          if (s._cols) s._colsOpen = true;
+          if (s._cols) { s._colsOpen = true; tfColsCache.set(key, s._cols); }
         };
         const tfSelectedCols = (s) => (s.columnsText || '').split(',').map(x => x.trim()).filter(Boolean);
         // 「全部字段」模式 = 不固定字段清单（空 columns，源表新增字段自动包含）；「自定义」= 勾选清单（可为 0 个，保存前会拦截）
@@ -3503,6 +3835,426 @@
         const tfDescCount = (s) => Object.values(s.descMap || {}).filter(v => (v || '').trim()).length
           + (s.extraDescRows || []).filter(r => r.col.trim() && r.text.trim()).length;
         const tfDescMissing = (s) => tfDescFields(s).filter(f => !(((s.descMap || {})[f.name]) || '').trim()).length;
+        const tfDescKind = (s, name) => {
+          const val = ((s.descMap || {})[name] || '').trim();
+          if (!val) return '';
+          const shared = ((s.asset_descriptions || {})[name] || '').trim();
+          return shared && shared === val ? 'shared' : 'override';
+        };
+
+        // --- 数据资产（共享表配置 + 字段字典 + 血缘） ---
+        const assetList = ref([]);
+        const assetView = ref('list');
+        const assetOpenId = ref(null);
+        const assetDetail = ref(null);
+        const assetSaving = ref(false);
+        const lineageData = ref(null);
+        const loadAssets = async () => {
+          try {
+            const res = await fetch('/api/transform/assets');
+            assetList.value = res.ok ? await res.json() : [];
+          } catch (e) { assetList.value = []; }
+        };
+        const toggleAsset = async (a) => {
+          if (assetOpenId.value === a.id) { assetOpenId.value = null; assetDetail.value = null; return; }
+          const res = await fetch(`/api/transform/assets/${a.id}`);
+          assetDetail.value = await res.json();
+          assetOpenId.value = a.id;
+        };
+        const saveAssetDetail = async () => {
+          const d = assetDetail.value;
+          if (!d) return;
+          assetSaving.value = true;
+          try {
+            const res = await fetch(`/api/transform/assets/${d.id}`, {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                name: d.name, description: d.description || '',
+                columns: (d.columns || []).map(c => ({
+                  column_name: c.column_name, data_type: c.data_type || '', description: c.description || '' })),
+              }),
+            });
+            const r = await res.json();
+            if (!res.ok) { alert('保存失败: ' + (typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail))); return; }
+            await loadAssets();
+          } finally { assetSaving.value = false; }
+        };
+        const deleteAsset = async (a) => {
+          const n = a.refs || 0;
+          const note = a.asset_type === 'MODEL'
+            ? '\n· 模型产出资产在产出任务下次保存时会重新登记' : '';
+          if (!confirm(`删除资产「${a.name}」 = 取消与转换任务的关联？\n\n· ${n} 个任务输入将解除关联（字段说明回写任务级，不丢失）\n· 资产与字段字典删除${note}`)) return;
+          const res = await fetch(`/api/transform/assets/${a.id}`, { method: 'DELETE' });
+          const r = await res.json();
+          if (!res.ok) { alert(typeof r.detail === 'string' ? r.detail : '删除失败'); return; }
+          assetOpenId.value = null; assetDetail.value = null;
+          await loadAssets();
+          if (r.message) console.log(r.message);
+        };
+        const loadLineage = async () => {
+          const res = await fetch('/api/transform/lineage');
+          lineageData.value = await res.json();
+        };
+        const lineageAssetName = (id) => ((lineageData.value || {}).assets || []).find(x => x.id === id)?.name || '';
+        const assetDiffHint = (d) => {
+          const refs = d.references || [];
+          const filters = [...new Set(refs.map(r => (r.filter_sql || '').trim()))];
+          const out = [];
+          if (filters.length > 1) out.push(`各任务过滤条件不一致（${filters.length} 种写法），确认业务上是否应统一`);
+          return out.join('；');
+        };
+        // 编辑器：从资产库选 / 存为公共资产
+        const applyTfAsset = async (s, aid) => {
+          if (!aid) return;
+          const res = await fetch(`/api/transform/assets/${+aid}`);
+          if (!res.ok) return;
+          const a = await res.json();
+          s.asset_id = a.id;
+          s.asset_type = a.asset_type;
+          s.asset_name = a.name;
+          s.asset_descriptions = Object.fromEntries((a.columns || [])
+            .filter(c => (c.description || '').trim()).map(c => [c.column_name, c.description]));
+          s.datasource_id = a.datasource_id;
+          s.is_query = false;
+          s.source_ref = a.schema_name ? `${a.schema_name}.${a.source_ref}` : a.source_ref;
+          if (!(s.description || '').trim()) s.description = a.description || '';
+          s.columnsText = ''; s.colMode = 'all';   // 默认全部字段，可再勾选子集
+          await onTfSourceConnChange(s);
+          await loadTfColumns(s);
+          for (const [c, d] of Object.entries(s.asset_descriptions)) {
+            if (!(s.descMap[c] || '').trim()) s.descMap[c] = d;
+          }
+        };
+        const saveTfSourceAsAsset = async (s) => {
+          if (!s.datasource_id || !s.source_ref.trim()) return;
+          const descs = {};
+          for (const [k, v] of Object.entries(s.descMap || {})) if (k.trim() && (v || '').trim()) descs[k.trim()] = v.trim();
+          const res = await fetch('/api/transform/assets', {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({
+              datasource_id: s.datasource_id, source_ref: s.source_ref.trim(),
+              description: s.description || '', columns: splitList(s.columnsText), column_descriptions: descs }),
+          });
+          const d = await res.json();
+          if (!res.ok) { alert('登记失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail))); return; }
+          s.asset_id = d.asset_id;
+          s.asset_type = 'SOURCE';
+          s.asset_name = s.source_ref.trim().split('.').pop();
+          s.asset_descriptions = descs;
+          tfEditorMsg.value = { type: 'ok', text: `✅ ${d.message}：字段说明已收进资产库，后续任务可从资产库直接复用` };
+          await loadAssets();
+        };
+
+        // --- 血缘图谱（force-graph：散点力导向 + 聚焦链路淡化 + 筛选） ---
+        const lineageView = ref('graph');
+        const graphQuery = ref('');
+        const graphFilters = ref({ assetOnly: false, kinds: ['input', 'task', 'output'], tasks: [] });
+        const graphFocus = ref(null);   // { id, label, nodes:Set, edges:Set }
+        let fg = null;                  // ForceGraph 实例
+        let fgData = { nodes: [], links: [] };
+        let fgAdj = { out: new Map(), inn: new Map() };
+        let fgNodeCache = new Map();    // id -> 节点对象（跨渲染保坐标）
+        let fgHoverNode = null;         // 悬停节点（自实现选中交互用）
+        let fgDownPos = null;           // 按下位置（判定点击/拖拽）
+        let colForceNodes = [];         // 列向约束力的节点引用
+        let fgInited = false;
+        let fgIsFirstRender = true;     // 全图首次渲染（自然布局）
+        let fgPendingReframe = false;   // 全图待取景（等模拟稳定）
+
+        const buildGraphData = () => {
+          const d = lineageData.value || { inputs: [], outputs: [] };
+          const nodes = [], links = [];
+          const seen = new Set();
+          // 节点对象缓存：聚焦/筛选切换时复用同一对象，保住坐标不重排
+          const add = (o) => {
+            let n = fgNodeCache.get(o.id);
+            if (!n) {
+              // 布局约定：输入/资产表在左，任务在右，产出表最右；初始种子 + 列向约束力共同维持
+              const col = o.kind === 'input' ? -320 : o.kind === 'task' ? 300 : 540;
+              n = { ...o, x: col + (Math.random() * 50 - 25), y: (fgNodeCache.size % 10) * 66 - 300 + (Math.random() * 36 - 18) };
+              fgNodeCache.set(o.id, n);
+            } else {
+              Object.assign(n, o);
+            }
+            if (!seen.has(o.id)) { seen.add(o.id); nodes.push(n); }
+          };
+          for (const inp of d.inputs) {
+            if (inp.producer) continue;   // 该表是模型产出：并入产出节点展示（不重复出现）
+            const id = 'i:' + inp.datasource_id + ':' + inp.table;
+            add({ id, kind: 'input', label: inp.table, asset: !!inp.asset_id, taskId: null, meta: inp });
+            for (const c of inp.consumers) {
+              add({ id: 'k:' + c.task_id, kind: 'task', label: c.task_name, asset: false, taskId: c.task_id, meta: {} });
+              links.push({ sid: id, tid: 'k:' + c.task_id,
+                label: `${inp.table} → ${c.task_name}\n别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? `\n过滤: ${c.filter_sql}` : '') });
+            }
+          }
+          for (const o of d.outputs) {
+            const id = 'o:' + o.task_id + ':' + o.model_key;
+            add({ id, kind: 'output', label: o.table_name, asset: !!o.asset_id, taskId: o.task_id, meta: o });
+            add({ id: 'k:' + o.task_id, kind: 'task', label: o.task_name, asset: false, taskId: o.task_id, meta: {} });
+            links.push({ sid: 'k:' + o.task_id, tid: id, label: `${o.task_name} · ${o.model_key} 产出 ${o.table_name}` });
+            for (const c of o.consumers) {
+              add({ id: 'k:' + c.task_id, kind: 'task', label: c.task_name, asset: false, taskId: c.task_id, meta: {} });
+              links.push({ sid: id, tid: 'k:' + c.task_id, label: `${o.table_name} → ${c.task_name}（下游消费）` });
+            }
+            for (const dep of o.model_refs) links.push({ sid: 'o:' + o.task_id + ':' + dep, tid: id, label: `模型依赖 ${o.model_key} ← ${dep}` });
+          }
+          fgAdj = { out: new Map(), inn: new Map() };
+          for (const l of links) {
+            // force-graph 会把 source/target 就地替换为节点对象，保留不可变 sid/tid/key 供聚焦判断
+            l.source = l.sid; l.target = l.tid; l.key = l.sid + '→' + l.tid;
+            if (!fgAdj.out.has(l.sid)) fgAdj.out.set(l.sid, []);
+            fgAdj.out.get(l.sid).push({ id: l.tid, key: l.key });
+            if (!fgAdj.inn.has(l.tid)) fgAdj.inn.set(l.tid, []);
+            fgAdj.inn.get(l.tid).push({ id: l.sid, key: l.key });
+          }
+          return { nodes, links };
+        };
+        const graphFiltered = () => {
+          const all = buildGraphData();
+          const f = graphFilters.value;
+          const relTasks = (n) => n.kind === 'input' ? (n.meta.consumers || []).map(c => c.task_id) : [n.taskId];
+          // 仅资产时保留与资产直接相连的任务节点（看资产连了哪些转换任务）
+          const assetIds = new Set(all.nodes.filter(n => n.asset).map(n => n.id));
+          const linkedToAsset = (id) => [...(fgAdj.out.get(id) || []), ...(fgAdj.inn.get(id) || [])]
+            .some(e => assetIds.has(e.id));
+          const pass = (n) => {
+            if (!f.kinds.includes(n.kind)) return false;
+            if (f.tasks.length && !relTasks(n).some(t => f.tasks.includes(t))) return false;
+            if (f.assetOnly && !n.asset && !(n.kind === 'task' && linkedToAsset(n.id))) return false;
+            return true;
+          };
+          const ns = all.nodes.filter(pass);
+          const ids = new Set(ns.map(n => n.id));
+          return { nodes: ns, links: all.links.filter(l => ids.has(l.sid) && ids.has(l.tid)) };
+        };
+        const graphAlpha = (id) => !graphFocus.value ? 1 : (graphFocus.value.nodes.has(id) ? 1 : 0.12);
+        // 图谱配色（跟随暗色模式）：背景 / 节点填充
+        const graphBg = () => (isDark.value ? '#0f172a' : '#f8fafc');
+        const graphNodeFill = (kind) => isDark.value
+          ? (kind === 'task' ? '#6366f1' : kind === 'output' ? '#a78bfa' : '#64748b')
+          : (kind === 'task' ? '#4f46e5' : kind === 'output' ? '#8b5cf6' : '#64748b');
+        const graphLinkAlpha = (l) => !graphFocus.value ? 1 : (graphFocus.value.edges.has(l.key) ? 1 : 0.06);
+        const graphTipText = (n) => {
+          const t = n.meta || {};
+          if (n.kind === 'input') return `<b>${n.label}</b>${n.asset ? '（📚 共享资产）' : ''}<br/>使用者：${(t.consumers || []).map(c => `${c.task_name}（${c.alias}·${c.cols} 列）`).join('、') || '—'}`;
+          if (n.kind === 'output') return `<b>${n.label}</b><br/>产出：${t.task_name || ''} · 模型 ${t.model_key || ''}${t.name ? `（${t.name}）` : ''}${(t.model_refs || []).length ? `<br/>模型依赖：${t.model_refs.join(', ')}` : ''}${(t.consumers || []).length ? `<br/>下游消费：${t.consumers.map(c => c.task_name).join('、')}` : ''}`;
+          return `<b>转换任务：${n.label}</b>`;
+        };
+        const drawFgNode = (node, ctx) => {
+          const alpha = graphAlpha(node.id);
+          ctx.globalAlpha = alpha;
+          const label = node.label.length > 26 ? node.label.slice(0, 25) + '…' : node.label;
+          const text = (node.asset ? '📚 ' : '') + label;
+          ctx.font = '12px system-ui, "Microsoft YaHei"';
+          const w = Math.max(84, ctx.measureText(text).width + 26), h = 28;
+          node.__w = w; node.__h = h;
+          const x = node.x - w / 2, y = node.y - h / 2, r = node.kind === 'task' ? 14 : 5;
+          ctx.beginPath();
+          ctx.moveTo(x + r, y);
+          ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
+          ctx.arcTo(x, y + h, x, y, r); ctx.arcTo(x, y, x + w, y, r);
+          ctx.closePath();
+          ctx.fillStyle = graphNodeFill(node.kind);
+          ctx.fill();
+          if (node.asset) { ctx.strokeStyle = '#10b981'; ctx.lineWidth = 2; ctx.stroke(); }
+          ctx.fillStyle = '#fff';
+          ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+          ctx.fillText(text, node.x, node.y);
+          ctx.globalAlpha = 1;
+        };
+        const graphNeighbors = (id, dir) => {
+          const nodes = new Set([id]), edges = new Set(), q = [id];
+          while (q.length) {
+            const cur = q.shift();
+            if (dir !== 'up') for (const e of (fgAdj.out.get(cur) || [])) { edges.add(e.key); if (!nodes.has(e.id)) { nodes.add(e.id); q.push(e.id); } }
+            if (dir !== 'down') for (const e of (fgAdj.inn.get(cur) || [])) { edges.add(e.key); if (!nodes.has(e.id)) { nodes.add(e.id); q.push(e.id); } }
+          }
+          return { nodes, edges };
+        };
+        const setGraphFocus = (n, dir) => {
+          graphFocus.value = { id: n.id, label: n.label, ...graphNeighbors(n.id, dir) };
+          if (fg) fg.graphData(graphFiltered());
+        };
+        const renderTfGraph = () => {
+          if (!lineageData.value) return;
+          nextTick(() => {
+            const el = document.getElementById('tf-graph');
+            if (!el || typeof ForceGraph !== 'function') return;
+            const data = graphFiltered();
+            fgData = data;
+            if (!fg) {
+              fg = ForceGraph()(el)
+                .backgroundColor(graphBg())
+                .nodeId('id')
+                .nodeLabel(n => graphTipText(n))
+                .nodeCanvasObject(drawFgNode)
+                .nodePointerAreaPaint((n, color, ctx) => {
+                  const w = n.__w || 120, h = n.__h || 28;
+                  ctx.fillStyle = color;
+                  ctx.fillRect(n.x - w / 2, n.y - h / 2, w, h);
+                })
+                .linkColor(l => `rgba(148,163,184,${graphLinkAlpha(l)})`)
+                .linkLabel(l => (l.label || '').replace(/\n/g, '<br/>'))
+                .linkDirectionalArrowLength(6)
+                .onNodeHover(n => { fgHoverNode = n; })
+                .d3VelocityDecay(0.42)
+                .warmupTicks(60)
+                .cooldownTicks(120)
+                .onEngineStop(() => {
+                  // 全图首渲染：模拟稳定后取景（兜底，延时也会取景）
+                  if (fgPendingReframe) { fgPendingReframe = false; frameGraph(); }
+                });
+              fg.d3Force('charge').strength(-650);
+              fg.d3Force('link').distance(220);
+              // 列向约束力：输入/资产表聚左、任务聚右、产出表最右（自定义 force，d3 任意力协议）
+              const colForce = (alpha) => {
+                for (const n of colForceNodes) {
+                  if (n.fx != null) continue;
+                  const target = n.kind === 'input' ? -320 : n.kind === 'task' ? 300 : 540;
+                  n.vx += (target - n.x) * 0.085 * alpha;
+                }
+              };
+              colForce.initialize = (ns) => { colForceNodes = ns; };
+              fg.d3Force('col', colForce);
+              // 选中交互自实现：该构建 pointermove 门控会把按下后的轻微移动判成拖拽、吃掉点击
+              if (!el.__fgClickPatched) {
+                el.__fgClickPatched = true;
+                el.addEventListener('pointerdown', (e) => { fgDownPos = { x: e.clientX, y: e.clientY }; });
+                el.addEventListener('pointerup', (e) => {
+                  if (!fgDownPos) return;
+                  const moved = Math.hypot(e.clientX - fgDownPos.x, e.clientY - fgDownPos.y);
+                  fgDownPos = null;
+                  if (moved > 6 || !fg) return;   // 位移过大视为拖拽/平移
+                  // 几何拾取（不依赖悬停态，鼠标/触摸一致）
+                  const n = pickNodeAt(e.clientX, e.clientY);
+                  if (n) {
+                    if (graphFocus.value && graphFocus.value.id === n.id) graphFocus.value = null;
+                    else setGraphFocus(n, 'both');
+                  } else {
+                    graphFocus.value = null;
+                  }
+                  fg.graphData(graphFiltered());
+                });
+              }
+            }
+            fg.width(el.clientWidth || 1200).height(620).graphData(data);
+            if (fgIsFirstRender) {
+              // 全图首渲染：力导向自然布局，稳定后取景（引擎停止 / 延时兜底双保险）
+              fgIsFirstRender = false;
+              fgPendingReframe = true;
+              setTimeout(() => { if (fgPendingReframe) { fgPendingReframe = false; frameGraph(); } }, 2200);
+              setTimeout(() => { if (fgPendingReframe) { fgPendingReframe = false; frameGraph(); } }, 4500);
+            } else {
+              // 过滤/聚焦视图：固定节点坐标（沿用全图布局位置）——小图孤立节点的力模拟
+              // 到不了稳态会持续漂移，固定后布局稳定、取景确定
+              data.nodes.forEach(n => { n.fx = n.x; n.fy = n.y; });
+              frameGraph();
+            }
+          });
+        };
+        // 命中检测：屏幕坐标 → 世界坐标 → 节点包围盒（nodeCanvasObject 自绘矩形）
+        const pickNodeAt = (clientX, clientY) => {
+          const el = document.getElementById('tf-graph');
+          if (!el || !fg) return null;
+          const rect = el.querySelector('canvas').getBoundingClientRect();
+          const k = fg.zoom(), c = fg.centerAt();
+          const wx = c.x + (clientX - (rect.left + rect.width / 2)) / k;
+          const wy = c.y + (clientY - (rect.top + rect.height / 2)) / k;
+          let best = null, bestD = Infinity;
+          for (const n of fgData.nodes) {
+            const w = n.__w || 120, h = n.__h || 28;
+            if (Math.abs(wx - n.x) <= w / 2 && Math.abs(wy - n.y) <= h / 2) {
+              const d = Math.hypot(wx - n.x, wy - n.y);
+              if (d < bestD) { best = n; bestD = d; }
+            }
+          }
+          return best;
+        };
+        const graphSearchNode = () => {
+          const q = (graphQuery.value || '').trim().toLowerCase();
+          return q ? fgData.nodes.find(n => n.label.toLowerCase().includes(q)) : null;
+        };
+        const graphSearch = () => {
+          const n = graphFocus.value ? fgData.nodes.find(x => x.id === graphFocus.value.id) || graphSearchNode() : graphSearchNode();
+          if (!n || !fg) return;
+          fg.centerAt(n.x, n.y, 600);
+          fg.zoom(2.4, 600);
+          setGraphFocus(n, 'both');
+        };
+        const graphFocusDir = (dir) => {
+          const n = graphFocus.value ? fgData.nodes.find(x => x.id === graphFocus.value.id) : graphSearchNode();
+          if (!n) { alert('先点选一个节点，或在搜索框输入表/任务名'); return; }
+          setGraphFocus(n, dir);
+        };
+        const graphClear = () => { graphFocus.value = null; if (fg) { fg.graphData(graphFiltered()); frameGraph(); } };
+        const graphReframe = () => renderTfGraph();   // 过滤视图固定坐标，渲染内立即取景
+        // 自研取景（zoomToFit 在该构建下取景不稳）：按节点包围盒缩放居中
+        const frameGraph = () => {
+          if (!fg || !fgData.nodes.length) return;
+          const xs = fgData.nodes.map(n => n.x), ys = fgData.nodes.map(n => n.y);
+          const minX = Math.min(...xs), maxX = Math.max(...xs), minY = Math.min(...ys), maxY = Math.max(...ys);
+          const w = Math.max(maxX - minX, 120), h = Math.max(maxY - minY, 120);
+          const el = document.getElementById('tf-graph');
+          const cw = (el ? el.clientWidth : 1000) - 140, ch = 620 - 140;
+          const k = Math.min(cw / w, ch / h, 1.6);
+          // 显式 0 时长 = 瞬时设值；设值后 300ms 再补一次，压制 graphData 更新后的相机抖动
+          const cx = (minX + maxX) / 2, cy = (minY + maxY) / 2;
+          const apply = () => { fg.zoom(k, 0); fg.centerAt(cx, cy, 0); };
+          apply();
+          setTimeout(apply, 300);
+        };
+        const graphTaskOptions = computed(() => {
+          const d = lineageData.value || { inputs: [], outputs: [] };
+          const map = new Map();
+          for (const o of d.outputs) map.set(o.task_id, o.task_name);
+          for (const i of d.inputs) for (const c of (i.consumers || [])) map.set(c.task_id, c.task_name);
+          return [...map.entries()].map(([id, name]) => ({ id, name }));
+        });
+        const toggleGraphKind = (k) => {
+          const ks = graphFilters.value.kinds;
+          const i = ks.indexOf(k);
+          if (i >= 0) { if (ks.length > 1) ks.splice(i, 1); } else ks.push(k);
+          graphReframe();
+        };
+        const graphKindCls = (k) => graphFilters.value.kinds.includes(k)
+          ? 'bg-indigo-600 text-white border-indigo-600'
+          : 'border-slate-200 dark:border-slate-700 text-slate-500';
+        const toggleGraphTask = (id) => {
+          const ts = graphFilters.value.tasks;
+          const i = ts.indexOf(id);
+          if (i >= 0) ts.splice(i, 1); else ts.push(id);
+          graphReframe();
+        };
+        const toggleAssetView = async () => {
+          if (assetView.value === 'lineage') { assetView.value = 'list'; return; }
+          assetView.value = 'lineage';
+          if (!lineageData.value) await loadLineage();
+          if (lineageView.value === 'graph') renderTfGraph();
+        };
+        const viewAssetInGraph = (a) => {
+          assetView.value = 'lineage';
+          lineageView.value = 'graph';
+          (async () => {
+            if (!lineageData.value) await loadLineage();
+            renderTfGraph();
+            setTimeout(() => {
+              const want = [a.name, a.source_ref].filter(Boolean);
+              const n = (fgData.nodes || []).find(x => want.includes(x.label));
+              if (n && fg) {
+                fg.centerAt(n.x, n.y, 600);
+                fg.zoom(2.2, 600);
+                setGraphFocus(n, 'both');
+              }
+            }, 500);
+          })();
+        };
+        // 主题切换：图谱换配色并重绘（不重排节点、不重新取景）
+        watch(isDark, () => {
+          if (!fg) return;
+          fg.backgroundColor(graphBg());
+          fg.graphData(graphFiltered());
+        });
 
         // --- 输入源：过滤条件构建器（简单模式拼接 WHERE 条件） ---
         const TF_OPS = ['=', '<>', '>', '>=', '<', '<=', 'LIKE', 'NOT LIKE', 'IN', 'NOT IN', 'IS NULL', 'IS NOT NULL'];
@@ -3567,6 +4319,7 @@
             sources: f.sources.map(s => ({
               alias: s.alias, datasource_id: s.datasource_id,
               source_ref: s.source_ref, is_query: !!s.is_query, read_mode: s.read_mode,
+              asset_id: s.asset_id || null,
               columns: tfColAll(s) ? [] : splitList(s.columnsText),
               filter_sql: s.filterMode === 'simple' ? genTfFilter(s.conditions) : (s.filter_sql || ''),
               filter_note: s.filter_note || '',
@@ -4624,11 +5377,17 @@
           tfSrcExpanded, toggleTfSrc,
           tfPreview, tfPreviewVisible, tfForm, tfTargetConns,
           tfDrawerIdx, openTfDrawer, closeTfDrawer,
-          loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange,
+          loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange, toggleTfSourceCard,
           addTfModel, removeTfModel, moveTfModel, tfModeBtn, removeTfSource,
-          addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay,
+          addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay, tfDescKind,
           tfFilterSummary, tfPreviewModelKey,
-          formatTfModel, formatTfSource,
+          assetList, assetView, assetOpenId, assetDetail, assetSaving, lineageData,
+          loadAssets, toggleAsset, saveAssetDetail, deleteAsset, loadLineage, lineageAssetName,
+          assetDiffHint, applyTfAsset, saveTfSourceAsAsset,
+          lineageView, graphQuery, graphFilters, graphTaskOptions, renderTfGraph, graphSearch,
+          graphFocusDir, graphClear, graphReframe, toggleGraphKind, graphKindCls, toggleGraphTask,
+          toggleAssetView, viewAssetInGraph,
+          formatTfModel, formatTfSource, toggleTfModelCard,
           TF_OPS, loadTfColumns, tfSelectedCount, tfColsSummary, tfColAll, tfColEmpty,
           isTfColChecked, toggleTfCol,
           setTfAllCols, selectAllTfCols, clearTfCols, selectTfMatchedCols, tfColMatches, tfOpNeedsValue, genTfFilter, switchTfFilterMode,
