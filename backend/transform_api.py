@@ -256,7 +256,7 @@ def _check_datasources(cfg: dict):
                 raise ValueError(f"引用的连接 ID={cid} 不存在")
             if not row["enabled"]:
                 raise ValueError(f"引用的连接 `{row['name']}` 已禁用")
-            if row["type"] not in ("mysql", "mssql", "postgres", "ducklake"):
+            if row["type"] not in ("mysql", "mssql", "postgres", "ducklake", "file"):
                 raise ValueError(f"连接 `{row['name']}` 类型 {row['type']} 不支持")
     finally:
         db.close()

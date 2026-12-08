@@ -141,6 +141,38 @@ def attach_ducklake(con, meta_dsn: str, data_path: str, alias: str, read_only: b
     con.execute(f"ATTACH '{meta_dsn}' AS {alias} (DATA_PATH '{data_path}'{ro});")
 
 
+def fileset_dir(conn_id) -> str:
+    """文件数据集（type='file' 连接）的存储目录：每连接一个文件池"""
+    return os.path.join("data", "filesets", str(conn_id))
+
+
+def fileset_parquet_path(conn_id: int, fid: int) -> str:
+    """文件记录对应的 Parquet 数据文件（一文件=一表）"""
+    return os.path.join(fileset_dir(conn_id), "files", f"{fid}.parquet")
+
+
+def attach_file_dataset(con, conn_row, alias: str, read_only: bool = False):
+    """挂载文件数据集源：按上传记录建内存视图 alias.main.表 = read_parquet(...)。
+    Parquet 只读天然并发，规避 DuckDB 同进程同库文件「句柄独占」限制
+    （多查询会话 / 上传 / 删除 可并存）；尚无上传时挂载空内存库"""
+    from backend.models import get_db
+    con.execute(f"ATTACH ':memory:' AS {qid(alias)};")
+    db = get_db()
+    try:
+        rows = db.execute(
+            "SELECT id, table_name FROM file_datasets WHERE conn_id = ? ORDER BY id",
+            (conn_row["id"],)).fetchall()
+    finally:
+        db.close()
+    for r in rows:
+        p = fileset_parquet_path(conn_row["id"], r["id"])
+        if os.path.exists(p):
+            con.execute(
+                f"CREATE SCHEMA IF NOT EXISTS {qid(alias)}.main;"
+                f"CREATE OR REPLACE VIEW {qid(alias)}.main.{qid(r['table_name'])} AS "
+                f"SELECT * FROM read_parquet('{p}');")
+
+
 def mssql_columns_meta(con, alias: str, tbl: str):
     """源表列元数据 (schema, {列名: 类型})。
 
@@ -358,6 +390,8 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
             con.execute(f"ATTACH '{src_dsn}' AS src (TYPE POSTGRES, READ_ONLY);")
         elif src_conn["type"] == "ducklake":
             attach_ducklake(con, src_dsn, lake_data_path(src_conn), "src", read_only=True)
+        elif src_conn["type"] == "file":
+            attach_file_dataset(con, src_conn, "src", read_only=True)
 
         # 2. 挂载目标库
         dst_dsn = render_env(dst_conn["dsn"])

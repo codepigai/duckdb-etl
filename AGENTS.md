@@ -28,6 +28,7 @@
 | `backend/transform_api.py` | 转换任务 REST API（`/api/transform/*`，APIRouter） |
 | `backend/transform_git.py` | 转换任务 SQL 资产 Git 导出（dulwich，对接内网 Gitea） |
 | `backend/workbench.py` | **SQL 工作台**（跨库只读查询：会话管理 / 查询执行 / 查询历史） |
+| `backend/filesets.py` | **文件数据集**（Excel/CSV 上传解析 → Parquet，文件记录 / 下载 / 预览） |
 | `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
 | `backend/mssql_ddl.py` | SQL Server DDL/DML 直连（pymssql） |
 | `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 转换任务 / 弹窗表单） |
@@ -93,6 +94,12 @@
 - **全新部署**（meta.db 无需手工初始化）：`git clone → cp .env.example .env → docker compose up -d → 浏览器访问配置`；
   meta.db 由启动时 `init_db()` 自动建表+迁移（`data/` 目录已由 .gitkeep 保证存在），
   首次打开页面引导设置管理员，连接/任务在 Web 控制台配置（连接保存自动回写 .env）
+- **DuckDB 同进程库文件「句柄独占」（重要）**：同一 duckdb 库文件在同一进程内只能有一个
+  可写句柄（attach 或直连），或任意多个只读句柄；混用报 `Unique file handle conflict`。
+  文件数据集因此弃用单 duckdb 文件方案、改 **Parquet-per-file + 内存视图**（filesets.py /
+  engine.attach_file_dataset），上传/删除/多查询会话天然并发
+- 新增 pip 依赖（openpyxl/python-multipart）要 `docker exec pip install` + 记录 requirements.txt，
+  pip 安装**不触发 uvicorn 热重载**，需 touch 任一 py 文件让服务恢复
 
 ## 6. 元数据库表（meta.db）
 
@@ -123,6 +130,9 @@
 - **SQL 工作台**：`workbench_history`（created_at、conn_ids JSON、sql_text、status、
   row_count、duration、error_msg）——查询执行历史；查询**会话本身是内存态**（空闲 30 分钟
   回收、进程重启失效），每个标签一个独立 DuckDB 会话
+- **文件数据集**：`file_datasets`（conn_id、table_name、original_name、stored_name 留存文件名、
+  description、row_count、columns JSON、file_size、created_at）——type='file' 连接下的上传文件记录，
+  一文件=一表；数据存 `data/filesets/{conn}/files/{id}.parquet`，原文件留存 `uploads/` 可下载
 
 ## 7. API 一览
 
@@ -174,6 +184,13 @@ GET/DELETE `/history`（查询历史，支持 q 搜索）；只读白名单 SELE
 SUMMARIZE/EXPLAIN + 危险函数黑名单（禁 mssql_scan/read_parquet 等绕过挂载的通道），
 工作台页：左数据源树（懒加载，双击插入 `别名.schema.表`）+ 多标签独立会话 + CodeMirror
 补全 + 结果表格（分页 200/页）+ CSV/Excel 导出（前端 SheetJS，vendor 本地化）+ 历史抽屉
+**文件数据集（`/api/filesets/*`，type='file' 连接的文件池）**：GET `/{conn_id}/files`、
+POST `/{conn_id}/upload`（multipart：file + table_name + description + all_varchar，≤100MB，
+.csv/.xlsx；CSV 走 read_csv_auto（编码 utf-8-sig→gbk→latin-1 转码兜底）、Excel 走 openpyxl
+首个非空 sheet 按单元格类型推断；同名表自动加序号留痕；失败回滚不留记录/文件）、
+DELETE `/files/{id}`、GET `/files/{id}/download`（原文件）、GET `/files/{id}/preview`。
+挂载（attach_file_dataset）= ATTACH ':memory:' + `alias.main.表` 视图 read_parquet——
+**Parquet 只读天然并发**，规避 DuckDB 同进程同库文件「句柄独占」限制（详见注意事项）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
@@ -241,6 +258,12 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   **严格只读**（语句白名单+危险函数黑名单）、结果表格（列头带类型、200/页分页、行数耗时）、
   **导出 CSV/Excel**（前端 SheetJS）、**查询历史**（SQLite 持久化，回填/删除/清空）；
   会话空闲 30 分钟自动回收。实测：ducklake×mssql 跨库 JOIN、只读拦截、Excel 导出文件落地
+- **文件数据集 file dataset（2026-12 新增）**：连接类型 `file`（源库角色，无连接信息）——
+  一个源=一个文件池，「文件管理」弹窗上传 Excel/CSV（表名默认=文件名、同名自动加序号留痕、
+  「全部文本」可选、原文件留存可下载、抽样预览、行数/列/大小清单）；每文件=一表
+  （Parquet 存储），可参与**转换任务**（选源→选文件表）与**工作台跨库查询**；
+  CSV 编码 utf-8/gbk 自动兜底、类型推断（数字/日期转真类型）；实测 GBK CSV 前导零保文本、
+  会话占用中上传/删除并发无冲突
 - **转换任务（DuckDB SQL Transform，2026-12 新增）**：**多模型建模（dbt models 式）**——一个任务多个模型按序执行，
   每模型写一张表，下游模型 SQL 可 `FROM 上游模型ID` 引用其结果（内存复用，不重复读库）；
   多源输入注册（每源一 ATTACH 别名 cdb{id}，表/查询两种模式，scan 远程视图 / materialize 本地物化，

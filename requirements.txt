@@ -5,3 +5,5 @@ python-dotenv>=1.0.0
 pymssql>=2.2.0
 numpy>=1.26.0            # duckdb Python UDF（transform 模块 GBK 解码）依赖
 dulwich>=0.21.0          # 纯 Python git（转换任务 SQL 资产导出到 Gitea，免装 git）
+openpyxl>=3.1.0          # 文件数据集（file dataset）Excel 上传解析
+python-multipart>=0.0.9  # 文件上传（FastAPI UploadFile/Form）

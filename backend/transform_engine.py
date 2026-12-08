@@ -29,6 +29,7 @@ from backend.engine import (
     render_env,
     attach_mssql_db,
     attach_ducklake,
+    attach_file_dataset,
     lake_data_path,
     mssql_columns_meta,
     split_src_name,
@@ -326,6 +327,8 @@ def _attach_source(con, conn_row, alias: str):
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES, READ_ONLY);")
     elif t == "ducklake":
         attach_ducklake(con, dsn, lake_data_path(conn_row), alias, read_only=True)
+    elif t == "file":
+        attach_file_dataset(con, conn_row, alias, read_only=True)
     else:
         raise ValueError(f"不支持的源库类型: {t}")
 
@@ -446,7 +449,8 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
     proj_sql = ", ".join(proj) if proj else "*"
 
     obj = qid(alias)
-    is_lake = ctype == "ducklake"   # ducklake 数据文件在沙箱会话（禁外部访问）不可读，需本地物化
+    # ducklake 数据文件 / file 数据集（read_parquet 视图）在沙箱会话（禁外部访问）不可读，需本地物化
+    remote_file = ctype in ("ducklake", "file")
 
     def _perf(rows, dur, detail=""):
         if perf_ctx:
@@ -455,16 +459,17 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
                         object_name=alias, rows_count=rows, duration=dur, detail=detail)
 
     if precheck:
-        # ducklake 源注册为空数据临时表（校验阶段之后会话禁外部访问，视图回读数据文件会失败）
-        if is_lake:
+        # 远程文件类源注册为空数据临时表（校验阶段之后会话禁外部访问，视图回读数据文件会失败）
+        if remote_file:
             con.execute(f"CREATE OR REPLACE TEMP TABLE {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
         else:
             con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
         _log(logs, f"输入 `{alias}` 校验注册完成（空数据，不拉源数据）")
         return
-    if decode_cols or is_lake or read_mode == "materialize":
-        if read_mode == "scan" and (decode_cols or is_lake):
-            reason = "含 GBK 解码列（解码需一次性落地）" if decode_cols else "为 DuckLake 源（沙箱会话无法扫描远端数据文件）"
+    if decode_cols or remote_file or read_mode == "materialize":
+        if read_mode == "scan" and (decode_cols or remote_file):
+            reason = ("含 GBK 解码列（解码需一次性落地）" if decode_cols
+                      else f"为 {ctype} 源（沙箱会话无法扫描远端数据文件）")
             _log(logs, f"输入 `{alias}` {reason}，自动改为本地物化", "WARN")
         t0 = time.time()
         con.execute(f"CREATE OR REPLACE TEMP TABLE {obj} AS SELECT {proj_sql} FROM {rel};")

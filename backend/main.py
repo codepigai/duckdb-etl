@@ -47,6 +47,8 @@ from backend.transform_api import router as transform_router  # noqa: E402
 app.include_router(transform_router)
 from backend.workbench import router as workbench_router  # noqa: E402
 app.include_router(workbench_router)
+from backend.filesets import router as filesets_router  # noqa: E402
+app.include_router(filesets_router)
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
@@ -117,6 +119,9 @@ def build_dsn_template(db_type: str, prefix: str, encrypt: bool = True) -> str:
         # DuckLake 目录库（PostgreSQL）连接串：数据文件目录另存 connections.data_path
         return (f"ducklake:postgres:dbname=${{{prefix}_DB}} host=${{{prefix}_HOST}} "
                 f"port=${{{prefix}_PORT}} user=${{{prefix}_USER}} password=${{{prefix}_PASSWORD}}")
+    if db_type == "file":
+        # 文件数据集：无网络连接，文件存 data/filesets/{连接ID}/，DSN 仅占位标记
+        return "file:dataset.duckdb"
     raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {db_type}")
 
 
@@ -146,6 +151,9 @@ def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
     elif t == "ducklake":
         from backend.engine import attach_ducklake, lake_data_path
         attach_ducklake(con, dsn, lake_data_path(row), alias)
+    elif t == "file":
+        from backend.engine import attach_file_dataset
+        attach_file_dataset(con, row, alias)
     else:
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {t}")
 
@@ -236,6 +244,8 @@ def default_schema(row) -> str:
         return m.group(1) if m else ""
     if t == "ducklake":
         return "main"   # DuckLake 默认 schema
+    if t == "file":
+        return "main"   # 文件数据集默认 schema
     return "public" if t == "postgres" else ("dbo" if t == "mssql" else "")
 
 
@@ -431,7 +441,7 @@ def list_connections(enabled_only: bool = False):
     rows = db.execute(sql).fetchall()
     out = []
     for r in rows:
-        out.append({
+        item = {
             "id": r["id"],
             "name": r["name"],
             "role": r["role"],
@@ -439,7 +449,12 @@ def list_connections(enabled_only: bool = False):
             "enabled": bool(r["enabled"]),
             **conn_display(r),
             "usage": conn_usage(db, r["id"]),
-        })
+        }
+        if r["type"] == "file":
+            item["file_count"] = db.execute(
+                "SELECT COUNT(*) FROM file_datasets WHERE conn_id = ?", (r["id"],)
+            ).fetchone()[0]
+        out.append(item)
     db.close()
     return out
 
@@ -663,7 +678,9 @@ def toggle_table(table_id: int, req: ToggleTableReq):
 @app.post("/api/connections")
 def create_connection(req: CreateConnReq):
     prefix = req.env_prefix.strip().upper()
-    if not re.match(r"^[A-Z][A-Z0-9_]*$", prefix):
+    if req.type == "file":
+        prefix = "FILESET"   # 文件数据集无 .env 凭据，固定前缀占位
+    elif not re.match(r"^[A-Z][A-Z0-9_]*$", prefix):
         raise HTTPException(status_code=400, detail="环境变量前缀只能包含大写字母、数字和下划线，且以字母开头")
 
     # 1. 安全回写到 .env（quote_mode="always" 自动加单引号，防止密码里的 $ 被截断）
@@ -671,21 +688,22 @@ def create_connection(req: CreateConnReq):
         raise HTTPException(status_code=400, detail="目标库连接必须填写 Schema")
     if req.type == "ducklake" and not req.data_path.strip():
         raise HTTPException(status_code=400, detail="DuckLake 连接必须填写 DATA_PATH（Parquet 数据目录）")
-    env_pairs = {
-        f"{prefix}_HOST": req.host.strip(),
-        f"{prefix}_PORT": req.port.strip(),
-        f"{prefix}_USER": req.user.strip(),
-        f"{prefix}_PASSWORD": req.password,
-        f"{prefix}_DB": req.database.strip(),
-    }
-    if req.schema_name.strip():
-        env_pairs[f"{prefix}_SCHEMA"] = req.schema_name.strip()
+    if req.type != "file":
+        env_pairs = {
+            f"{prefix}_HOST": req.host.strip(),
+            f"{prefix}_PORT": req.port.strip(),
+            f"{prefix}_USER": req.user.strip(),
+            f"{prefix}_PASSWORD": req.password,
+            f"{prefix}_DB": req.database.strip(),
+        }
+        if req.schema_name.strip():
+            env_pairs[f"{prefix}_SCHEMA"] = req.schema_name.strip()
 
-    for k, v in env_pairs.items():
-        set_key(ENV_PATH, k, v, quote_mode="always")
+        for k, v in env_pairs.items():
+            set_key(ENV_PATH, k, v, quote_mode="always")
 
-    # 立即刷新当前进程内存中的环境变量
-    load_dotenv(dotenv_path=ENV_PATH, override=True)
+        # 立即刷新当前进程内存中的环境变量
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
 
     # 2. 按数据库类型生成占位符 DSN 模板（不存明文密码）
     dsn = build_dsn_template(req.type, prefix, encrypt=req.encrypt)
@@ -738,26 +756,27 @@ def update_connection(conn_id: int, req: UpdateConnReq):
         db.close()
         raise HTTPException(status_code=400, detail="DuckLake 连接必须填写 DATA_PATH（Parquet 数据目录）")
 
-    # 1. 回写 .env（密码留空则保持不变）
-    env_pairs = {
-        f"{prefix}_HOST": req.host.strip(),
-        f"{prefix}_PORT": req.port.strip(),
-        f"{prefix}_USER": req.user.strip(),
-        f"{prefix}_DB": req.database.strip(),
-    }
-    if req.password != "":
-        env_pairs[f"{prefix}_PASSWORD"] = req.password
-    if req.schema_name.strip():
-        env_pairs[f"{prefix}_SCHEMA"] = req.schema_name.strip()
+    # 1. 回写 .env（密码留空则保持不变；file 文件数据集无凭据不写）
+    if req.type != "file":
+        env_pairs = {
+            f"{prefix}_HOST": req.host.strip(),
+            f"{prefix}_PORT": req.port.strip(),
+            f"{prefix}_USER": req.user.strip(),
+            f"{prefix}_DB": req.database.strip(),
+        }
+        if req.password != "":
+            env_pairs[f"{prefix}_PASSWORD"] = req.password
+        if req.schema_name.strip():
+            env_pairs[f"{prefix}_SCHEMA"] = req.schema_name.strip()
 
-    for k, v in env_pairs.items():
-        set_key(ENV_PATH, k, v, quote_mode="always")
-    if not req.schema_name.strip():
-        try:
-            unset_key(ENV_PATH, f"{prefix}_SCHEMA")
-        except Exception:
-            pass
-    load_dotenv(dotenv_path=ENV_PATH, override=True)
+        for k, v in env_pairs.items():
+            set_key(ENV_PATH, k, v, quote_mode="always")
+        if not req.schema_name.strip():
+            try:
+                unset_key(ENV_PATH, f"{prefix}_SCHEMA")
+            except Exception:
+                pass
+        load_dotenv(dotenv_path=ENV_PATH, override=True)
 
     # 2. 重新生成 DSN 模板并更新 SQLite
     dsn = build_dsn_template(req.type, prefix, encrypt=req.encrypt)
@@ -846,6 +865,9 @@ def test_connection(conn_id: int):
             attach_ducklake(con, dsn, lake_data_path(conn_row), "test_db")
             # 目录连通 + 湖仓元数据可读（不写入）
             con.execute("SELECT * FROM ducklake_settings('test_db') LIMIT 1;")
+        elif c_type == "file":
+            from backend.engine import attach_file_dataset
+            attach_file_dataset(con, conn_row, "test_db")
         ms = int((time.time() - start) * 1000)
         return {"ok": True, "message": f"连接正常 ({ms}ms)"}
     except Exception as e:
@@ -1694,6 +1716,18 @@ def list_source_tables(conn_id: int, database: str = ""):
     database = database.strip()
     if database and row["type"] != "mssql":
         raise HTTPException(status_code=400, detail="指定源数据库仅支持 SQL Server 源连接")
+    if row["type"] == "file":
+        # 文件数据集：表清单来自上传记录（免挂载，且视图不进 duckdb_tables）
+        ds = default_schema(row)
+        db = get_db()
+        try:
+            recs = db.execute(
+                "SELECT table_name FROM file_datasets WHERE conn_id = ? ORDER BY id DESC",
+                (conn_id,)).fetchall()
+        finally:
+            db.close()
+        return [{"database": "", "schema": ds, "table": r["table_name"],
+                 "display": r["table_name"], "src_ref": r["table_name"]} for r in recs]
     con = duckdb.connect()
     try:
         attach_probe(con, row)
@@ -1748,6 +1782,25 @@ def list_source_columns(conn_id: int, table: str, database: str = "", verbose: b
         schema, tbl = parts
     if db and row["type"] != "mssql":
         raise HTTPException(status_code=400, detail="指定源数据库仅支持 SQL Server 源连接")
+
+    if row["type"] == "file":
+        # 文件数据集：字段清单来自上传记录（免挂载）
+        db0 = get_db()
+        try:
+            recs = db0.execute(
+                "SELECT table_name, columns FROM file_datasets WHERE conn_id = ?",
+                (conn_id,)).fetchall()
+        finally:
+            db0.close()
+        short = tbl.split(".")[-1]
+        for r in recs:
+            if r["table_name"] == tbl or r["table_name"] == short:
+                cols = json.loads(r["columns"] or "[]")
+                if not verbose:
+                    return [c["name"] for c in cols]
+                return [{"name": c["name"], "type": c.get("type") or "", "comment": ""}
+                        for c in cols]
+        raise HTTPException(status_code=404, detail=f"文件表不存在: {tbl}")
 
     con = duckdb.connect()
     try:

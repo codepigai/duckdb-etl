@@ -1627,7 +1627,8 @@
           :style="{ width: (wbTreeCollapsed ? 0 : wbTreeW) + 'px' }">
           <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
             <h2 class="text-sm font-semibold text-slate-900 dark:text-white">数据源</h2>
-            <button @click="loadWbTree" class="text-xs text-slate-400 hover:text-indigo-500 transition">刷新</button>
+            <button @click="refreshWbTree" class="text-xs text-slate-400 hover:text-indigo-500 transition"
+              title="保留展开状态并重新加载表/字段">↻ 刷新</button>
           </div>
           <div class="flex-1 overflow-y-auto p-2 text-xs">
             <div v-if="!wbTree.length" class="text-slate-400 p-3">暂无启用连接</div>
@@ -1739,6 +1740,7 @@
                   <span>最大行数</span>
                   <select v-model.number="t.maxRows"
                     class="px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                    <option :value="200">200（默认）</option>
                     <option :value="1000">1,000</option>
                     <option :value="10000">10,000</option>
                     <option :value="50000">50,000</option>
@@ -1771,12 +1773,30 @@
                       {{ t.result.status === 'SUCCESS' ? '✓ 成功' : t.result.status === 'TIMEOUT' ? '⏱ 超时' : t.result.status === 'CANCELLED' ? '■ 已取消' : '✕ 失败' }}
                     </span>
                     <span class="text-slate-500 shrink-0">{{ fmtRows(t.result.row_count) }} 行 · {{ t.result.duration }}s</span>
-                    <span v-if="t.result.truncated" class="text-amber-600 shrink-0">已达上限截断</span>
+                    <span v-if="t.result.truncated && !t.fullFetched" class="text-amber-600 shrink-0">
+                      取前 {{ t.maxRows }} 行（截断）· 点「获取全量」
+                    </span>
+                    <span v-else-if="t.fullFetched && t.result.truncated" class="text-amber-600 shrink-0">
+                      已达 10 万行上限仍截断（请聚合 / 分批 / 导出）
+                    </span>
+                    <span v-else-if="t.fullFetched" class="text-emerald-600 dark:text-emerald-400 shrink-0">已获取全部</span>
                     <span v-if="t.result.error" class="text-rose-600 truncate">{{ t.result.error }}</span>
-                    <div v-if="t.result.rows.length > 200" class="ml-auto flex items-center gap-1.5 shrink-0">
-                      <button @click="wbPage(t, -1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">‹</button>
-                      <span class="text-slate-500">{{ (t.page || 0) + 1 }} / {{ wbPageCount(t) }}</span>
-                      <button @click="wbPage(t, 1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">›</button>
+                    <button @click="runWbFull(t)" :disabled="t.running"
+                      class="ml-auto shrink-0 px-2 py-0.5 rounded border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 transition"
+                      title="重新查询并取回全部结果行（上限 10 万行）">⬇ 获取全量</button>
+                    <div v-if="t.result.rows.length" class="flex items-center gap-1.5 shrink-0">
+                      <select v-model.number="t.pageSize" @change="t.page = 0"
+                        class="px-1.5 py-0.5 border border-slate-200 dark:border-slate-700 rounded bg-white dark:bg-slate-950 text-[11px] text-slate-600 dark:text-slate-300">
+                        <option :value="10">10/页</option>
+                        <option :value="20">20/页</option>
+                        <option :value="50">50/页</option>
+                        <option :value="100">100/页</option>
+                      </select>
+                      <template v-if="t.result.rows.length > wbPageSize(t)">
+                        <button @click="wbPage(t, -1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">‹</button>
+                        <span class="text-slate-500 whitespace-nowrap">{{ (t.page || 0) + 1 }} / {{ wbPageCount(t) }} 页</span>
+                        <button @click="wbPage(t, 1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">›</button>
+                      </template>
                     </div>
                   </template>
                   <span v-else-if="t.running" class="text-amber-600">查询执行中…</span>
@@ -1928,7 +1948,7 @@
                       </svg>
                     </div>
                   </div>
-                  <div class="mt-1.5 text-xs text-slate-500 dark:text-slate-400 break-words">
+                  <div v-if="conn.type !== 'file'" class="mt-1.5 text-xs text-slate-500 dark:text-slate-400 break-words">
                     <span class="font-mono">{{ conn.host }}:{{ conn.port }}</span>
                     <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
                     <span class="font-mono">{{ conn.database }}</span>
@@ -1936,6 +1956,12 @@
                       <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
                       <span class="font-mono">{{ conn.schema }}</span>
                     </template>
+                  </div>
+                  <div v-else class="mt-1.5 text-xs text-slate-500 dark:text-slate-400 break-words">
+                    📂 文件数据集 <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
+                    <span class="font-medium text-slate-700 dark:text-slate-200">{{ conn.file_count || 0 }}</span> 个文件
+                    <span class="mx-1.5 text-slate-300 dark:text-slate-600">·</span>
+                    <span class="font-mono text-[10px]">data/filesets/{{ conn.id }}</span>
                   </div>
                 </div>
 
@@ -1965,6 +1991,16 @@
                     <div class="flex items-center">
                       <span class="w-14 shrink-0 text-slate-400">ENV</span>
                       <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.env_prefix }}</span>
+                    </div>
+                  </div>
+
+                  <div v-if="conn.type === 'file'" class="mt-3 pt-3 border-t border-slate-100 dark:border-slate-800">
+                    <div class="flex items-center justify-between">
+                      <div class="text-xs text-slate-400">
+                        文件管理 <span class="text-slate-500 font-medium">{{ conn.file_count || 0 }}</span> 个文件
+                      </div>
+                      <button @click="openFileSet(conn)"
+                        class="px-2.5 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition">📂 文件管理</button>
                     </div>
                   </div>
 
@@ -2709,6 +2745,10 @@
                     <option v-for="tt in (s._tables || [])" :key="tt.src_ref" :value="tt.src_ref"></option>
                   </datalist>
                 </div>
+                <div v-if="!s.is_query && tfConnType(s.datasource_id) === 'file'"
+                  class="text-[10px] text-amber-600 dark:text-amber-400">
+                  📂 文件数据集：源表 = 已上传的文件表（在源库管理「文件管理」上传，下拉即文件清单）
+                </div>
                 <div v-else>
                   <div class="flex items-center justify-between mb-1">
                     <span class="text-[10px] text-slate-400">查询 SQL（mssql 源为 T-SQL 在源库执行；mysql/pg 为 DuckDB 方言）</span>
@@ -3181,6 +3221,118 @@
       </div>
     </div>
 
+    <!-- ==================== 文件数据集管理弹窗 ==================== -->
+    <div v-if="fileSetVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="fileSetVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-4xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">
+            📂 文件数据集 <span class="text-xs font-normal text-slate-400 ml-1">{{ fileSetConn && fileSetConn.name }}</span>
+          </h3>
+          <button @click="fileSetVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+
+        <!-- 上传 -->
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800">
+          <div class="grid grid-cols-2 gap-3">
+            <div class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">选择文件（.csv / .xlsx，≤100MB）</label>
+              <input type="file" data-fs-file accept=".csv,.xlsx"
+                class="w-full text-xs text-slate-600 dark:text-slate-300 file:mr-3 file:px-3 file:py-1.5 file:rounded-lg file:border-0 file:bg-indigo-50 file:text-indigo-700 dark:file:bg-indigo-950 dark:file:text-indigo-300 file:cursor-pointer" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">表名（缺省 = 文件名）</label>
+              <input v-model="fsForm.table_name" placeholder="如 sales_202612"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">说明（可选）</label>
+              <input v-model="fsForm.description" placeholder="业务说明"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+          <div class="mt-2.5 flex items-center gap-3">
+            <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+              <input type="checkbox" v-model="fsForm.all_varchar" class="accent-indigo-600" />
+              全部列按文本导入（防工号/前导零被吃）
+            </label>
+            <button @click="uploadFileSet" :disabled="fsUploading"
+              class="ml-auto px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-xs font-medium rounded-lg transition">
+              {{ fsUploading ? '上传解析中...' : '上传并入库' }}
+            </button>
+          </div>
+          <div v-if="fsMsg" class="mt-2 text-xs" :class="fsMsg.startsWith('上传成功') ? 'text-emerald-600' : 'text-rose-600'">{{ fsMsg }}</div>
+        </div>
+
+        <!-- 文件列表 -->
+        <div class="max-h-[52vh] overflow-y-auto">
+          <div v-if="!fileSetFiles.length" class="py-10 text-center text-sm text-slate-400">还没有上传文件</div>
+          <table v-else class="w-full text-xs">
+            <thead class="sticky top-0 bg-slate-50 dark:bg-slate-800">
+              <tr class="text-left text-slate-500">
+                <th class="px-4 py-2 font-medium">表名</th>
+                <th class="px-2 py-2 font-medium">原文件</th>
+                <th class="px-2 py-2 font-medium text-right">行数</th>
+                <th class="px-2 py-2 font-medium text-right">列</th>
+                <th class="px-2 py-2 font-medium text-right">大小</th>
+                <th class="px-2 py-2 font-medium">上传时间</th>
+                <th class="px-2 py-2 font-medium">说明</th>
+                <th class="px-2 py-2 font-medium text-right">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <template v-for="f in fileSetFiles" :key="f.id">
+                <tr class="border-t border-slate-100 dark:border-slate-800/70 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                  <td class="px-4 py-2 font-mono text-slate-800 dark:text-slate-200">{{ f.table_name }}</td>
+                  <td class="px-2 py-2 text-slate-500 max-w-[180px] truncate" :title="f.original_name">{{ f.original_name }}</td>
+                  <td class="px-2 py-2 text-right font-mono text-slate-700 dark:text-slate-300">{{ f.row_count }}</td>
+                  <td class="px-2 py-2 text-right font-mono text-slate-500">{{ (f.columns || []).length }}</td>
+                  <td class="px-2 py-2 text-right text-slate-500">{{ fmtBytes(f.file_size) }}</td>
+                  <td class="px-2 py-2 text-slate-500 whitespace-nowrap">{{ f.created_at }}</td>
+                  <td class="px-2 py-2 text-slate-500 max-w-[140px] truncate" :title="f.description">{{ f.description || '—' }}</td>
+                  <td class="px-2 py-2 text-right whitespace-nowrap">
+                    <button @click="previewFileSet(f)" class="text-indigo-600 hover:underline">预览</button>
+                    <a :href="'/api/filesets/files/' + f.id + '/download'" class="text-slate-500 hover:underline ml-2">下载</a>
+                    <button @click="deleteFileSet(f)" class="text-rose-500 hover:underline ml-2">删除</button>
+                  </td>
+                </tr>
+                <tr v-if="fsPreview && fsPreview.id === f.id">
+                  <td colspan="8" class="px-4 py-2 bg-slate-50 dark:bg-slate-800/50">
+                    <div class="text-[10px] text-slate-400 mb-1">抽样预览（前 {{ fsPreview.rows.length }} 行）</div>
+                    <div class="overflow-x-auto">
+                      <table class="w-full text-[11px] font-mono">
+                        <thead>
+                          <tr class="text-slate-500">
+                            <th v-for="c in fsPreview.columns" :key="c.name" class="px-2 py-1 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">
+                              {{ c.name }} <span class="text-slate-400 font-normal text-[9px]">{{ c.type }}</span>
+                            </th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="(row, ri) in fsPreview.rows" :key="ri" class="border-b border-slate-100 dark:border-slate-800/50">
+                            <td v-for="(v, ci) in row" :key="ci" class="px-2 py-0.5 whitespace-nowrap max-w-[200px] truncate"
+                              :class="v === null ? 'text-slate-400 italic' : 'text-slate-700 dark:text-slate-200'">
+                              {{ v === null ? 'NULL' : v }}
+                            </td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </td>
+                </tr>
+              </template>
+            </tbody>
+          </table>
+        </div>
+
+        <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between text-[10px] text-slate-400">
+          <span>每个文件 = 一张表（表名冲突自动加序号留痕）；原始文件留存可下载</span>
+          <button @click="fileSetVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ==================== 连接新建弹窗 ==================== -->
     <div v-if="createVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div class="absolute inset-0 bg-black/50" @click="createVisible = false"></div>
@@ -3225,39 +3377,44 @@
                 <option value="mssql">mssql</option>
                 <option value="postgres">postgres</option>
                 <option value="ducklake">ducklake</option>
+                <option value="file">file 文件数据集</option>
               </select>
             </div>
-            <div>
+            <div v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">环境变量前缀</label>
               <input v-model="createForm.env_prefix" placeholder="如 MYSQL_CRM"
                 @input="createForm.env_prefix = createForm.env_prefix.toUpperCase().replace(/[^A-Z0-9_]/g, '')"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               <div class="mt-1 text-[10px] text-slate-400">将生成 ${前缀}_HOST / _PORT 等变量写入 .env</div>
             </div>
-            <div class="col-span-2">
+            <div class="col-span-2" v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">主机 Host</label>
               <input v-model="createForm.host"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">端口 Port</label>
               <input v-model="createForm.port"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">数据库 Database</label>
               <input v-model="createForm.database"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">用户 User</label>
               <input v-model="createForm.user"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="createForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">密码 Password</label>
               <input v-model="createForm.password" type="password" placeholder="必填"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div v-if="createForm.type === 'file'" class="col-span-2 px-3 py-2.5 bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-lg text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed">
+              📂 <b>文件数据集</b>：无需连接信息。创建后在连接卡片的「文件管理」里上传 Excel / CSV 文件，
+              每个文件成为一张表（存 <span class="font-mono">data/filesets/</span>），可参与转换任务与跨库查询。
             </div>
             <div class="col-span-2">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
@@ -3342,37 +3499,41 @@
                 <option value="mssql">mssql</option>
                 <option value="postgres">postgres</option>
                 <option value="ducklake">ducklake</option>
+                <option value="file">file 文件数据集</option>
               </select>
             </div>
-            <div>
+            <div v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">环境变量前缀</label>
               <input :value="editForm.env_prefix" disabled
                 class="w-full px-3 py-2 bg-slate-100 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-500 dark:text-slate-400" />
             </div>
-            <div class="col-span-2">
+            <div class="col-span-2" v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">主机 Host</label>
               <input v-model="editForm.host"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">端口 Port</label>
               <input v-model="editForm.port"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">数据库 Database</label>
               <input v-model="editForm.database"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">用户 User</label>
               <input v-model="editForm.user"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
             </div>
-            <div>
+            <div v-if="editForm.type !== 'file'">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">密码 Password</label>
               <input v-model="editForm.password" type="password" placeholder="留空则不修改"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div v-if="editForm.type === 'file'" class="col-span-2 px-3 py-2.5 bg-indigo-50/60 dark:bg-indigo-950/40 border border-indigo-200 dark:border-indigo-800 rounded-lg text-[11px] text-indigo-700 dark:text-indigo-300 leading-relaxed">
+              📂 <b>文件数据集</b>：无需连接信息，文件在连接卡片的「文件管理」中上传（Excel / CSV → 表）。
             </div>
             <div class="col-span-2">
               <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
@@ -5320,7 +5481,7 @@
         };
 
         const onTypeChange = () => {
-          const defaults = { mysql: '3306', mssql: '1433', postgres: '5432', ducklake: '5432' };
+          const defaults = { mysql: '3306', mssql: '1433', postgres: '5432', ducklake: '5432', file: '' };
           const known = ['', '3306', '1433', '5432'];
           if (known.includes(createForm.value.port)) {
             createForm.value.port = defaults[createForm.value.type] || '';
@@ -5329,10 +5490,11 @@
 
         const saveCreateConn = async () => {
           const f = createForm.value;
-          const prefix = (f.env_prefix || '').toUpperCase();
+          const isFile = f.type === 'file';
+          const prefix = isFile ? 'FILESET' : (f.env_prefix || '').toUpperCase();
           if (!f.name.trim()) return alert('请填写连接名称');
-          if (!/^[A-Z][A-Z0-9_]*$/.test(prefix)) return alert('环境变量前缀只能包含大写字母、数字和下划线，且以字母开头');
-          if (!f.host.trim() || !f.port.trim() || !f.user.trim() || !f.password || !f.database.trim())
+          if (!isFile && !/^[A-Z][A-Z0-9_]*$/.test(prefix)) return alert('环境变量前缀只能包含大写字母、数字和下划线，且以字母开头');
+          if (!isFile && (!f.host.trim() || !f.port.trim() || !f.user.trim() || !f.password || !f.database.trim()))
             return alert('请完整填写主机、端口、用户、密码、数据库');
           if (f.role === 'target' && !f.schema_name.trim()) return alert('目标库连接必须填写 Schema');
           if (f.type === 'ducklake' && !(f.data_path || '').trim()) return alert('DuckLake 连接必须填写 Parquet 数据目录 DATA_PATH');
@@ -5394,6 +5556,8 @@
         const saveEditConn = async () => {
           const f = editForm.value;
           if (f.type === 'ducklake' && !(f.data_path || '').trim()) return alert('DuckLake 连接必须填写 Parquet 数据目录 DATA_PATH');
+          if (f.type !== 'file' && (!f.host.trim() || !f.port.trim() || !f.user.trim() || !f.database.trim()))
+            return alert('请完整填写主机、端口、用户、数据库');
           editSaving.value = true;
           try {
             const res = await fetch(`/api/connections/${f.id}`, {
@@ -6002,39 +6166,87 @@
         };
 
         // --- 数据源树 ---
-        const loadWbTree = async () => {
+        const loadWbConnChildren = async (n) => {
+          // 连接 → schema 分组 → 表节点（表清单）
+          const res = await fetch(`/api/connections/${n.conn.id}/tables`);
+          const tables = res.ok ? await res.json() : [];
+          const bySchema = {};
+          for (const t of tables) (bySchema[t.schema] = bySchema[t.schema] || []).push(t);
+          n.children = Object.keys(bySchema).sort().map(sch => ({
+            kind: 'schema', conn: n.conn, schema: sch, open: false, loading: false,
+            children: bySchema[sch].map(t => ({
+              kind: 'table', conn: n.conn, schema: t.schema, table: t.table,
+              ref: t.src_ref, open: false, loading: false, children: null,
+            })),
+          }));
+        };
+        const loadWbTableChildren = async (n) => {
+          // 表 → 字段
+          const res = await fetch(`/api/connections/${n.conn.id}/columns?table=${encodeURIComponent(n.ref)}&verbose=true`);
+          const cols = res.ok ? await res.json() : [];
+          n.children = cols.map(c => ({ kind: 'column', name: c.name, type: c.type || '' }));
+        };
+        // keepOpen=true：保留展开状态并强制重拉已展开节点（刷新按钮/上传删除联动用）
+        const loadWbTree = async (keepOpen) => {
           await loadConnections();
+          const openGroups = new Set(), openConns = new Set(), openSchemas = new Set(), openTables = new Set();
+          const collect = (nodes) => {
+            for (const n of nodes || []) {
+              if (n.kind === 'group') {
+                if (n.open) openGroups.add(n.role);
+              } else if (n.kind === 'conn') {
+                if (n.open) openConns.add(n.conn.id);
+              } else if (n.kind === 'schema') {
+                if (n.open) openSchemas.add(n.conn.id + '|' + n.schema);
+              } else if (n.kind === 'table') {
+                if (n.open) openTables.add(n.conn.id + '|' + n.ref);
+              }
+              if (n.children) collect(n.children);
+            }
+          };
+          if (keepOpen) collect(wbTree.value);
           const toNode = (c) => ({ kind: 'conn', conn: c, open: false, loading: false, children: null });
-          // 源库 / 目标库分组（两个可收起的分组，角色色标与连接管理页一致）
           wbTree.value = [
-            { kind: 'group', role: 'source', label: '源库 Source', open: true,
+            { kind: 'group', role: 'source', label: '源库 Source', open: keepOpen ? openGroups.has('source') : true,
               children: connections.value.filter(c => c.enabled && c.role === 'source').map(toNode) },
-            { kind: 'group', role: 'target', label: '目标库 Target', open: true,
+            { kind: 'group', role: 'target', label: '目标库 Target', open: keepOpen ? openGroups.has('target') : true,
               children: connections.value.filter(c => c.enabled && c.role === 'target').map(toNode) },
           ];
+          if (!keepOpen) return;
+          // 恢复展开并强制重拉（缓存作废，解决"上传文件后树上读不出来"）
+          for (const g of wbTree.value) {
+            for (const n of g.children) {
+              if (!openConns.has(n.conn.id)) continue;
+              n.open = true;
+              n.loading = true;
+              try {
+                await loadWbConnChildren(n);
+              } catch (e) { /* 单节点失败不阻塞 */ }
+              n.loading = false;
+              for (const s of n.children || []) {
+                if (!openSchemas.has(n.conn.id + '|' + s.schema)) continue;
+                s.open = true;
+                for (const t of s.children || []) {
+                  if (!openTables.has(n.conn.id + '|' + t.ref)) continue;
+                  t.open = true;
+                  t.loading = true;
+                  try {
+                    await loadWbTableChildren(t);
+                  } catch (e) { /* 单节点失败不阻塞 */ }
+                  t.loading = false;
+                }
+              }
+            }
+          }
         };
+        const refreshWbTree = () => loadWbTree(true);
         const toggleWbNode = async (n) => {
           n.open = !n.open;
           if (!n.open || n.children !== null || n.kind === 'column') return;
           n.loading = true;
           try {
-            if (n.kind === 'conn') {
-              const res = await fetch(`/api/connections/${n.conn.id}/tables`);
-              const tables = res.ok ? await res.json() : [];
-              const bySchema = {};
-              for (const t of tables) (bySchema[t.schema] = bySchema[t.schema] || []).push(t);
-              n.children = Object.keys(bySchema).sort().map(sch => ({
-                kind: 'schema', conn: n.conn, schema: sch, open: false, loading: false,
-                children: bySchema[sch].map(t => ({
-                  kind: 'table', conn: n.conn, schema: t.schema, table: t.table,
-                  ref: t.src_ref, open: false, loading: false, children: null,
-                })),
-              }));
-            } else if (n.kind === 'table') {
-              const res = await fetch(`/api/connections/${n.conn.id}/columns?table=${encodeURIComponent(n.ref)}&verbose=true`);
-              const cols = res.ok ? await res.json() : [];
-              n.children = cols.map(c => ({ kind: 'column', name: c.name, type: c.type || '' }));
-            }
+            if (n.kind === 'conn') await loadWbConnChildren(n);
+            else if (n.kind === 'table') await loadWbTableChildren(n);
           } finally {
             n.loading = false;
           }
@@ -6094,7 +6306,8 @@
                 id: 'wbt' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
                 name: '查询 ' + (wbTabs.value.length + 1),
                 sid: d.session_id, attached: d.attached,
-                sql: '', result: null, running: false, maxRows: 10000, page: 0, editorH: 220,
+                sql: '', result: null, running: false, maxRows: 200, page: 0, pageSize: 20,
+                fullFetched: false, editorH: 220,
               };
               wbTabs.value.push(tab);
               wbActive.value = wbTabs.value.length - 1;
@@ -6207,20 +6420,22 @@
         };
 
         // --- 执行 / 取消 ---
-        const runWb = async (tab) => {
+        const runWb = async (tab, opts) => {
           tab = tab || wbTabs.value[wbActive.value];
           if (!tab || tab.running) return;
           if (!tab.sid) return openWbPicker(wbTabs.value.indexOf(tab));
           const cm = wbCmRegistry.get(tab.id);
           const sql = ((cm ? cm.getValue() : tab.sql) || '').trim();
           if (!sql) return alert('SQL 为空');
+          const maxRows = (opts && opts.maxRows) || tab.maxRows || 200;
           tab.running = true;
           tab.result = null;
           tab.page = 0;
+          tab.fullFetched = false;
           try {
             const res = await fetch(`/api/workbench/sessions/${tab.sid}/query`, {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ sql, max_rows: tab.maxRows }),
+              body: JSON.stringify({ sql, max_rows: maxRows }),
             });
             const d = await res.json().catch(() => ({}));
             if (!res.ok) {
@@ -6235,6 +6450,7 @@
               return;
             }
             tab.result = d;
+            tab.fullFetched = !!(opts && opts.full);
             loadWbHistory();
           } catch (e) {
             tab.result = { status: 'FAILED', error: String(e), columns: [], rows: [], row_count: 0, duration: 0 };
@@ -6242,22 +6458,32 @@
             tab.running = false;
           }
         };
+        // 获取全量：按后端上限（10 万行）重新取全部结果（截断时有明确提示）
+        const runWbFull = (tab) => {
+          tab = tab || wbTabs.value[wbActive.value];
+          if (!tab || tab.running) return;
+          return runWb(tab, { maxRows: 100000, full: true });
+        };
         const cancelWb = async (tab) => {
           if (!tab || !tab.sid) return;
           await fetch(`/api/workbench/sessions/${tab.sid}/cancel`, { method: 'POST' });
         };
 
         // --- 结果分页 / 导出 ---
-        const WB_PAGE_SIZE = 200;
         const wbPageRows = (t) => {
           const rows = (t.result && t.result.rows) || [];
-          const start = (t.page || 0) * WB_PAGE_SIZE;
-          return rows.slice(start, start + WB_PAGE_SIZE);
+          const size = t.pageSize || 20;
+          const start = (t.page || 0) * size;
+          return rows.slice(start, start + size);
         };
-        const wbPageCount = (t) => Math.max(1, Math.ceil(((t.result && t.result.rows) || []).length / WB_PAGE_SIZE));
+        const wbPageCount = (t) => {
+          const size = t.pageSize || 20;
+          return Math.max(1, Math.ceil(((t.result && t.result.rows) || []).length / size));
+        };
         const wbPage = (t, delta) => {
           t.page = Math.min(Math.max(0, (t.page || 0) + delta), wbPageCount(t) - 1);
         };
+        const wbPageSize = (t) => t.pageSize || 20;
         const wbFileName = (t) => `workbench_${(t.name || 'query').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}`;
         const downloadBlob = (content, filename, mime) => {
           const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
@@ -6319,6 +6545,86 @@
           loadWbHistory();
         };
 
+        // ==================== 文件数据集（file dataset）管理 ====================
+        const fileSetVisible = ref(false);
+        const fileSetConn = ref(null);
+        const fileSetFiles = ref([]);
+        const fsUploading = ref(false);
+        const fsMsg = ref('');
+        const fsForm = ref({ table_name: '', description: '', all_varchar: false });
+        const fsPreview = ref(null);   // {id, columns, rows}
+
+        const openFileSet = async (conn) => {
+          fileSetConn.value = conn;
+          fileSetVisible.value = true;
+          fsMsg.value = '';
+          fsPreview.value = null;
+          fsForm.value = { table_name: '', description: '', all_varchar: false };
+          await loadFileSet();
+        };
+        const loadFileSet = async () => {
+          if (!fileSetConn.value) return;
+          try {
+            const res = await fetch(`/api/filesets/${fileSetConn.value.id}/files`);
+            if (res.ok) fileSetFiles.value = await res.json();
+          } catch (e) { /* 忽略 */ }
+        };
+        const uploadFileSet = async () => {
+          const input = document.querySelector('input[data-fs-file]');
+          const f = input && input.files[0];
+          if (!f) return alert('请先选择 .csv / .xlsx 文件');
+          fsUploading.value = true;
+          fsMsg.value = '';
+          try {
+            const fd = new FormData();
+            fd.append('file', f);
+            fd.append('table_name', fsForm.value.table_name || '');
+            fd.append('description', fsForm.value.description || '');
+            fd.append('all_varchar', fsForm.value.all_varchar ? 'true' : 'false');
+            const res = await fetch(`/api/filesets/${fileSetConn.value.id}/upload`, { method: 'POST', body: fd });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail) || ('HTTP ' + res.status);
+              fsMsg.value = '上传失败: ' + msg;
+              return;
+            }
+            fsMsg.value = `上传成功：${d.table_name}（${d.row_count} 行，${(d.columns || []).length} 列）`;
+            fsForm.value.table_name = '';
+            fsForm.value.description = '';
+            if (input) input.value = '';
+            await loadFileSet();
+            if (fileSetConn.value) fileSetConn.value.file_count = (fileSetConn.value.file_count || 0) + 1;
+            refreshWbTree();   // 数据源树联动（新文件表立即可见）
+          } catch (e) {
+            fsMsg.value = '上传失败: ' + e;
+          } finally {
+            fsUploading.value = false;
+          }
+        };
+        const previewFileSet = async (f) => {
+          if (fsPreview.value && fsPreview.value.id === f.id) { fsPreview.value = null; return; }
+          try {
+            const res = await fetch(`/api/filesets/files/${f.id}/preview?limit=20`);
+            if (res.ok) fsPreview.value = { id: f.id, ...(await res.json()) };
+          } catch (e) { /* 忽略 */ }
+        };
+        const deleteFileSet = async (f) => {
+          if (!confirm(`删除文件表「${f.table_name}」？（表与留存文件一并删除）`)) return;
+          await fetch(`/api/filesets/files/${f.id}`, { method: 'DELETE' });
+          await loadFileSet();
+          if (fileSetConn.value && fileSetConn.value.file_count > 0) fileSetConn.value.file_count -= 1;
+          if (fsPreview.value && fsPreview.value.id === f.id) fsPreview.value = null;
+          refreshWbTree();   // 数据源树联动（删掉的表立即消失）
+        };
+        const fmtBytes = (n) => {
+          if (!n) return '0B';
+          const u = ['B', 'KB', 'MB', 'GB'];
+          let i = 0;
+          while (n >= 1024 && i < u.length - 1) { n /= 1024; i++; }
+          return (i ? n.toFixed(1) : n) + u[i];
+        };
+        const tfConnType = (id) => (connections.value.find(c => c.id === id) || {}).type || '';
+
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
           authChecked, authed, authInitialized, authUser, authBusy, authError, authForm,
@@ -6379,13 +6685,15 @@
           sysSection, setSysSection,
           gitSyncTask, gitForm, gitSaving, gitMsg, loadGitConfig, saveGitConfig,
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
+          fileSetVisible, fileSetConn, fileSetFiles, fsUploading, fsMsg, fsForm, fsPreview,
+          openFileSet, uploadFileSet, previewFileSet, deleteFileSet, fmtBytes, tfConnType,
           wbInited, wbTabs, wbActive, wbTree, wbHistory, wbHistoryOpen,
           wbTreeW, wbTreeCollapsed, toggleWbTree, startWbTreeResize,
           wbPickerVisible, wbPickerFor, wbPickerSel, wbPickerAlias, wbPickerSaving,
-          openWorkbench, loadWbTree, toggleWbNode, wbAliasFor, insertWbText, insertWbTable,
+          openWorkbench, loadWbTree, refreshWbTree, toggleWbNode, wbAliasFor, insertWbText, insertWbTable,
           newWbTab, openWbPicker, applyWbPicker, closeWbTab, switchWbTab,
-          formatWbSql, runWb, cancelWb, startWbResize,
-          wbPageRows, wbPageCount, wbPage, exportWbCsv, exportWbExcel,
+          formatWbSql, runWb, runWbFull, cancelWb, startWbResize,
+          wbPageRows, wbPageCount, wbPage, wbPageSize, exportWbCsv, exportWbExcel,
           loadWbHistory, toggleWbHistory, useWbHistory, delWbHistory, clearWbHistory
         };
       }

@@ -259,6 +259,20 @@ def init_db():
         duration REAL DEFAULT 0,
         error_msg TEXT DEFAULT ''
     );
+
+    -- 20. 文件数据集（type='file' 连接下上传的文件记录，一文件=一表）
+    CREATE TABLE IF NOT EXISTS file_datasets (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id INTEGER NOT NULL,        -- connections.id（type='file'）
+        table_name TEXT NOT NULL,        -- dataset.duckdb main schema 下的表名
+        original_name TEXT DEFAULT '',   -- 原始文件名（留存可下载）
+        stored_name TEXT DEFAULT '',     -- 服务器留存文件名（uploads/ 下）
+        description TEXT DEFAULT '',
+        row_count INTEGER DEFAULT 0,
+        columns TEXT DEFAULT '[]',       -- [{"name","type"}]
+        file_size INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
@@ -276,6 +290,7 @@ def init_db():
         "ALTER TABLE connections ADD COLUMN data_path TEXT DEFAULT ''",  # ducklake: Parquet 数据文件目录
         "ALTER TABLE transform_sources ADD COLUMN allow_missing INTEGER DEFAULT 0",
         "ALTER TABLE transform_sources ADD COLUMN placeholder_columns TEXT DEFAULT ''",
+        "ALTER TABLE file_datasets ADD COLUMN stored_name TEXT DEFAULT ''",
     ):
         try:
             cur.execute(ddl)
