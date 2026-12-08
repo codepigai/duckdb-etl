@@ -1455,9 +1455,53 @@ def dashboard_overview(date: str = ""):
             "SELECT mode, COUNT(*) FROM task_tables GROUP BY mode"
         ).fetchall()},
     }
+    # --- 当日失败任务明细（看板快速定位；含任务级初始化失败，错误从运行日志提取） ---
+    def _log_error(logs: str) -> str:
+        for line in (logs or "").splitlines():
+            if "FATAL" in line or "ERROR" in line:
+                s = re.sub(r"^\[[^\]]+\]\s*", "", line.strip())
+                s = re.sub(r"^\d{2}:\d{2}:\d{2}\s*", "", s)
+                return s[:300]
+        return "（错误详见运行日志）"
+
+    failures = []
+    for r in sync_runs:
+        if _bucket_status(r["status"]) not in ("failed", "partial"):
+            continue
+        base = {"type": "sync", "run_id": r["id"], "task_id": r["task_id"], "kind": r["kind"] or "SYNC",
+                "task_name": r["task_name"] or f"任务 #{r['task_id']}",
+                "status": r["status"], "started_at": r["started_at"], "finished_at": r["finished_at"] or ""}
+        dets = [d for d in db.execute(
+            "SELECT table_name, status, error_msg FROM task_run_details WHERE run_id = ? ORDER BY id",
+            (r["id"],)).fetchall() if (d["status"] or "").upper() != "SUCCESS"]
+        if dets:
+            for d in dets[:5]:
+                failures.append({**base, "table_name": d["table_name"] or "",
+                                 "error": (d["error_msg"] or "")[:300]})
+        else:
+            failures.append({**base, "table_name": "", "error": _log_error(r["logs"])})
+    for r in tf_runs:
+        if _bucket_status(r["status"]) not in ("failed", "partial"):
+            continue
+        base = {"type": "transform", "run_id": r["id"], "task_id": r["task_id"], "kind": "TRANSFORM",
+                "task_name": r["task_name"] or f"转换 #{r['task_id']}",
+                "status": r["status"], "started_at": r["started_at"], "finished_at": r["finished_at"] or ""}
+        dets = [d for d in db.execute(
+            "SELECT step_key, name, status, error_msg FROM transform_step_runs WHERE run_id = ? ORDER BY seq",
+            (r["id"],)).fetchall() if (d["status"] or "").upper() != "SUCCESS"]
+        if dets:
+            for d in dets[:5]:
+                failures.append({**base, "table_name": (d["name"] or d["step_key"] or ""),
+                                 "error": (d["error_msg"] or "")[:300]})
+        else:
+            failures.append({**base, "table_name": "", "error": _log_error(r["logs"])})
+    failures.sort(key=lambda x: x["started_at"], reverse=True)
+    failures = failures[:12]
     db.close()
+
     return {"date": day, "today": today, "history": history,
-            "trend_daily": trend_daily, "trend_monthly": trend_monthly, "assets": assets}
+            "trend_daily": trend_daily, "trend_monthly": trend_monthly, "assets": assets,
+            "failures": failures}
 
 
 # --- 源库元数据发现 API（表/字段选择用） ---

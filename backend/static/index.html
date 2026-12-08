@@ -252,6 +252,35 @@
             </div>
           </div>
 
+          <!-- 当日失败任务（快速定位：任务级初始化失败 / 表级失败 / 转换模型失败） -->
+          <div v-if="dashboard.failures && dashboard.failures.length" class="mt-6">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-rose-200 dark:border-rose-900/60 shadow-sm overflow-hidden">
+              <div class="px-5 py-3 border-b border-rose-100 dark:border-rose-900/40 flex items-center gap-2">
+                <span class="text-rose-500">⚠</span>
+                <h2 class="font-semibold text-rose-600 dark:text-rose-300 text-sm">当日失败任务（{{ dashboard.failures.length }} 条）</h2>
+                <span class="text-xs text-slate-400">点「查看任务」跳转到任务运行历史定位</span>
+              </div>
+              <div class="divide-y divide-slate-50 dark:divide-slate-800/60">
+                <div v-for="(f, i) in dashboard.failures" :key="i" class="px-5 py-2.5 flex items-center gap-3">
+                  <span class="px-1.5 py-0.5 rounded text-[10px] font-medium shrink-0"
+                    :class="f.status === 'PARTIAL_FAILED' ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300' : 'bg-rose-50 dark:bg-rose-950/60 text-rose-600 dark:text-rose-300'">
+                    {{ f.status === 'PARTIAL_FAILED' ? '部分失败' : '失败' }}
+                  </span>
+                  <span class="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                    :class="f.type === 'transform' ? 'bg-violet-50 dark:bg-violet-950/60 text-violet-600 dark:text-violet-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-500'">
+                    {{ f.type === 'transform' ? '转换' : (f.kind === 'REORG' ? '重组' : '同步') }}
+                  </span>
+                  <span class="text-xs font-medium text-slate-800 dark:text-slate-100 shrink-0">{{ f.task_name }}</span>
+                  <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-500 shrink-0" title="失败的表 / 模型">{{ f.table_name || '任务级' }}</span>
+                  <span class="text-[11px] text-slate-400 shrink-0 whitespace-nowrap">{{ f.started_at }}</span>
+                  <span class="text-[11px] text-rose-500/90 dark:text-rose-300/90 truncate flex-1 min-w-0" :title="f.error">{{ f.error }}</span>
+                  <button @click.stop="gotoFailure(f)"
+                    class="shrink-0 px-2.5 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition whitespace-nowrap">查看任务</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <!-- B. 累计总览（首次运行至今） -->
           <div class="mt-6">
             <div class="flex items-center gap-2 mb-3">
@@ -498,6 +527,7 @@
             </thead>
             <tbody class="divide-y divide-slate-100 dark:divide-slate-800 text-sm">
               <tr v-for="task in tasks" :key="task.id"
+                :id="'task-row-' + task.id"
                 @click="openTask(task.id)"
                 class="hover:bg-slate-50 dark:hover:bg-slate-800/50 cursor-pointer transition">
                 <td class="py-4 px-5 font-mono text-sm text-slate-500 dark:text-slate-400">#{{ task.id }}</td>
@@ -805,7 +835,9 @@
             暂无同步历史记录
           </div>
           <div v-for="run in currentRuns" :key="run.id"
-            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+            :id="'run-row-' + run.id"
+            class="bg-white dark:bg-slate-900 rounded-xl border shadow-sm overflow-hidden transition"
+            :class="flashRunId === run.id ? 'ring-2 ring-rose-400 border-rose-300 dark:border-rose-700' : 'border-slate-200 dark:border-slate-800'">
             <div @click="run.expanded = !run.expanded"
               class="p-4 flex items-center justify-between cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition">
               <div class="flex items-center gap-4">
@@ -911,7 +943,8 @@
             </thead>
             <tbody>
               <template v-for="t in tfTasks" :key="t.id">
-                <tr class="border-b border-slate-50 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition">
+                <tr class="border-b border-slate-50 dark:border-slate-800/60 hover:bg-slate-50/60 dark:hover:bg-slate-800/40 transition"
+                  :id="'transform-row-' + t.id">
                   <td class="px-4 py-3 text-xs text-slate-400">#{{ t.id }}</td>
                   <td class="px-4 py-3">
                     <div class="font-medium text-slate-800 dark:text-slate-100 truncate max-w-[200px]" :title="t.name">{{ t.name }}</div>
@@ -1052,7 +1085,9 @@
                       </thead>
                       <tbody>
                         <template v-for="r in tfRuns" :key="r.id">
-                          <tr class="border-b border-slate-100 dark:border-slate-800/70">
+                          <tr class="border-b border-slate-100 dark:border-slate-800/70 transition"
+                            :id="'tf-run-row-' + r.id"
+                            :class="flashRunId === r.id ? 'bg-rose-50/50 dark:bg-rose-950/30' : ''">
                             <td class="py-2 pr-3 font-mono text-slate-500">#{{ r.id }}</td>
                             <td class="py-2 pr-3"><span :class="statusBadge(r.status)" class="px-1.5 py-0.5 rounded-full font-medium">{{ tfStatusText(r.status) }}</span></td>
                             <td class="py-2 pr-3 text-slate-500">{{ r.publication_state || '—' }}</td>
@@ -2978,7 +3013,7 @@
     createApp({
       setup() {
         const isDark = ref(localStorage.getItem('theme') === 'dark');
-        const activeMenu = ref('tasks');
+        const activeMenu = ref('dashboard');   // 首页 = 运行看板
         const selectedTaskId = ref(null);
         const taskTab = ref('streams');
         const connections = ref([]);
@@ -3341,18 +3376,19 @@
           tasks.value = await res.json();
         };
 
-        const loadRuns = async (taskId) => {
+        const loadRuns = async (taskId, expandOnlyId = null) => {
           const res = await fetch(`/api/tasks/${taskId}/runs`);
           const data = await res.json();
           const expandedIds = new Set(currentRuns.value.filter(r => r.expanded).map(r => r.id));
           currentRuns.value = data.map((r, idx) => ({
             ...r,
-            expanded: expandedIds.size ? expandedIds.has(r.id) : idx === 0
+            // expandOnlyId：只展开指定批次（看板跳转定位用），否则保持已展开/默认展开最新一条
+            expanded: expandOnlyId != null ? r.id === expandOnlyId : (expandedIds.size ? expandedIds.has(r.id) : idx === 0)
           }));
         };
 
         const loadAll = async () => {
-          await Promise.all([loadConnections(), loadTasks(), loadTransformTasks()]);
+          await Promise.all([loadConnections(), loadTasks(), loadTransformTasks(), loadDashboard()]);
         };
 
         const currentTask = computed(() => tasks.value.find(t => t.id === selectedTaskId.value));
@@ -4661,6 +4697,33 @@
           await loadRuns(id);
         };
 
+        // 看板「查看任务」：跳转到对应任务，定位到具体失败批次（展开 + 高亮 + 滚动到位）
+        const flashRunId = ref(null);
+        let flashTimer = null;
+        const gotoFailure = async (f) => {
+          if (f.type === 'transform') {
+            activeMenu.value = 'transform';
+            await loadTransformTasks();
+            await nextTick();
+            if (tfHistoryId.value !== f.task_id) await toggleTfHistory({ id: f.task_id });
+            else await loadTfRuns(f.task_id);
+            const r = tfRuns.value.find(x => x.id === f.run_id);
+            if (r && !r.expanded) await toggleTfRunDetail(r);   // 展开该批次明细
+          } else {
+            activeMenu.value = 'tasks';
+            await loadTasks();
+            selectedTaskId.value = f.task_id;
+            taskTab.value = 'history';
+            await loadRuns(f.task_id, f.run_id);   // 只展开目标失败批次
+          }
+          flashRunId.value = f.run_id;
+          if (flashTimer) clearTimeout(flashTimer);
+          flashTimer = setTimeout(() => { flashRunId.value = null; }, 6000);
+          await nextTick();
+          const el = document.getElementById((f.type === 'transform' ? 'tf-run-row-' : 'run-row-') + f.run_id);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+        };
+
         const toggleTable = async (tbl) => {
           await fetch(`/api/task-tables/${tbl.id}`, {
             method: 'PATCH',
@@ -5369,7 +5432,7 @@
           backupSources, backupTargets, backupTasks, backupTransform, backupSecrets,
           restoreFile, restoreSummary, restoreResult, restoring,
           doExport, onRestoreFile, doRestore,
-          getConnName, gotoConn, statusBadge, statusText, openTask,
+          getConnName, gotoConn, gotoFailure, flashRunId, statusBadge, statusText, openTask,
           triggerOneTable, copyTableCurl,
           toggleTable, testConnection, triggerSync, copyCurl, copyTfCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn,
