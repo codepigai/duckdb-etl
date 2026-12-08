@@ -19,6 +19,9 @@
 - **表级触发**：同一任务的表可按不同 cron 分时调度（`run` 接口 `table_id` 参数）
 - **增量同步**：目标表水位线（`MAX(cursor)`）+ 回溯兜底，幂等 Upsert；全量支持干净删表重建
 - **SQL Server 深度支持**：GBK 中文乱码解码管线、SQL Server 2008 兼容、CCI / IX 索引策略与重组子任务
+- **DuckLake 湖仓表格式**：同步任务 / 转换任务可把 DuckLake 表作为**目标或输入**——目录元数据存
+  PostgreSQL（连接里填目录库 + Parquet 数据目录），数据文件为本地 Parquet；ACID 事务原子提交
+  （全量 = 事务覆盖、增量 = 事务 Upsert，免中转表），每表保留历史快照，可按版本时间旅行回查
 - **同实例跨库取表**：mssql 源支持 `库.schema.表` 三段限定名，无需额外配置连接
 - **可靠性**：触发限流 / 并发保护（防调度风暴）、运行日志逐表记录（行数 / 耗时 / 水位线 / 错误）
 - **运行看板**：当日与累计运行统计、每日 / 每月处理量趋势图、耗时 TOP5、资产概览；
@@ -68,7 +71,7 @@
 ## 技术栈
 
 - Python 3.11 + FastAPI + Uvicorn
-- DuckDB（mysql_scanner / postgres_scanner / mssql 扩展，预置于 `extensions/`）
+- DuckDB（mysql_scanner / postgres_scanner / mssql / ducklake 扩展，预置于 `extensions/`）
 - SQLite 元数据库（`data/meta.db`，启动自动建表与迁移）
 - 前端：单文件 Vue 3 + Tailwind（依赖本地化，无构建步骤）
 - 部署：Docker Compose 单容器

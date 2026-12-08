@@ -80,6 +80,8 @@ def conn_display(row) -> dict:
         "user": resolve_env_var(f"{prefix}_USER"),
         "database": resolve_env_var(f"{prefix}_DB"),
         "schema": safe_render(row["schema_name"]) or resolve_env_var(f"{prefix}_SCHEMA"),
+        # ducklake：Parquet 数据文件目录（目录元数据在 PostgreSQL）
+        "data_path": (row["data_path"] or "") if row["type"] == "ducklake" else "",
         # DSN 模板中含 Encrypt=false 表示禁用 TLS（SQL Server 2008 及以下版本兼容模式）
         "encrypt": "encrypt=false" not in (row["dsn"] or "").lower(),
     }
@@ -109,6 +111,10 @@ def build_dsn_template(db_type: str, prefix: str, encrypt: bool = True) -> str:
     if db_type == "postgres":
         return (f"host=${{{prefix}_HOST}} port=${{{prefix}_PORT}} user=${{{prefix}_USER}} "
                 f"password=${{{prefix}_PASSWORD}} dbname=${{{prefix}_DB}}")
+    if db_type == "ducklake":
+        # DuckLake 目录库（PostgreSQL）连接串：数据文件目录另存 connections.data_path
+        return (f"ducklake:postgres:dbname=${{{prefix}_DB}} host=${{{prefix}_HOST}} "
+                f"port=${{{prefix}_PORT}} user=${{{prefix}_USER}} password=${{{prefix}_PASSWORD}}")
     raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {db_type}")
 
 
@@ -135,11 +141,14 @@ def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES);")
+    elif t == "ducklake":
+        from backend.engine import attach_ducklake, lake_data_path
+        attach_ducklake(con, dsn, lake_data_path(row), alias)
     else:
         raise HTTPException(status_code=400, detail=f"不支持的数据库类型: {t}")
 
 
-def probe_tables(con: duckdb.DuckDBPyConnection, alias: str, database: str = "") -> list:
+def probe_tables(con: duckdb.DuckDBPyConnection, alias: str, database: str = "", db_type: str = "") -> list:
     """表清单 [(schema, table, type)]；duckdb_tables() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA。
     database 非空时查同实例指定库（[{库}].INFORMATION_SCHEMA.TABLES，仅 mssql 源，含视图）"""
     if database:
@@ -154,10 +163,12 @@ def probe_tables(con: duckdb.DuckDBPyConnection, alias: str, database: str = "")
             "WHERE database_name = ? ORDER BY schema_name, table_name",
             (alias,),
         ).fetchall()
-        if rows:
+        # 空结果是合法状态（空库/空湖仓）；仅 mssql 走 INFORMATION_SCHEMA 回退兜底
+        if rows or db_type != "mssql":
             return rows
     except Exception:
-        pass
+        if db_type != "mssql":
+            raise
     return con.execute(
         f"SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM mssql_scan('{alias}', "
         f"'SELECT TABLE_SCHEMA, TABLE_NAME, TABLE_TYPE FROM INFORMATION_SCHEMA.TABLES "
@@ -166,7 +177,7 @@ def probe_tables(con: duckdb.DuckDBPyConnection, alias: str, database: str = "")
 
 
 def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str,
-                  schema: str = "", database: str = "") -> list:
+                  schema: str = "", database: str = "", db_type: str = "") -> list:
     """字段清单 [(schema, column, data_type)]；duckdb_columns() 在 SQL Server 2008 失败时回退 INFORMATION_SCHEMA。
     schema/database 非空时按限定名精确过滤；跨库（database）只能走服务端 INFORMATION_SCHEMA"""
     schema_cond = f" AND TABLE_SCHEMA = '{schema}'" if schema else ""
@@ -185,6 +196,8 @@ def probe_columns(con: duckdb.DuckDBPyConnection, alias: str, tbl: str,
             params.append(schema)
         return con.execute(sql + " ORDER BY schema_name, column_index", params).fetchall()
     except Exception:
+        if db_type != "mssql":
+            raise
         inner = ("SELECT TABLE_SCHEMA, COLUMN_NAME, DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS "
                  f"WHERE TABLE_NAME = '{tbl}'{schema_cond} ORDER BY ORDINAL_POSITION")
         return con.execute(
@@ -219,6 +232,8 @@ def default_schema(row) -> str:
     if t == "mysql":
         m = re.search(r"database=([^\s;]+)", dsn, re.IGNORECASE)
         return m.group(1) if m else ""
+    if t == "ducklake":
+        return "main"   # DuckLake 默认 schema
     return "public" if t == "postgres" else ("dbo" if t == "mssql" else "")
 
 
@@ -617,7 +632,7 @@ def clear_runs(task_id: int):
 class CreateConnReq(BaseModel):
     name: str
     role: str            # 'source' | 'target'
-    type: str            # 'mysql' | 'mssql' | 'postgres'
+    type: str            # 'mysql' | 'mssql' | 'postgres' | 'ducklake'
     env_prefix: str      # 例如: MYSQL_CRM, MSSQL_DW2
     host: str
     port: str
@@ -626,6 +641,7 @@ class CreateConnReq(BaseModel):
     database: str
     schema_name: str = ""
     encrypt: bool = True # False 写入 Encrypt=false（SQL Server 2008 及以下版本）
+    data_path: str = ""  # ducklake：Parquet 数据文件目录
 
 class ToggleConnReq(BaseModel):
     enabled: bool
@@ -651,6 +667,8 @@ def create_connection(req: CreateConnReq):
     # 1. 安全回写到 .env（quote_mode="always" 自动加单引号，防止密码里的 $ 被截断）
     if req.role == "target" and not req.schema_name.strip():
         raise HTTPException(status_code=400, detail="目标库连接必须填写 Schema")
+    if req.type == "ducklake" and not req.data_path.strip():
+        raise HTTPException(status_code=400, detail="DuckLake 连接必须填写 DATA_PATH（Parquet 数据目录）")
     env_pairs = {
         f"{prefix}_HOST": req.host.strip(),
         f"{prefix}_PORT": req.port.strip(),
@@ -674,8 +692,10 @@ def create_connection(req: CreateConnReq):
     # 3. 写入 SQLite
     db = get_db()
     cur = db.execute(
-        "INSERT INTO connections (name, role, type, dsn, schema_name, env_prefix, enabled) VALUES (?, ?, ?, ?, ?, ?, 1)",
-        (req.name.strip(), req.role, req.type, dsn, schema_tpl, prefix),
+        "INSERT INTO connections (name, role, type, dsn, schema_name, env_prefix, data_path, enabled) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        (req.name.strip(), req.role, req.type, dsn, schema_tpl, prefix,
+         req.data_path.strip() if req.type == "ducklake" else ""),
     )
     new_id = cur.lastrowid
     db.commit()
@@ -685,7 +705,7 @@ def create_connection(req: CreateConnReq):
 
 class UpdateConnReq(BaseModel):
     name: str
-    type: str            # 'mysql' | 'mssql' | 'postgres'
+    type: str            # 'mysql' | 'mssql' | 'postgres' | 'ducklake'
     host: str
     port: str
     user: str
@@ -693,6 +713,7 @@ class UpdateConnReq(BaseModel):
     database: str
     schema_name: str = ""
     encrypt: bool = True # False 写入 Encrypt=false（SQL Server 2008 及以下版本）
+    data_path: str = ""  # ducklake：Parquet 数据文件目录
 
 
 @app.put("/api/connections/{conn_id}")
@@ -711,6 +732,9 @@ def update_connection(conn_id: int, req: UpdateConnReq):
     if conn_row["role"] == "target" and not req.schema_name.strip():
         db.close()
         raise HTTPException(status_code=400, detail="目标库连接必须填写 Schema")
+    if req.type == "ducklake" and not req.data_path.strip():
+        db.close()
+        raise HTTPException(status_code=400, detail="DuckLake 连接必须填写 DATA_PATH（Parquet 数据目录）")
 
     # 1. 回写 .env（密码留空则保持不变）
     env_pairs = {
@@ -737,8 +761,9 @@ def update_connection(conn_id: int, req: UpdateConnReq):
     dsn = build_dsn_template(req.type, prefix, encrypt=req.encrypt)
     schema_tpl = f"${{{prefix}_SCHEMA}}" if req.schema_name.strip() else ""
     db.execute(
-        "UPDATE connections SET name = ?, type = ?, dsn = ?, schema_name = ? WHERE id = ?",
-        (req.name.strip(), req.type, dsn, schema_tpl, conn_id),
+        "UPDATE connections SET name = ?, type = ?, dsn = ?, schema_name = ?, data_path = ? WHERE id = ?",
+        (req.name.strip(), req.type, dsn, schema_tpl,
+         req.data_path.strip() if req.type == "ducklake" else "", conn_id),
     )
     db.commit()
     usage = conn_usage(db, conn_id)
@@ -814,6 +839,11 @@ def test_connection(conn_id: int):
         elif c_type == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
             con.execute(f"ATTACH '{dsn}' AS test_db (TYPE POSTGRES);")
+        elif c_type == "ducklake":
+            from backend.engine import attach_ducklake, lake_data_path
+            attach_ducklake(con, dsn, lake_data_path(conn_row), "test_db")
+            # 目录连通 + 湖仓元数据可读（不写入）
+            con.execute("SELECT * FROM ducklake_settings('test_db') LIMIT 1;")
         ms = int((time.time() - start) * 1000)
         return {"ok": True, "message": f"连接正常 ({ms}ms)"}
     except Exception as e:
@@ -877,6 +907,7 @@ def _backup_conn_dict(r) -> dict:
         "id": r["id"], "name": r["name"], "role": r["role"], "type": r["type"],
         "dsn": r["dsn"], "schema_name": r["schema_name"] or "",
         "env_prefix": r["env_prefix"] or "", "enabled": int(r["enabled"] or 0),
+        "data_path": r["data_path"] or "",
     }
 
 
@@ -1224,10 +1255,11 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
         summary["connections"]["deleted"] = len(del_conns)
         for c in conns:
             db.execute(
-                "INSERT INTO connections (id, name, role, type, dsn, schema_name, env_prefix, enabled) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                "INSERT INTO connections (id, name, role, type, dsn, schema_name, env_prefix, data_path, enabled) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (c["id"], c["name"], c["role"], c["type"], c["dsn"],
-                 c.get("schema_name") or "", c.get("env_prefix") or "", int(c.get("enabled", 1))),
+                 c.get("schema_name") or "", c.get("env_prefix") or "", c.get("data_path") or "",
+                 int(c.get("enabled", 1))),
             )
             summary["connections"]["inserted"] += 1
 
@@ -1663,7 +1695,7 @@ def list_source_tables(conn_id: int, database: str = ""):
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = probe_tables(con, "srcdb", database=database)
+        rows = probe_tables(con, "srcdb", database=database, db_type=row["type"])
     except HTTPException:
         raise
     except Exception as e:
@@ -1718,7 +1750,7 @@ def list_source_columns(conn_id: int, table: str, database: str = "", verbose: b
     con = duckdb.connect()
     try:
         attach_probe(con, row)
-        rows = probe_columns(con, "srcdb", tbl, schema=schema or "", database=db)
+        rows = probe_columns(con, "srcdb", tbl, schema=schema or "", database=db, db_type=row["type"])
 
         by_schema: dict = {}
         for s, c, *_ in rows:

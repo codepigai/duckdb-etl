@@ -122,6 +122,25 @@ def attach_mssql_db(con, dsn: str, alias: str, read_only: bool = False):
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE mssql{ro}, lazy_validation true);")
 
 
+def lake_data_path(conn_row) -> str:
+    """ducklake 连接的 Parquet 数据目录：相对路径按工作目录（容器 /app）解析，统一补尾部斜杠"""
+    p = str(conn_row["data_path"] or "").strip()
+    if not p:
+        raise ValueError(f"ducklake 连接 `{conn_row['name']}` 未配置 DATA_PATH（Parquet 数据目录）")
+    if not os.path.isabs(p):
+        p = os.path.abspath(p)
+    return p.rstrip("/") + "/"
+
+
+def attach_ducklake(con, meta_dsn: str, data_path: str, alias: str, read_only: bool = False):
+    """挂载 DuckLake 湖仓：目录元数据存 PostgreSQL（meta_dsn 形如 ducklake:postgres:...），
+    数据文件存 DATA_PATH 下的 Parquet。DuckLake 提供 ACID 事务与快照时间旅行"""
+    con.execute("INSTALL ducklake; LOAD ducklake;")
+    con.execute("INSTALL postgres; LOAD postgres;")
+    ro = ", READ_ONLY" if read_only else ""
+    con.execute(f"ATTACH '{meta_dsn}' AS {alias} (DATA_PATH '{data_path}'{ro});")
+
+
 def mssql_columns_meta(con, alias: str, tbl: str):
     """源表列元数据 (schema, {列名: 类型})。
 
@@ -243,6 +262,15 @@ def decode_select_expr(col: str, need_decode: bool) -> str:
     return f"[{col}]"
 
 
+def gbk_decode_expr(col: str) -> str:
+    """值级守卫的 GBK 解码（DuckDB 内，ducklake 目标 / transform 输入用）：
+    仅当值含 Latin-1 区字符（乱码特征，GBK 双字节经 CP1252 展开必然落 0x80-0xFF）才解码，
+    干净文本（数仓表读回 / 纯 ASCII）原样通过——同列可能混杂两种形态，按值判别最稳"""
+    q = qid(col)
+    return (f"CASE WHEN regexp_matches({q}, '[\u0080-\u00ff]') "
+            f"THEN gbk_decode({mojibake_blob_expr(col)}) ELSE {q} END AS {q}")
+
+
 def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
                       non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
     """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存。
@@ -316,7 +344,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
     con = duckdb.connect()
     ddl_con = None   # SQL Server DDL 直连（建索引 / 干净删表），仅 mssql 目标库
     try:
-        # 1. 挂载源库（mysql / mssql / postgres 均支持，只读）
+        # 1. 挂载源库（mysql / mssql / postgres / ducklake 均支持，只读）
         src_dsn = render_env(src_conn["dsn"])
         if src_conn["type"] == "mysql":
             con.execute("INSTALL mysql; LOAD mysql;")
@@ -328,6 +356,8 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
         elif src_conn["type"] == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
             con.execute(f"ATTACH '{src_dsn}' AS src (TYPE POSTGRES, READ_ONLY);")
+        elif src_conn["type"] == "ducklake":
+            attach_ducklake(con, src_dsn, lake_data_path(src_conn), "src", read_only=True)
 
         # 2. 挂载目标库
         dst_dsn = render_env(dst_conn["dsn"])
@@ -339,6 +369,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
         elif dst_conn["type"] == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
             con.execute(f"ATTACH '{dst_dsn}' AS dst (TYPE POSTGRES);")
+        elif dst_conn["type"] == "ducklake":
+            attach_ducklake(con, dst_dsn, lake_data_path(dst_conn), "dst")
+            # 目标 schema 幂等创建（DuckLake 不会自动建 schema）
+            con.execute(f"CREATE SCHEMA IF NOT EXISTS {qname('dst', dst_schema)};")
 
         logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] INFO  源库与目标库挂载成功")
         if ddl_con:
@@ -360,8 +394,6 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
             sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             ct_col, ut_col = qid("duckengine_createtime"), qid("duckengine_updatetime")
             dst_cols_with_audit = f"{cols_str}, {ct_col}, {ut_col}"
-            select_with_audit = (f"{cols_str}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
-                                 f"TIMESTAMP '{sync_ts}' AS {ut_col}")
             mode = tbl["mode"]
             watermark_str = ""
             rows_cnt = 0
@@ -371,13 +403,26 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                 # 源数据关系（mssql 源走 mssql_scan 字节模式，防非 UTF-8 排序规则乱码/坏行报错）
                 src_empty = src_relation(con, src_conn, src_t, cols, "1 = 0")
                 src_full = src_relation(con, src_conn, src_t, cols)
-                # mssql 源的非 Unicode 字符列：字节暂存 + 服务端 TRY 解码通道
+                # mssql 源的非 Unicode 字符列解码通道：
+                # - mssql 目标库：字节暂存 + 服务端 TRY 解码（write_rows_staged / stg_txt）
+                # - ducklake 目标库：DuckDB 内 gbk_decode UDF 解码（与服务端字节等价）
+                # - 其他目标库：暂不支持（明确报错）
                 non_uni = non_uni_columns(con, src_t, cols) if src_conn["type"] == "mssql" else []
-                if non_uni and not ddl_con:
+                ducklake_dst = dst_conn["type"] == "ducklake"
+                decode_in_duckdb = bool(non_uni) and ducklake_dst
+                if non_uni and not ddl_con and not ducklake_dst:
                     raise ValueError(
-                        "MSSQL 源含非 Unicode 字符列（GBK 等排序规则），暂仅支持 SQL Server 目标库"
-                        "（需要目标库侧的服务端解码通道）"
+                        "MSSQL 源含非 Unicode 字符列（GBK 等排序规则），暂仅支持 SQL Server / DuckLake 目标库"
+                        "（SQL Server 走服务端解码通道，DuckLake 走引擎内解码）"
                     )
+                if decode_in_duckdb:
+                    from backend.transform_engine import register_gbk_udf
+                    register_gbk_udf(con)
+                # 业务列投影（ducklake 目标的乱码列在投影处值级守卫解码）
+                cols_sel = ", ".join(
+                    gbk_decode_expr(c) if c in non_uni and decode_in_duckdb else qid(c) for c in cols)
+                select_with_audit = (f"{cols_sel}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
+                                     f"TIMESTAMP '{sync_ts}' AS {ut_col}")
 
                 if not exists:
                     # 首次同步（full/incremental 相同）：① 建表 → ② 键列归一化（空表秒级）→ ③ 写入初始全量 → ④ 建索引
@@ -388,7 +433,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     if ddl_con and create_pk_idx:
                         normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                     resolve_pk_cols(cols, pk_list), log=step_log)
-                    if non_uni:
+                    if non_uni and ddl_con:
                         e_dur, w_dur = write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
                                                          src_full, sync_ts, with_audit=True)
                     else:
@@ -441,6 +486,22 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
                                        log=step_log)
                         _perf("WRITE", "index_build", dst_t, rows_cnt, time.time() - t0)
+                    elif ducklake_dst:
+                        # DuckLake：事务内 DELETE + INSERT 保留表对象（旧快照仍可时间旅行回查）
+                        t0 = time.time()
+                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        e_dur = time.time() - t0
+                        t0 = time.time()
+                        con.execute("BEGIN TRANSACTION;")
+                        con.execute(f"DELETE FROM {dst_ref};")
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
+                        con.execute("COMMIT;")
+                        w_dur = time.time() - t0
+                        con.execute("DROP TABLE IF EXISTS __stg_load;")
+                        rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
+                        _log(logs, f"[FULL] DuckLake 事务覆盖 {full_dst} | {rows_cnt} 行（旧版本可按快照回查）")
+                        _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur)
+                        _perf("WRITE", "target_write", dst_t, rows_cnt, w_dur)
                     else:
                         # PG 目标库保持原有 TRUNCATE + INSERT 流程（抽取/写入分相统计）
                         t0 = time.time()
@@ -492,8 +553,8 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     t0 = time.time()
                     src_delta = src_relation(con, src_conn, src_t, cols, where_sql)
                     stg_txt = qname("dst", dst_schema, f"stg_txt_{dst_t}")
-                    if non_uni:
-                        # 乱码列通道：字节暂存 → 服务端 TRY 解码 → duckdb 读取解码后的增量
+                    if non_uni and ddl_con:
+                        # 乱码列通道（mssql 目标库）：字节暂存 → 服务端 TRY 解码 → duckdb 读取解码后的增量
                         stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
                         blob_proj = ", ".join(
                             f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
@@ -510,9 +571,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
                         con.execute(f"CREATE OR REPLACE TEMP TABLE delta_batch AS SELECT {cols_str} FROM {stg_txt};")
                     else:
+                        # ducklake 目标的乱码列已在 cols_sel 投影处 gbk_decode 解码
                         con.execute(f"""
                             CREATE OR REPLACE TEMP TABLE delta_batch AS
-                            SELECT {cols_str} FROM {src_delta};
+                            SELECT {cols_sel} FROM {src_delta};
                         """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
                     e_dur = time.time() - t0
@@ -533,16 +595,22 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         join_be = " AND ".join([f"b.{qid(k)} = e.{qid(k)}" for k in pk_list])
                         b_cols = ", ".join([f"b.{qid(c)}" for c in cols])
 
-                        # 2. 仅将本次增量主键写入目标库中转表
-                        con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
-                        con.execute(f"CREATE TABLE {stg_ref} AS SELECT {pk_str} FROM delta_batch;")
+                        # 2. 仅将本次增量主键写入中转（ducklake 用会话临时表，不污染湖仓；
+                        #    mssql/pg 保持目标库 stg_ 中转表）
+                        if ducklake_dst:
+                            keys_ref = "__stg_keys"
+                            con.execute(f"CREATE OR REPLACE TEMP TABLE {keys_ref} AS SELECT {pk_str} FROM delta_batch;")
+                        else:
+                            keys_ref = stg_ref
+                            con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
+                            con.execute(f"CREATE TABLE {stg_ref} AS SELECT {pk_str} FROM delta_batch;")
 
                         # 3. 从目标库精准捞出这批主键原有的 duckengine_createtime
                         con.execute(f"""
                             CREATE OR REPLACE TEMP TABLE existing_ct AS
                             SELECT {pk_str}, {ct_col}
                             FROM {dst_ref} AS t
-                            WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});
+                            WHERE EXISTS (SELECT 1 FROM {keys_ref} AS s WHERE {join_cond});
                         """)
 
                         # 4. 在 DuckDB 内存合并：老数据保留原 createtime，新数据用当前时间；updatetime 统一刷新
@@ -558,14 +626,15 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
 
                         # 5. 事务内 Delete + Insert
                         con.execute("BEGIN TRANSACTION;")
-                        con.execute(f"DELETE FROM {dst_ref} AS t WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});")
+                        con.execute(f"DELETE FROM {dst_ref} AS t WHERE EXISTS (SELECT 1 FROM {keys_ref} AS s WHERE {join_cond});")
                         con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
                         con.execute("COMMIT;")
-                        con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
+                        if not ducklake_dst:
+                            con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
                         _perf("WRITE", "target_write", dst_t, rows_cnt, time.time() - t0, detail="upsert")
 
-                    # 清理解码暂存（增量 0 行时也可能存在）
-                    if non_uni:
+                    # 清理解码暂存（mssql 目标解码通道；增量 0 行时也可能存在）
+                    if non_uni and ddl_con:
                         con.execute(f"DROP TABLE IF EXISTS {stg_txt};")
 
                 t_dur = round(time.time() - t_start, 2)

@@ -7,6 +7,7 @@
 
 基于 **DuckDB** 的轻量级 ETL / 数据同步服务：
 用 DuckDB 联邦查询（ATTACH 外部数据库）把 **MySQL 源库**同步到 **MSSQL / PostgreSQL 目标数仓**，
+也支持 **DuckLake 湖仓**（目录元数据存 PostgreSQL、数据文件 Parquet）作为同步目标 / 转换输入输出；
 提供 FastAPI 管理 API + 单页 Web 控制台，支持外部 **Rust 调度平台**通过 HTTP 触发同步。
 
 ## 2. 技术栈
@@ -31,7 +32,7 @@
 | `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 转换任务 / 弹窗表单） |
 | `backend/static/vendor/` | 本地化前端依赖（Vue / Tailwind / **CodeMirror 5** SQL 编辑器） |
 | `.env` | 连接凭据（gitignore，由 API 创建连接时自动回写；**root 所有**） |
-| `extensions/` | 预编译 DuckDB 扩展（避免容器重建重复下载） |
+| `extensions/` | 预编译 DuckDB 扩展（mysql_scanner / postgres_scanner / mssql / **ducklake**，避免容器重建重复下载） |
 
 ## 4. 核心同步机制（engine.py）
 
@@ -48,14 +49,26 @@
    列谓词）下对非法字节行报提供程序 7339。故引擎锁死字节模式取数 → DuckDB 还原原始字节
    （string_split + ord + unhex）→ 目标库 stg_bin 字节暂存 → 服务端
    TRY_CONVERT(NVARCHAR, CAST(b AS VARCHAR)) 解码入库（坏行优雅 NULL/'?'）。
-   增量路径经 stg_txt 解码暂存再进 Upsert 合并。详见 engine.py 的 mojibake_blob_expr
-8. **SQL Server 2008 兼容（连接串加 Encrypt=false）**：2008 仅支持 TLS 1.0，扩展内置
+   增量路径经 stg_txt 解码暂存再进 Upsert 合并。详见 engine.py 的 mojibake_blob_expr。
+   **解码是数据相关而非列相关的（2026-12 实测）**：老库 GBK 列读回乱码（Ìì½òº£…），
+   引擎写入的数仓表读回干净中文——同列类型下两种形态并存，故 ducklake 目标 / transform 输入
+   的解码用 **gbk_decode_expr 值级守卫**（值含 Latin-1 区 0x80-0xFF 才解码，干净文本原样通过）；
+   mssql→mssql 的服务端 TRY_CONVERT 通道仍是列级（读老库场景），读数仓表做源时慎用
+8. **DuckLake 目标（湖仓表格式，2026-12 新增）**：连接类型 `ducklake` = PostgreSQL 目录库
+   （ATTACH `'ducklake:postgres:...'` + `DATA_PATH`，见 engine.py 的 attach_ducklake / lake_data_path）；
+   **一个目录库绑定唯一 DATA_PATH**（存于目录元数据，换路径报错，可用 OVERRIDE_DATA_PATH 强制）。
+   full = 事务内 DELETE+INSERT 保留表（旧快照可时间旅行）；incremental 用**会话临时表**做 Upsert
+   键中转（不写 stg_ 湖仓表）；mssql 源 GBK 乱码列在 ducklake 目标走 **gbk_decode UDF** 引擎内解码
+   （与服务端 TRY_CONVERT 字节等价）。时间旅行语法 `lake.main.t AT (VERSION => n)`（不是 SNAPSHOT）；
+   维护函数 ducklake_expire_snapshots / ducklake_cleanup_old_files / ducklake_delete_orphaned_files /
+   ducklake_merge_adjacent_files / ducklake_table_changes（P1 计划封装维护 API）
+9. **SQL Server 2008 兼容（连接串加 Encrypt=false）**：2008 仅支持 TLS 1.0，扩展内置
    OpenSSL 3.x 拒绝握手 → 连接配置勾选"Encrypt 加密传输"取消（DSN 写 Encrypt=false）；
    2008 元数据查询含 THROW 语法（2012+）→ duckdb_columns/duckdb_tables 失败时引擎回退
    INFORMATION_SCHEMA（attach_mssql_db 自动降级 lazy_validation）；2008 无 TRY_CONVERT
    但解码发生在目标库（2019）不受影响。已验证 InvData_view_For_IIIM 全量 27.9 万行解码正确
-9. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
-10. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
+10. 每次运行写 `task_runs`（批次，kind='SYNC'|'REORG'）+ `task_run_details`（单表明细）
+11. 源表引用：默认 schema（MySQL DSN 的 database）内用裸表名 `src.表名`，
    其他 schema 用限定名 `schema.表名`（引擎自动转三段名）；目标表写 `dst.{schema}.{表}`。
    **mssql 源支持同实例跨库**：三段限定名 `库.schema.表`（如 `FSDBA1.dbo.视图`），取数走
    `mssql_scan` 内层 T-SQL 三段名 `[库].[schema].[表]`（无需额外 ATTACH），跨库元数据查
@@ -111,7 +124,9 @@
 
 **连接**：GET `/api/connections`（含解析后展示信息 + 关联任务）、POST（新建，回写 .env）、
 PUT `/api/connections/{id}`（编辑）、DELETE（被任务引用 409 拦截，force 强删，清理 .env）、
-PATCH（启用/禁用）、POST `/{id}/test`（测试连接）
+PATCH（启用/禁用）、POST `/{id}/test`（测试连接）；
+类型 `mysql/mssql/postgres/ducklake`——ducklake 额外填 `data_path`（Parquet 数据目录，相对路径按 /app 解析），
+host/port/user/password/database 存**目录库（PostgreSQL）**连接信息
 **元数据发现**：GET `/api/connections/{id}/tables`、GET `/api/connections/{id}/columns?table=`、
 GET `/api/connections/{id}/databases`（源库数据库清单，mssql 查 sys.databases）；
 `/tables`、`/columns` 均支持 `database=` 参数跨库选表（仅 mssql 源），`columns` 的 `table` 参数收三段名 `库.schema.表`
@@ -199,6 +214,14 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   埋点：引擎在抽取（源→DuckDB，全量路径已改本地暂存分相）/计算（转换逐语句）/写入
   （Upsert+索引构建/发布）处记 perf_timings 事件；同步内部合并算写入阶段
   纯 CSS 可视化无图表依赖，数据来自 GET /api/dashboard/overview（支持 ?date= 查历史日）
+- **DuckLake 湖仓表格式（2026-12 新增）**：连接类型 `ducklake`（PG 目录库 + Parquet 数据目录），
+  同步任务可写 DuckLake（full=事务覆盖、增量=事务 Upsert 临时表键中转、mssql GBK 列 UDF 引擎内解码），
+  转换任务可读写 DuckLake（输入自动本地物化、输出走发布器），审计字段保留、每事务留快照可时间旅行；
+  已实测：mssql 源 14.5 万行跨库全量 + 增量 Upsert + 转换 UPSERT 发布；连接测试/表字段发现复用现有探针
+- **可选输入 allow_missing（2026-12 新增）**：transform_sources.allow_missing + placeholder_columns
+  （占位列定义 `year VARCHAR, month VARCHAR`）——源表不存在时按占位列定义建空表注册，
+  支撑增量模型自引用输出表（dbt {{this}}）首跑场景；界面输入卡片有开关（「可选输入」）。
+  已落地实例：转换任务 #10「乘用车市场份额·月度」（dbt 迁移，hist 自引用 + UPSERT 写 DuckLake）
 - **转换任务（DuckDB SQL Transform，2026-12 新增）**：**多模型建模（dbt models 式）**——一个任务多个模型按序执行，
   每模型写一张表，下游模型 SQL 可 `FROM 上游模型ID` 引用其结果（内存复用，不重复读库）；
   多源输入注册（每源一 ATTACH 别名 cdb{id}，表/查询两种模式，scan 远程视图 / materialize 本地物化，
@@ -284,6 +307,15 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
    duckdb-engine；转换任务的备份/恢复暂未纳入 `/api/backup`（版本历史在 meta.db 里随库走）。
    （已改进：校验=深度预执行可抓语法/引用错误，错误信息按 语法/引用/类型/执行 归类并带行号，
    见 transform_engine.classify_sql_error / precheck_transform）
+10. **DuckLake 待办**：① 维护 API 未封装（P1：快照过期/小文件合并/孤儿文件清理，
+    函数已确认可用：ducklake_expire_snapshots / ducklake_cleanup_old_files /
+    ducklake_delete_orphaned_files / ducklake_merge_adjacent_files）；② 时间旅行查询界面未做
+    （语法 `lake.main.t AT (VERSION => n)`，可挂运行历史）；③ **转换会话含 ducklake 输出时
+    外部访问保持开启**（enable_external_access 是 DuckDB 单向开关，禁后同实例无法再开，
+    发布写 Parquet 必须开）——安全防线降级为语句白名单+危险函数黑名单（transform_engine
+    的 lake_publish 分支，有 WARN 日志）；ducklake 输入则强制本地物化维持沙箱；
+    ④ 转换任务的备份/恢复、Git 导出已含 ducklake 连接引用但 DATA_PATH 随连接记录走；
+    ⑤ ducklake 输出目标的发布互斥锁 `_target_inflight` 粒度沿用 conn|schema|table，够用
 
 ## 10. 开发与验证流程
 

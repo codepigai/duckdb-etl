@@ -28,6 +28,8 @@ from backend import assets as bassets
 from backend.engine import (
     render_env,
     attach_mssql_db,
+    attach_ducklake,
+    lake_data_path,
     mssql_columns_meta,
     split_src_name,
     norm_ident,
@@ -37,7 +39,7 @@ from backend.engine import (
     tsql_literal,
     src_relation,
     non_uni_columns,
-    mojibake_blob_expr,
+    gbk_decode_expr,
     table_exists,
     _is_non_unicode,
 )
@@ -153,8 +155,35 @@ def gbk_decode(blob_val):
         return None
 
 
+_PLACEHOLDER_TYPE = re.compile(
+    r"^(VARCHAR|TEXT|STRING|CHAR\(\d+\)|INTEGER|INT|BIGINT|SMALLINT|TINYINT|HUGEINT"
+    r"|DOUBLE|FLOAT|REAL|DECIMAL\(\d+(,\d+)?\)|NUMERIC\(\d+(,\d+)?\)"
+    r"|TIMESTAMP|DATETIME|DATE|TIME|BOOLEAN|BOOL)$", re.I)
+
+
+def parse_placeholder_columns(text: str) -> list:
+    """占位列定义解析（可选输入建空表用）：'year VARCHAR, month VARCHAR' → [(列名, 类型)]。
+    类型限标量（空表要参与聚合/比较，复杂类型拒绝）"""
+    out = []
+    for name, ty in re.findall(r"([A-Za-z_][A-Za-z0-9_]*)\s+([A-Za-z]+(?:\(\d+(?:\s*,\s*\d+)?\))?)",
+                              text or ""):
+        t = re.sub(r"\s+", "", ty).upper()
+        if not _PLACEHOLDER_TYPE.match(t):
+            raise ValueError(f"占位列定义的类型 `{ty}` 不支持（仅标量类型，如 VARCHAR / BIGINT / DOUBLE / TIMESTAMP）")
+        out.append((norm_ident(name), t))
+    return out
+
+
 def register_gbk_udf(con):
-    con.create_function("gbk_decode", gbk_decode, ["BLOB"], "VARCHAR", null_handling="SPECIAL")
+    """注册 gbk_decode UDF（幂等：同会话多表重复注册时先移除旧定义）"""
+    try:
+        con.create_function("gbk_decode", gbk_decode, ["BLOB"], "VARCHAR", null_handling="SPECIAL")
+    except Exception:
+        try:
+            con.remove_function("gbk_decode")
+        except Exception:
+            pass
+        con.create_function("gbk_decode", gbk_decode, ["BLOB"], "VARCHAR", null_handling="SPECIAL")
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +266,13 @@ def validate_config(cfg: dict):
                 json.loads(s.get(f) or ("{}" if f == "column_descriptions" else "[]"))
             except json.JSONDecodeError:
                 raise ValueError(f"输入 `{alias}` 的 {f} 必须是 JSON")
+        if s.get("allow_missing"):
+            if s.get("is_query"):
+                raise ValueError(f"输入 `{alias}` 的「可选（表不存在建空表）」仅支持表模式")
+            if not parse_placeholder_columns(s.get("placeholder_columns") or ""):
+                raise ValueError(
+                    f"输入 `{alias}` 启用了「可选（表不存在建空表）」，必须配置占位列定义"
+                    f"（如 year VARCHAR, month VARCHAR）")
 
     # 模型
     if not models:
@@ -288,6 +324,8 @@ def _attach_source(con, conn_row, alias: str):
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES, READ_ONLY);")
+    elif t == "ducklake":
+        attach_ducklake(con, dsn, lake_data_path(conn_row), alias, read_only=True)
     else:
         raise ValueError(f"不支持的源库类型: {t}")
 
@@ -301,15 +339,19 @@ def _attach_target(con, conn_row, alias: str):
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE POSTGRES);")
+    elif t == "ducklake":
+        attach_ducklake(con, dsn, lake_data_path(conn_row), alias)
     else:
-        raise ValueError(f"不支持的目标库类型: {t}（模型输出仅支持 mssql / postgres）")
+        raise ValueError(f"不支持的目标库类型: {t}（模型输出仅支持 mssql / postgres / ducklake）")
 
 
 def _default_schema(conn_row) -> str:
     s = render_env(conn_row["schema_name"]) if conn_row["schema_name"] else ""
     if s:
         return s
-    return "dbo" if conn_row["type"] == "mssql" else "public"
+    if conn_row["type"] == "mssql":
+        return "dbo"
+    return "main" if conn_row["type"] == "ducklake" else "public"
 
 
 def resolve_conn(conn_id: int) -> dict:
@@ -398,12 +440,13 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
     proj = []
     for c in (cols or []):
         if c in decode_cols:
-            proj.append(f"gbk_decode({mojibake_blob_expr(c)}) AS {qid(c)}")
+            proj.append(gbk_decode_expr(c))
         else:
             proj.append(qid(c))
     proj_sql = ", ".join(proj) if proj else "*"
 
     obj = qid(alias)
+    is_lake = ctype == "ducklake"   # ducklake 数据文件在沙箱会话（禁外部访问）不可读，需本地物化
 
     def _perf(rows, dur, detail=""):
         if perf_ctx:
@@ -412,12 +455,17 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
                         object_name=alias, rows_count=rows, duration=dur, detail=detail)
 
     if precheck:
-        con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
-        _log(logs, f"输入 `{alias}` 校验注册完成（空数据视图，不拉源数据）")
+        # ducklake 源注册为空数据临时表（校验阶段之后会话禁外部访问，视图回读数据文件会失败）
+        if is_lake:
+            con.execute(f"CREATE OR REPLACE TEMP TABLE {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
+        else:
+            con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
+        _log(logs, f"输入 `{alias}` 校验注册完成（空数据，不拉源数据）")
         return
-    if decode_cols or read_mode == "materialize":
-        if read_mode == "scan" and decode_cols:
-            _log(logs, f"输入 `{alias}` 含 GBK 解码列 {decode_cols}，自动改为本地物化（解码需一次性落地）", "WARN")
+    if decode_cols or is_lake or read_mode == "materialize":
+        if read_mode == "scan" and (decode_cols or is_lake):
+            reason = "含 GBK 解码列（解码需一次性落地）" if decode_cols else "为 DuckLake 源（沙箱会话无法扫描远端数据文件）"
+            _log(logs, f"输入 `{alias}` {reason}，自动改为本地物化", "WARN")
         t0 = time.time()
         con.execute(f"CREATE OR REPLACE TEMP TABLE {obj} AS SELECT {proj_sql} FROM {rel};")
         n = con.execute(f"SELECT COUNT(*) FROM {obj};").fetchone()[0]
@@ -429,6 +477,18 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
         con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel};")
         _log(logs, f"输入 `{alias}` 已注册为远程扫描视图（{conn_row['name']}）")
         _perf(0, time.time() - t0, "scan")
+
+
+def _register_placeholder(con, s: dict, logs: list):
+    """可选输入：源表不存在时按占位列定义注册空临时表（如增量模型自引用 {{this}} 首跑）。
+    空表要参与聚合/比较，列类型由 placeholder_columns 显式声明"""
+    cols_def = parse_placeholder_columns(s.get("placeholder_columns") or "")
+    if not cols_def:
+        raise ValueError(
+            f"输入 `{s['alias']}` 源表不存在，且未配置占位列定义（placeholder_columns），无法建空表占位")
+    proj = ", ".join(f"CAST(NULL AS {t}) AS {qid(n)}" for n, t in cols_def)
+    con.execute(f"CREATE OR REPLACE TEMP TABLE {qid(s['alias'])} AS SELECT {proj} WHERE 1 = 0;")
+    _log(logs, f"输入 `{s['alias']}` 源表不存在，已按占位列定义注册空表（可选输入，首跑等价全量）", "WARN")
 
 
 def register_inputs(con, cfg: dict, logs: list, precheck: bool = False, perf_ctx: dict | None = None):
@@ -471,8 +531,14 @@ def register_inputs(con, cfg: dict, logs: list, precheck: bool = False, perf_ctx
                 _register_one(con, s, conn_row, alias_db, logs, precheck=precheck, perf_ctx=perf_ctx)
             except Exception as e:
                 msg = str(e)
+                low = msg.lower()
+                # 可选输入（如增量模型自引用 {{this}}）：源表不存在时按占位列定义建空表
+                if s.get("allow_missing") and any(
+                        k in low for k in ("does not exist", "invalid object name", "not found")):
+                    _register_placeholder(con, s, logs)
+                    continue
                 hint = ""
-                if "referenced table" in msg.lower():
+                if "referenced table" in low:
                     hint = (f"：过滤条件/查询里引用了未定义的表别名，"
                             f"请改用裸列名或输入别名 `{s['alias']}` 限定（如 {s['alias']}.列名）")
                 raise ValueError(f"输入 `{s['alias']}` 注册失败{hint}，原始错误: {msg}") from e
@@ -672,7 +738,12 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
     full_dst = f"{dst_schema}.{dst_t}"
     dst_ref = qname(dst_alias, dst_schema, dst_t)
     stg_name = f"stg_tr_{dst_t}"
-    stg_ref = qname(dst_alias, dst_schema, stg_name)
+    is_lake = conn_row.get("type") == "ducklake"
+    if is_lake:
+        # ducklake 目标：staging 用会话临时表，不往湖仓写中转表（避免污染目录/多余快照）
+        stg_ref = qid(f"__stg_pub_{dst_t}")
+    else:
+        stg_ref = qname(dst_alias, dst_schema, stg_name)
 
     ct_col, ut_col = qid("duckengine_createtime"), qid("duckengine_updatetime")
     cols_str = ", ".join(qid(c) for c in col_names)
@@ -686,14 +757,20 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
     try:
         if not exists:
             # 首次输出：建表 + 写入（目标库类型映射由 DuckDB 扩展处理）
+            if is_lake:
+                con.execute(f"CREATE SCHEMA IF NOT EXISTS {qname(dst_alias, dst_schema)};")
             con.execute(f"CREATE TABLE {dst_ref} AS SELECT {select_with_audit} FROM {result_table};")
             publication["state"] = "COMMITTED"
             _log(logs, f"[PUBLISH] 建表 {full_dst} 并写入 {rows} 行")
             return rows
 
-        # staging 暂存（先落目标库，校验通过后事务发布；提交失败可从 staging 恢复）
-        con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
-        con.execute(f"CREATE TABLE {stg_ref} AS SELECT {select_with_audit} FROM {result_table};")
+        # staging 暂存（先落目标库，校验通过后事务发布；提交失败可从 staging 恢复；
+        # ducklake 目标用会话临时表暂存，ACID 事务保证原子提交）
+        if is_lake:
+            con.execute(f"CREATE OR REPLACE TEMP TABLE {stg_ref} AS SELECT {select_with_audit} FROM {result_table};")
+        else:
+            con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
+            con.execute(f"CREATE TABLE {stg_ref} AS SELECT {select_with_audit} FROM {result_table};")
         _log(logs, f"[PUBLISH] staging 表 {stg_name} 暂存 {rows} 行")
 
         phase = "publish"
@@ -852,15 +929,24 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
             did = m["datasource_id"]
             if did not in target_conns:
                 conn_row = resolve_conn(did)
-                if conn_row["type"] not in ("mssql", "postgres"):
-                    raise ValueError(f"模型输出目标类型 {conn_row['type']} 不支持（仅 mssql / postgres）")
+                if conn_row["type"] not in ("mssql", "postgres", "ducklake"):
+                    raise ValueError(f"模型输出目标类型 {conn_row['type']} 不支持（仅 mssql / postgres / ducklake）")
                 alias = f"dst{did}"
                 _attach_target(con, conn_row, alias)
                 _log(logs, f"目标库挂载成功: {conn_row['name']} -> {alias}（发布模式）")
                 target_conns[did] = (conn_row, alias)
-        con.execute("SET enable_external_access = false;")
+        lake_publish = any(row["type"] == "ducklake" for row, _ in target_conns.values())
+        if lake_publish:
+            # ducklake 发布需写 Parquet 文件，而 enable_external_access 是 DuckDB 单向开关
+            # （禁用后同实例不可再开启），故本会话保持外部访问开启；
+            # 安全防线 = SQL 语句白名单 + 危险函数黑名单（模型 SQL 无法绕过发布器写库/读文件）
+            _log(logs, "模型输出含 DuckLake 目标（发布需写 Parquet 文件），会话外部访问保持开启，"
+                       "安全防线为语句白名单 + 危险函数黑名单", "WARN")
+        else:
+            con.execute("SET enable_external_access = false;")
         _log(logs, f"DuckDB 会话就绪（threads={resources['threads']}, memory_limit={resources['memory_limit']}, "
-                   f"timeout={resources['timeout_seconds']}s，外部访问已禁用）")
+                   f"timeout={resources['timeout_seconds']}s，"
+                   f"{'外部访问开启（DuckLake 发布需要）' if lake_publish else '外部访问已禁用'}）")
 
         total = len(cfg["models"])
         for i, m in enumerate(cfg["models"]):

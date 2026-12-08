@@ -1693,6 +1693,10 @@
                       <span class="w-14 shrink-0 text-slate-400">Schema</span>
                       <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.schema }}</span>
                     </div>
+                    <div v-if="conn.data_path" class="flex items-center">
+                      <span class="w-14 shrink-0 text-slate-400">DATA_PATH</span>
+                      <span class="font-mono text-slate-800 dark:text-slate-200 break-all">{{ conn.data_path }}</span>
+                    </div>
                     <div class="flex items-center">
                       <span class="w-14 shrink-0 text-slate-400">用户</span>
                       <span class="font-mono text-slate-800 dark:text-slate-200">{{ conn.user }}</span>
@@ -2454,6 +2458,20 @@
                     class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
                 </div>
 
+                <!-- 可选输入（表不存在建空表：增量模型自引用 {{this}} 等场景） -->
+                <div v-if="!s.is_query" class="space-y-1.5">
+                  <label class="flex items-center gap-2 text-[10px] text-slate-500 dark:text-slate-400 cursor-pointer">
+                    <input type="checkbox" v-model="s.allow_missing" class="accent-indigo-600" />
+                    <span>可选输入（源表不存在时按占位列定义建空表，如增量模型自引用输出表）</span>
+                  </label>
+                  <div v-if="s.allow_missing" class="flex items-center gap-2">
+                    <span class="text-[10px] text-slate-400 w-10 shrink-0">占位列</span>
+                    <input v-model="s.placeholderText" placeholder="year VARCHAR, month VARCHAR, sumqty DOUBLE"
+                      class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-amber-300 dark:border-amber-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                    <span class="text-[10px] text-slate-400">首跑建空表的列名+类型（仅标量）</span>
+                  </div>
+                </div>
+
                 <!-- 资产（共享表配置：从资产库选 / 存为资产，字段说明共享联动） -->
                 <div class="flex items-center gap-2">
                   <span class="text-[10px] text-slate-400 w-10 shrink-0">资产</span>
@@ -2945,6 +2963,7 @@
                 <option value="mysql">mysql</option>
                 <option value="mssql">mssql</option>
                 <option value="postgres">postgres</option>
+                <option value="ducklake">ducklake</option>
               </select>
             </div>
             <div>
@@ -2984,8 +3003,16 @@
                 Schema{{ createForm.role === 'target' ? '（必填）' : '（可选）' }}
               </label>
               <input v-model="createForm.schema_name"
-                :placeholder="createForm.role === 'target' ? '如 dbo / raw_mysql，必填' : '源库可留空'"
+                :placeholder="createForm.type === 'ducklake' ? '如 main（DuckLake 默认 schema）' : (createForm.role === 'target' ? '如 dbo / raw_mysql，必填' : '源库可留空')"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div v-if="createForm.type === 'ducklake'" class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Parquet 数据目录 DATA_PATH（必填）</label>
+              <input v-model="createForm.data_path" placeholder="如 data/ducklake"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div class="mt-1 text-[10px] text-slate-400">
+                DuckLake 湖仓：上方连接信息为<b>目录库（PostgreSQL）</b>，存表结构与快照元数据；数据文件（Parquet）存此目录（相对路径按服务工作目录解析）
+              </div>
             </div>
             <div v-if="createForm.type === 'mssql'" class="col-span-2">
               <label class="flex items-start gap-2 px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
@@ -3053,6 +3080,7 @@
                 <option value="mysql">mysql</option>
                 <option value="mssql">mssql</option>
                 <option value="postgres">postgres</option>
+                <option value="ducklake">ducklake</option>
               </select>
             </div>
             <div>
@@ -3091,6 +3119,14 @@
               </label>
               <input v-model="editForm.schema_name" placeholder="如 dbo / raw_mysql"
                 class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div v-if="editForm.type === 'ducklake'" class="col-span-2">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">Parquet 数据目录 DATA_PATH（必填）</label>
+              <input v-model="editForm.data_path" placeholder="如 data/ducklake"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+              <div class="mt-1 text-[10px] text-slate-400">
+                DuckLake 湖仓：上方连接信息为<b>目录库（PostgreSQL）</b>，存表结构与快照元数据；数据文件（Parquet）存此目录
+              </div>
             </div>
             <div v-if="editForm.type === 'mssql'" class="col-span-2">
               <label class="flex items-start gap-2 px-3 py-2 border border-slate-200 dark:border-slate-700 rounded-lg cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/50 transition"
@@ -3680,7 +3716,7 @@
         const tfForm = ref({ name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '', sources: [], models: [] });
         const tfPreviewModelKey = ref('');
 
-        const tfTargetConns = computed(() => connections.value.filter(c => ['mssql', 'postgres'].includes(c.type)));
+        const tfTargetConns = computed(() => connections.value.filter(c => ['mssql', 'postgres', 'ducklake'].includes(c.type)));
 
         // --- CodeMirror 管理（步骤 SQL 编辑器） ---
         // CodeMirror 实例注册表：折叠卡片的 textarea 会随 v-if 卸载，
@@ -3895,6 +3931,7 @@
             name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '',
             sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
                         filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
+                        allow_missing: false, placeholderText: '',
                         asset_id: null, asset_descriptions: {}, asset_name: '', asset_type: '',
                         _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
                         _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
@@ -3917,6 +3954,7 @@
               filter_note: s.filter_note || '',
               columnsText: (s.columns || []).join(', '), decodeText: (s.decode_columns || []).join(', '),
               description: s.description || '',
+              allow_missing: !!s.allow_missing, placeholderText: s.placeholder_columns || '',
               asset_id: s.asset_id || null, asset_descriptions: s.asset_descriptions || {},
               asset_name: s.asset_name || '', asset_type: s.asset_type || '',
               _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
@@ -4605,6 +4643,8 @@
               filter_sql: s.filterMode === 'simple' ? genTfFilter(s.conditions) : (s.filter_sql || ''),
               filter_note: s.filter_note || '',
               decode_columns: splitList(s.decodeText),
+              allow_missing: !!s.allow_missing && !s.is_query,
+              placeholder_columns: (s.placeholderText || '').trim(),
               column_descriptions: (() => {
                 const d = {};
                 for (const [k, v] of Object.entries(s.descMap || {})) if (k.trim() && (v || '').trim()) d[k.trim()] = v.trim();
@@ -5013,12 +5053,13 @@
             database: '',
             schema_name: '',
             encrypt: true,
+            data_path: '',
           };
           createVisible.value = true;
         };
 
         const onTypeChange = () => {
-          const defaults = { mysql: '3306', mssql: '1433', postgres: '5432' };
+          const defaults = { mysql: '3306', mssql: '1433', postgres: '5432', ducklake: '5432' };
           const known = ['', '3306', '1433', '5432'];
           if (known.includes(createForm.value.port)) {
             createForm.value.port = defaults[createForm.value.type] || '';
@@ -5033,6 +5074,7 @@
           if (!f.host.trim() || !f.port.trim() || !f.user.trim() || !f.password || !f.database.trim())
             return alert('请完整填写主机、端口、用户、密码、数据库');
           if (f.role === 'target' && !f.schema_name.trim()) return alert('目标库连接必须填写 Schema');
+          if (f.type === 'ducklake' && !(f.data_path || '').trim()) return alert('DuckLake 连接必须填写 Parquet 数据目录 DATA_PATH');
 
           createSaving.value = true;
           try {
@@ -5051,6 +5093,7 @@
                 database: f.database.trim(),
                 schema_name: f.schema_name.trim(),
                 encrypt: f.type === 'mssql' ? f.encrypt !== false : true,
+                data_path: f.type === 'ducklake' ? (f.data_path || '').trim() : '',
               }),
             });
             if (!res.ok) {
@@ -5081,6 +5124,7 @@
             database: conn.database || '',
             schema_name: conn.schema || '',
             encrypt: conn.encrypt !== false,
+            data_path: conn.data_path || '',
             usage: conn.usage || [],
           };
           editVisible.value = true;
@@ -5088,6 +5132,7 @@
 
         const saveEditConn = async () => {
           const f = editForm.value;
+          if (f.type === 'ducklake' && !(f.data_path || '').trim()) return alert('DuckLake 连接必须填写 Parquet 数据目录 DATA_PATH');
           editSaving.value = true;
           try {
             const res = await fetch(`/api/connections/${f.id}`, {
@@ -5103,6 +5148,7 @@
                 database: f.database,
                 schema_name: f.schema_name,
                 encrypt: f.type === 'mssql' ? f.encrypt !== false : true,
+                data_path: f.type === 'ducklake' ? (f.data_path || '').trim() : '',
               }),
             });
             if (!res.ok) {

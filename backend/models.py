@@ -19,7 +19,7 @@ def init_db():
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         name TEXT NOT NULL,
         role TEXT NOT NULL,          -- 'source' | 'target'
-        type TEXT NOT NULL,          -- 'mysql' | 'mssql' | 'postgres'
+        type TEXT NOT NULL,          -- 'mysql' | 'mssql' | 'postgres' | 'ducklake'
         dsn TEXT NOT NULL,           -- 支持 ${ENV_VAR} 占位符
         schema_name TEXT DEFAULT '',
         env_prefix TEXT DEFAULT ''   -- 环境变量前缀，如 MYSQL / MSSQL_DW2
@@ -121,6 +121,8 @@ def init_db():
         filter_sql TEXT DEFAULT '',      -- 不含 WHERE 关键字的过滤条件（仅表模式）
         filter_note TEXT DEFAULT '',     -- 过滤条件的业务说明（人工填写，导出 Git 的 sources.yml）
         decode_columns TEXT DEFAULT '[]',-- JSON 数组：需 GBK 解码的列（空 = 表模式自动识别）
+        allow_missing INTEGER DEFAULT 0,      -- 1 = 可选输入（源表不存在时按占位列定义建空表，如增量模型自引用）
+        placeholder_columns TEXT DEFAULT '',  -- 占位列定义：'year VARCHAR, month VARCHAR'（可选输入首跑用）
         description TEXT DEFAULT ''
     );
 
@@ -259,6 +261,9 @@ def init_db():
         "ALTER TABLE transform_sources ADD COLUMN filter_note TEXT DEFAULT ''",
         "ALTER TABLE transform_sources ADD COLUMN asset_id INTEGER DEFAULT NULL",
         "ALTER TABLE transform_task_versions ADD COLUMN change_note TEXT DEFAULT ''",
+        "ALTER TABLE connections ADD COLUMN data_path TEXT DEFAULT ''",  # ducklake: Parquet 数据文件目录
+        "ALTER TABLE transform_sources ADD COLUMN allow_missing INTEGER DEFAULT 0",
+        "ALTER TABLE transform_sources ADD COLUMN placeholder_columns TEXT DEFAULT ''",
     ):
         try:
             cur.execute(ddl)

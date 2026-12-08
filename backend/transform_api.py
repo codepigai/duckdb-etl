@@ -39,6 +39,8 @@ class SourceReq(BaseModel):
     filter_note: str = ""              # 过滤条件的业务说明（人工填写，导出 Git 的 sources.yml）
     decode_columns: list[str] = []
     column_descriptions: dict = {}       # 任务级字段说明（资产字典之上的覆盖层）
+    allow_missing: bool = False          # 可选输入：源表不存在时按占位列定义建空表（如增量模型自引用）
+    placeholder_columns: str = ""        # 占位列定义：'year VARCHAR, month VARCHAR'
     description: str = ""
     asset_id: int | None = None          # 数据资产引用（NULL=任务私有输入）
 
@@ -173,6 +175,8 @@ def _dump_config(cfg: dict) -> dict:
                 **{k: s[k] for k in ("alias", "datasource_id", "source_ref", "filter_sql", "filter_note", "description")},
                 "is_query": bool(s["is_query"]),
                 "read_mode": s["read_mode"],
+                "allow_missing": bool(s.get("allow_missing", 0)),
+                "placeholder_columns": s.get("placeholder_columns") or "",
                 "columns": json.loads(s.get("columns") or "[]"),
                 "decode_columns": json.loads(s.get("decode_columns") or "[]"),
                 "asset_id": s.get("asset_id"),
@@ -223,6 +227,8 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
              "asset_id": s.asset_id,
              "decode_columns": json.dumps(s.decode_columns, ensure_ascii=False),
              "column_descriptions": json.dumps(s.column_descriptions or {}, ensure_ascii=False),
+             "allow_missing": 1 if s.allow_missing else 0,
+             "placeholder_columns": s.placeholder_columns or "",
              "description": s.description}
             for s in req.sources
         ],
@@ -250,7 +256,7 @@ def _check_datasources(cfg: dict):
                 raise ValueError(f"引用的连接 ID={cid} 不存在")
             if not row["enabled"]:
                 raise ValueError(f"引用的连接 `{row['name']}` 已禁用")
-            if row["type"] not in ("mysql", "mssql", "postgres"):
+            if row["type"] not in ("mysql", "mssql", "postgres", "ducklake"):
                 raise ValueError(f"连接 `{row['name']}` 类型 {row['type']} 不支持")
     finally:
         db.close()
@@ -315,6 +321,8 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         asset_id=s.get("asset_id"),
         decode_columns=json.loads(s.get("decode_columns") or "[]"),
         column_descriptions=json.loads(s.get("column_descriptions") or "{}"),
+        allow_missing=bool(s.get("allow_missing", 0)),
+        placeholder_columns=s.get("placeholder_columns") or "",
         description=s.get("description") or "") for s in cfg["sources"]]
 
     models = []
@@ -382,12 +390,13 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
             db.execute(
                 "INSERT INTO transform_sources (task_id, alias, datasource_id, source_ref, is_query, "
                 "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description, "
-                "asset_id) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "asset_id, allow_missing, placeholder_columns) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, s["alias"], s["datasource_id"], s["source_ref"], s["is_query"],
                  s["read_mode"], s["columns"], s["filter_sql"], s.get("filter_note") or "",
                  s["decode_columns"],
-                 json.dumps(descs, ensure_ascii=False), s["description"], aid))
+                 json.dumps(descs, ensure_ascii=False), s["description"], aid,
+                 s.get("allow_missing") or 0, s.get("placeholder_columns") or ""))
         for m in cfg["models"]:
             bassets.upsert_model_asset(db, task_id, m)   # 模型产出表自动登记 MODEL 资产
             db.execute(
