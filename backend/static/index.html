@@ -16,6 +16,7 @@
   <script src="/static/vendor/codemirror/show-hint.min.js"></script>
   <script src="/static/vendor/codemirror/sql-formatter.min.js"></script>
   <script src="/static/vendor/force-graph.min.js"></script>
+  <script src="/static/vendor/xlsx.full.min.js"></script>
   <style>
     /* SQL 自动补全下拉（暗色适配 + 分类标识） */
     .CodeMirror-hints {
@@ -116,6 +117,11 @@
           :class="activeMenu === 'transform' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🧩</span> 转换任务 (Transform)
+        </button>
+        <button @click="activeMenu = 'workbench'; openWorkbench()"
+          :class="activeMenu === 'workbench' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition whitespace-nowrap">
+          <span>🧮</span> SQL 工作台 (Workbench)
         </button>
         <button @click="activeMenu = 'assets'; loadAssets()"
           :class="activeMenu === 'assets' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
@@ -1614,6 +1620,261 @@
       </div>
 
       <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
+      <!-- ==================== SQL 工作台（跨库只读查询） ==================== -->
+      <div v-if="activeMenu === 'workbench'" class="flex-1 flex min-h-0">
+        <!-- 左：数据源树（可拖宽 / 可收起） -->
+        <div class="shrink-0 border-r border-slate-200 dark:border-slate-800 flex flex-col min-h-0 bg-slate-50 dark:bg-slate-900/50 overflow-hidden"
+          :style="{ width: (wbTreeCollapsed ? 0 : wbTreeW) + 'px' }">
+          <div class="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between">
+            <h2 class="text-sm font-semibold text-slate-900 dark:text-white">数据源</h2>
+            <button @click="loadWbTree" class="text-xs text-slate-400 hover:text-indigo-500 transition">刷新</button>
+          </div>
+          <div class="flex-1 overflow-y-auto p-2 text-xs">
+            <div v-if="!wbTree.length" class="text-slate-400 p-3">暂无启用连接</div>
+            <template v-for="g in wbTree" :key="'wg' + g.role">
+              <div @click="toggleWbNode(g)"
+                class="flex items-center gap-1.5 px-1.5 py-1.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
+                <span class="text-slate-400 w-3">{{ g.open ? '▾' : '▸' }}</span>
+                <span class="w-2 h-2 rounded-full shrink-0" :class="g.role === 'source' ? 'bg-amber-400' : 'bg-blue-400'"></span>
+                <span class="font-semibold text-slate-700 dark:text-slate-200">{{ g.label }}</span>
+                <span class="ml-auto text-[9px] text-slate-400">{{ g.children.length }}</span>
+              </div>
+              <template v-if="g.open">
+                <div v-if="!g.children.length" class="pl-7 text-slate-400 py-1">（无连接）</div>
+                <template v-for="n in g.children" :key="'wc' + n.conn.id">
+                  <div @click="toggleWbNode(n)"
+                    class="flex items-center gap-1.5 pl-4 pr-1.5 py-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
+                    <span class="text-slate-400 w-3">{{ n.loading ? '…' : (n.open ? '▾' : '▸') }}</span>
+                    <span class="px-1 rounded bg-slate-200 dark:bg-slate-700 text-[9px] uppercase shrink-0">{{ n.conn.type }}</span>
+                    <span class="truncate text-slate-700 dark:text-slate-200">{{ n.conn.name }}</span>
+                  </div>
+                  <template v-if="n.open">
+                <div v-if="!n.children || !n.children.length" class="pl-7 text-slate-400 py-1">（无表）</div>
+                <template v-for="s in (n.children || [])" :key="'ws' + n.conn.id + '-' + s.schema">
+                  <div @click="toggleWbNode(s)"
+                    class="flex items-center gap-1.5 pl-5 pr-1.5 py-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
+                    <span class="text-slate-400 w-3">{{ s.open ? '▾' : '▸' }}</span>
+                    <span class="text-slate-500 dark:text-slate-400 truncate">▤ {{ s.schema }}</span>
+                  </div>
+                  <template v-if="s.open">
+                    <div v-for="t in (s.children || [])" :key="'wt' + n.conn.id + '-' + s.schema + '-' + t.table">
+                      <div @click="toggleWbNode(t)" @dblclick="insertWbTable(t)"
+                        class="flex items-center gap-1.5 pl-9 pr-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
+                        <span class="text-slate-400 w-3">{{ t.loading ? '…' : (t.open ? '▾' : '▸') }}</span>
+                        <span class="truncate font-mono text-slate-700 dark:text-slate-200">{{ t.table }}</span>
+                      </div>
+                      <template v-if="t.open">
+                        <div v-if="t.loading" class="pl-[3.25rem] text-slate-400 py-0.5">加载中…</div>
+                        <div v-for="c in (t.children || [])" :key="'wcol' + t.table + '-' + c.name"
+                          @dblclick="insertWbText(c.name)"
+                          class="pl-[3.25rem] pr-1.5 py-0.5 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer flex items-center gap-1.5">
+                          <span class="text-emerald-500 text-[8px] shrink-0">●</span>
+                          <span class="truncate font-mono text-slate-600 dark:text-slate-300">{{ c.name }}</span>
+                          <span class="ml-auto text-[9px] text-slate-400 shrink-0">{{ c.type }}</span>
+                        </div>
+                      </template>
+                    </div>
+                  </template>
+                </template>
+                  </template>
+                </template>
+              </template>
+            </template>
+          </div>
+          <div class="px-3 py-2 border-t border-slate-200 dark:border-slate-800 text-[10px] text-slate-400 leading-relaxed">
+            双击表名/字段插入 SQL · 元数据懒加载<br>跨库查询用 <b>别名.schema.表</b> 引用
+          </div>
+        </div>
+
+        <!-- 树/查询区分隔条：拖动调宽，双击收起/展开 -->
+        <div class="w-1.5 shrink-0 cursor-col-resize hover:bg-indigo-400/60 active:bg-indigo-500 transition-colors"
+          title="拖动调宽数据源树 · 双击收起/展开"
+          @mousedown="startWbTreeResize($event)" @dblclick="toggleWbTree"></div>
+
+        <!-- 右：查询区 -->
+        <div class="flex-1 flex flex-col min-w-0 min-h-0">
+          <!-- 标签栏 -->
+          <div class="flex items-center gap-1 px-2 py-1.5 border-b border-slate-200 dark:border-slate-800 overflow-x-auto shrink-0">
+            <button @click="toggleWbTree"
+              class="px-2 py-1.5 text-xs text-slate-500 hover:text-indigo-500 transition whitespace-nowrap shrink-0"
+              :title="wbTreeCollapsed ? '展开数据源树' : '收起数据源树'">
+              {{ wbTreeCollapsed ? '☰ 展开数据源' : '◀ 收起数据源' }}
+            </button>
+            <button v-for="(t, i) in wbTabs" :key="t.id" @click="switchWbTab(i)"
+              class="flex items-center gap-1.5 px-3 py-1.5 rounded-t-lg text-xs whitespace-nowrap transition"
+              :class="i === wbActive ? 'bg-white dark:bg-slate-900 text-indigo-600 dark:text-indigo-300 border border-b-0 border-slate-200 dark:border-slate-700 font-medium' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'">
+              <span v-if="t.running" class="w-2 h-2 rounded-full bg-amber-400 animate-pulse shrink-0"></span>
+              {{ t.name }}
+              <span @click.stop="closeWbTab(i)" class="text-slate-400 hover:text-rose-500 leading-none">✕</span>
+            </button>
+            <button @click="newWbTab" class="px-2 py-1.5 text-xs text-slate-500 hover:text-indigo-500 transition whitespace-nowrap">＋ 新建</button>
+            <div class="ml-auto flex items-center gap-1.5 shrink-0">
+              <button @click="toggleWbHistory"
+                class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition">🕑 查询历史</button>
+            </div>
+          </div>
+
+          <!-- 空状态 -->
+          <div v-if="!wbTabs.length" class="flex-1 flex flex-col items-center justify-center gap-3 text-slate-400">
+            <div class="text-4xl">🧮</div>
+            <div class="text-sm">还没有查询标签</div>
+            <button @click="newWbTab" class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm rounded-lg transition">＋ 新建查询</button>
+          </div>
+
+          <template v-for="(t, i) in wbTabs" :key="t.id">
+            <div v-show="i === wbActive" class="flex-1 flex flex-col min-h-0">
+              <!-- 工具栏 -->
+              <div class="flex items-center gap-2 px-3 py-2 border-b border-slate-200 dark:border-slate-800 shrink-0 flex-wrap">
+                <button v-if="!t.running" @click="runWb(t)"
+                  class="px-3 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">▶ 运行 (Ctrl+Enter)</button>
+                <button v-else @click="cancelWb(t)"
+                  class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition">■ 停止</button>
+                <button @click="formatWbSql(t)"
+                  class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">格式化</button>
+                <button @click="exportWbCsv(t)"
+                  class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">导出 CSV</button>
+                <button @click="exportWbExcel(t)"
+                  class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">导出 Excel</button>
+                <div class="flex items-center gap-1.5 text-xs text-slate-500">
+                  <span>最大行数</span>
+                  <select v-model.number="t.maxRows"
+                    class="px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                    <option :value="1000">1,000</option>
+                    <option :value="10000">10,000</option>
+                    <option :value="50000">50,000</option>
+                    <option :value="100000">100,000</option>
+                  </select>
+                </div>
+                <div class="ml-auto flex items-center gap-1.5">
+                  <span v-for="a in t.attached" :key="a.alias"
+                    class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-500"
+                    :title="a.name">{{ a.alias }}</span>
+                  <button @click="openWbPicker(i)"
+                    class="px-2.5 py-1 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">数据源</button>
+                </div>
+              </div>
+
+              <!-- SQL 编辑器（高度可拖拽调节） -->
+              <div class="shrink-0 border-b border-slate-200 dark:border-slate-800" :style="{ height: (t.editorH || 220) + 'px' }">
+                <textarea :data-wb-tab="t.id"></textarea>
+              </div>
+              <div class="h-1.5 shrink-0 cursor-row-resize hover:bg-indigo-400/60 active:bg-indigo-500 transition-colors"
+                title="拖动调节 SQL 框高度"
+                @mousedown="startWbResize($event, t)"></div>
+
+              <!-- 查询结果 -->
+              <div class="flex-1 flex flex-col min-h-0">
+                <div class="flex items-center gap-3 px-3 py-1.5 text-xs border-b border-slate-100 dark:border-slate-800 shrink-0">
+                  <template v-if="t.result">
+                    <span class="font-medium shrink-0"
+                      :class="t.result.status === 'SUCCESS' ? 'text-emerald-600 dark:text-emerald-400' : 'text-rose-600 dark:text-rose-400'">
+                      {{ t.result.status === 'SUCCESS' ? '✓ 成功' : t.result.status === 'TIMEOUT' ? '⏱ 超时' : t.result.status === 'CANCELLED' ? '■ 已取消' : '✕ 失败' }}
+                    </span>
+                    <span class="text-slate-500 shrink-0">{{ fmtRows(t.result.row_count) }} 行 · {{ t.result.duration }}s</span>
+                    <span v-if="t.result.truncated" class="text-amber-600 shrink-0">已达上限截断</span>
+                    <span v-if="t.result.error" class="text-rose-600 truncate">{{ t.result.error }}</span>
+                    <div v-if="t.result.rows.length > 200" class="ml-auto flex items-center gap-1.5 shrink-0">
+                      <button @click="wbPage(t, -1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">‹</button>
+                      <span class="text-slate-500">{{ (t.page || 0) + 1 }} / {{ wbPageCount(t) }}</span>
+                      <button @click="wbPage(t, 1)" class="px-2 py-0.5 border border-slate-200 dark:border-slate-700 rounded">›</button>
+                    </div>
+                  </template>
+                  <span v-else-if="t.running" class="text-amber-600">查询执行中…</span>
+                  <span v-else class="text-slate-400">Ctrl+Enter 运行 · Ctrl+Space 自动补全 · 严格只读</span>
+                </div>
+                <div class="flex-1 overflow-auto">
+                  <table v-if="t.result && t.result.columns.length" class="w-full text-xs font-mono">
+                    <thead class="sticky top-0 bg-slate-50 dark:bg-slate-800 z-10">
+                      <tr>
+                        <th v-for="c in t.result.columns" :key="c.name"
+                          class="px-3 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold">
+                          {{ c.name }} <span class="text-slate-400 font-normal text-[9px]">{{ c.type }}</span>
+                        </th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="(row, ri) in wbPageRows(t)" :key="ri"
+                        class="border-b border-slate-100 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                        <td v-for="(v, ci) in row" :key="ci"
+                          class="px-3 py-1 whitespace-nowrap max-w-[360px] truncate"
+                          :class="v === null ? 'text-slate-400 italic' : 'text-slate-700 dark:text-slate-200'"
+                          :title="v === null ? 'NULL' : String(v)">
+                          {{ v === null ? 'NULL' : v }}
+                        </td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
+
+        <!-- 查询历史抽屉 -->
+        <div v-if="wbHistoryOpen" class="fixed inset-0 z-40">
+          <div class="absolute inset-0 bg-black/30" @click="wbHistoryOpen = false"></div>
+          <div class="absolute right-0 top-0 bottom-0 w-[480px] max-w-[90vw] bg-white dark:bg-slate-900 shadow-2xl flex flex-col">
+            <div class="px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
+              <h3 class="font-semibold text-slate-900 dark:text-white">查询历史</h3>
+              <div class="flex items-center gap-3">
+                <button @click="clearWbHistory" class="text-xs text-slate-400 hover:text-rose-500 transition">清空</button>
+                <button @click="wbHistoryOpen = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+              </div>
+            </div>
+            <div class="flex-1 overflow-y-auto p-3 space-y-2">
+              <div v-if="!wbHistory.length" class="text-xs text-slate-400 text-center py-8">暂无历史记录</div>
+              <div v-for="h in wbHistory" :key="h.id"
+                class="p-2.5 border border-slate-200 dark:border-slate-700 rounded-lg hover:border-indigo-300 dark:hover:border-indigo-700 transition group">
+                <div class="flex items-center gap-2 text-[10px] text-slate-400">
+                  <span class="font-medium" :class="h.status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">{{ h.status }}</span>
+                  <span>{{ h.created_at }}</span>
+                  <span>{{ fmtRows(h.row_count) }} 行 · {{ h.duration }}s</span>
+                  <button @click="delWbHistory(h.id)"
+                    class="ml-auto opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 transition">删除</button>
+                </div>
+                <pre @click="useWbHistory(h)"
+                  class="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-pre-wrap max-h-16 overflow-hidden cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-300">{{ h.sql_text }}</pre>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 数据源挂载弹窗（独立会话） -->
+        <div v-if="wbPickerVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div class="absolute inset-0 bg-black/50" @click="wbPickerVisible = false"></div>
+          <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-lg border border-slate-200 dark:border-slate-800">
+            <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+              <h3 class="font-semibold text-slate-900 dark:text-white">选择数据源（每标签独立会话）</h3>
+              <button @click="wbPickerVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+            </div>
+            <div class="p-6 space-y-2 max-h-[60vh] overflow-y-auto">
+              <div v-if="!connections.filter(c => c.enabled).length" class="text-xs text-slate-400 py-6 text-center">
+                暂无启用连接，请先在源库/目标库管理中添加
+              </div>
+              <label v-for="c in connections.filter(c => c.enabled)" :key="c.id"
+                class="flex items-center gap-3 px-3 py-2 border rounded-lg cursor-pointer transition"
+                :class="wbPickerSel.includes(c.id) ? 'border-indigo-300 dark:border-indigo-700 bg-indigo-50/60 dark:bg-indigo-950/40' : 'border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800'">
+                <input type="checkbox" :value="c.id" v-model="wbPickerSel" class="accent-indigo-600 shrink-0" />
+                <span class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[9px] uppercase shrink-0">{{ c.type }}</span>
+                <span class="text-sm text-slate-800 dark:text-slate-200 truncate flex-1 min-w-0">{{ c.name }}</span>
+                <input v-if="wbPickerSel.includes(c.id)" v-model="wbPickerAlias[c.id]" :placeholder="'db' + c.id"
+                  @click.stop
+                  class="w-28 shrink-0 px-2 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-xs font-mono text-slate-800 dark:text-slate-200" />
+              </label>
+              <div class="text-[10px] text-slate-400 pt-1">别名用于 SQL 里引用：如 <b class="font-mono">db2.dbo.表名</b>（可自定义）</div>
+            </div>
+            <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
+              <button @click="wbPickerVisible = false"
+                class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">取消</button>
+              <button @click="applyWbPicker" :disabled="wbPickerSaving"
+                class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg transition">
+                {{ wbPickerSaving ? '创建会话中...' : '创建会话' }}
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+
       <div v-if="activeMenu === 'sources' || activeMenu === 'targets'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
           <div>
@@ -5694,6 +5955,370 @@
           checkAuth();
         });
 
+        // ==================== SQL 工作台 (Workbench) ====================
+        const wbInited = ref(false);
+        const wbTabs = ref([]);            // [{id,name,sid,attached,sql,result,running,maxRows,page}]
+        const wbActive = ref(0);
+        const wbTree = ref([]);            // 数据源树（连接 → schema → 表 → 字段，懒加载）
+        const wbHistory = ref([]);
+        const wbHistoryOpen = ref(false);
+        const wbPickerVisible = ref(false);
+        const wbPickerFor = ref(-1);       // -1 = 新建标签；>=0 = 调整该标签挂载（重建会话）
+        const wbPickerSel = ref([]);
+        const wbPickerAlias = ref({});     // 连接 id -> 别名
+        const wbPickerSaving = ref(false);
+        const wbCmRegistry = new Map();    // tab.id -> CodeMirror（统一销毁，防泄漏）
+        const wbTreeW = ref(288);          // 数据源树宽度（px，可拖拽调节）
+        const wbTreeCollapsed = ref(false);
+
+        // --- 数据源树 宽度拖拽 / 收起 ---
+        const toggleWbTree = () => {
+          wbTreeCollapsed.value = !wbTreeCollapsed.value;
+          nextTick(() => { for (const [, cm] of wbCmRegistry) cm.refresh(); });
+        };
+        const startWbTreeResize = (ev) => {
+          ev.preventDefault();
+          const startX = ev.clientX;
+          const startW = wbTreeW.value;
+          const onMove = (e) => {
+            wbTreeW.value = Math.min(Math.max(180, startW + (e.clientX - startX)), 560);
+          };
+          const onUp = () => {
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+            for (const [, cm] of wbCmRegistry) cm.refresh();
+          };
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        };
+
+        const openWorkbench = () => {
+          if (!wbInited.value) {
+            wbInited.value = true;
+            loadWbTree();
+            loadWbHistory();
+          }
+          // 不主动弹数据源选择：空状态引导「＋ 新建查询」，点击才弹
+        };
+
+        // --- 数据源树 ---
+        const loadWbTree = async () => {
+          await loadConnections();
+          const toNode = (c) => ({ kind: 'conn', conn: c, open: false, loading: false, children: null });
+          // 源库 / 目标库分组（两个可收起的分组，角色色标与连接管理页一致）
+          wbTree.value = [
+            { kind: 'group', role: 'source', label: '源库 Source', open: true,
+              children: connections.value.filter(c => c.enabled && c.role === 'source').map(toNode) },
+            { kind: 'group', role: 'target', label: '目标库 Target', open: true,
+              children: connections.value.filter(c => c.enabled && c.role === 'target').map(toNode) },
+          ];
+        };
+        const toggleWbNode = async (n) => {
+          n.open = !n.open;
+          if (!n.open || n.children !== null || n.kind === 'column') return;
+          n.loading = true;
+          try {
+            if (n.kind === 'conn') {
+              const res = await fetch(`/api/connections/${n.conn.id}/tables`);
+              const tables = res.ok ? await res.json() : [];
+              const bySchema = {};
+              for (const t of tables) (bySchema[t.schema] = bySchema[t.schema] || []).push(t);
+              n.children = Object.keys(bySchema).sort().map(sch => ({
+                kind: 'schema', conn: n.conn, schema: sch, open: false, loading: false,
+                children: bySchema[sch].map(t => ({
+                  kind: 'table', conn: n.conn, schema: t.schema, table: t.table,
+                  ref: t.src_ref, open: false, loading: false, children: null,
+                })),
+              }));
+            } else if (n.kind === 'table') {
+              const res = await fetch(`/api/connections/${n.conn.id}/columns?table=${encodeURIComponent(n.ref)}&verbose=true`);
+              const cols = res.ok ? await res.json() : [];
+              n.children = cols.map(c => ({ kind: 'column', name: c.name, type: c.type || '' }));
+            }
+          } finally {
+            n.loading = false;
+          }
+        };
+        const wbAliasFor = (connId) => {
+          const t = wbTabs.value[wbActive.value];
+          const a = (t && t.attached || []).find(x => x.conn_id === connId);
+          return a ? a.alias : 'db' + connId;
+        };
+        const insertWbText = (text) => {
+          const t = wbTabs.value[wbActive.value];
+          const cm = t && wbCmRegistry.get(t.id);
+          if (!cm) return;
+          const cur = cm.getCursor();
+          cm.replaceRange(text, cur);
+          cm.focus();
+        };
+        const insertWbTable = (n) => insertWbText(`${wbAliasFor(n.conn.id)}.${n.schema}.${n.table}`);
+
+        // --- 标签 / 会话 ---
+        const newWbTab = () => openWbPicker(-1);
+        const openWbPicker = (idx) => {
+          wbPickerFor.value = idx;
+          const t = idx >= 0 ? wbTabs.value[idx] : null;
+          wbPickerSel.value = t ? t.attached.map(a => a.conn_id) : [];
+          wbPickerAlias.value = {};
+          if (t) for (const a of t.attached) wbPickerAlias.value[a.conn_id] = a.alias;
+          wbPickerVisible.value = true;
+        };
+        const applyWbPicker = async () => {
+          const sel = wbPickerSel.value.slice();
+          if (!sel.length) return alert('请至少选择一个数据源');
+          wbPickerSaving.value = true;
+          try {
+            const aliases = {};
+            for (const id of sel) {
+              const a = (wbPickerAlias.value[id] || '').trim();
+              if (a) aliases[String(id)] = a;
+            }
+            const res = await fetch('/api/workbench/sessions', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_ids: sel, aliases }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail) || ('HTTP ' + res.status);
+              return alert('创建会话失败: ' + msg);
+            }
+            const idx = wbPickerFor.value;
+            if (idx >= 0 && wbTabs.value[idx]) {
+              const t = wbTabs.value[idx];
+              if (t.sid) fetch(`/api/workbench/sessions/${t.sid}`, { method: 'DELETE' });
+              t.sid = d.session_id;
+              t.attached = d.attached;
+            } else {
+              const tab = {
+                id: 'wbt' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+                name: '查询 ' + (wbTabs.value.length + 1),
+                sid: d.session_id, attached: d.attached,
+                sql: '', result: null, running: false, maxRows: 10000, page: 0, editorH: 220,
+              };
+              wbTabs.value.push(tab);
+              wbActive.value = wbTabs.value.length - 1;
+              // 注意：必须用响应式代理（数组元素）驱动编辑器/运行，
+              // 原始对象的赋值不触发视图更新（Ctrl+Enter 无反应的根源）
+              initWbCm(wbTabs.value[wbTabs.value.length - 1]);
+            }
+            wbPickerVisible.value = false;
+          } finally {
+            wbPickerSaving.value = false;
+          }
+        };
+        const closeWbTab = (i) => {
+          const t = wbTabs.value[i];
+          if (!t) return;
+          if (t.running && !confirm('该标签有查询正在执行，确认关闭？')) return;
+          if (t.sid) fetch(`/api/workbench/sessions/${t.sid}`, { method: 'DELETE' });
+          const cm = wbCmRegistry.get(t.id);
+          if (cm) {
+            try { cm.toTextArea(); } catch (e) { /* DOM 已卸载忽略 */ }
+            wbCmRegistry.delete(t.id);
+          }
+          wbTabs.value.splice(i, 1);
+          if (wbActive.value >= wbTabs.value.length) wbActive.value = Math.max(0, wbTabs.value.length - 1);
+        };
+        const switchWbTab = (i) => {
+          wbActive.value = i;
+          const t = wbTabs.value[i];
+          if (t) nextTick(() => {
+            const cm = wbCmRegistry.get(t.id);
+            if (cm) { cm.refresh(); }
+            else initWbCm(t);
+          });
+        };
+
+        // --- 编辑器（CodeMirror + 自动补全） ---
+        const initWbCm = (tab) => {
+          nextTick(() => {
+            const el = document.querySelector(`textarea[data-wb-tab="${tab.id}"]`);
+            if (!el || wbCmRegistry.has(tab.id)) return;
+            const cm = CodeMirror.fromTextArea(el, {
+              mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
+              tabSize: 2, indentWithTabs: false, lineWrapping: true,
+              extraKeys: {
+                'Ctrl-Enter': () => runWb(tab),
+                'Cmd-Enter': () => runWb(tab),
+                'Ctrl-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
+                'Cmd-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
+              },
+            });
+            cm.setSize('100%', '100%');
+            cm.setValue(tab.sql || '');
+            cm.on('change', () => { tab.sql = cm.getValue(); });
+            el.codeMirror = cm;
+            wbCmRegistry.set(tab.id, cm);
+            cm.refresh();
+          });
+        };
+        const wbSqlHint = (cm) => {
+          const cur = cm.getCursor();
+          const token = cm.getTokenAt(cur);
+          if (token.type === 'string' || token.type === 'comment') return;
+          const prefix = token.string.trim().toLowerCase();
+          const from = { line: cur.line, ch: token.start + (token.string.length - token.string.trimStart().length) };
+          const list = [];
+          const add = (text, displayText, cls) => {
+            if (!prefix || text.toLowerCase().startsWith(prefix)) list.push({ text, displayText, className: cls });
+          };
+          // 挂载别名 / 树里已加载的 表(全限定名) / 字段
+          const t = wbTabs.value[wbActive.value];
+          for (const a of (t && t.attached || [])) add(a.alias, `${a.alias}  · ${a.name}`, 'cm-hint-ctx');
+          const walk = (nodes) => {
+            for (const n of nodes || []) {
+              if (n.kind === 'table') add(`${wbAliasFor(n.conn.id)}.${n.schema}.${n.table}`, `${n.schema}.${n.table}  · ${n.conn.name}`, 'cm-hint-ctx');
+              else if (n.kind === 'column') add(n.name, `${n.name}  · ${n.type}`, 'cm-hint-ctx');
+              if (n.children) walk(n.children);
+            }
+          };
+          walk(wbTree.value);
+          TF_SQL_FUNCTIONS.forEach(f => add(f.text, f.displayText, 'cm-hint-fn'));
+          TF_SQL_KEYWORDS.forEach(k => add(k, k, 'cm-hint-kw'));
+          return { list: list.slice(0, 80), from, to: cur };
+        };
+        const formatWbSql = (t) => {
+          const cm = wbCmRegistry.get(t.id);
+          if (!cm) return;
+          try {
+            cm.setValue(sqlFormatter.format(cm.getValue(), { language: 'postgresql', tabWidth: 2, keywordCase: 'upper' }));
+          } catch (e) {
+            alert('格式化失败: ' + e);
+          }
+        };
+        // --- 编辑器高度拖拽调节 ---
+        const startWbResize = (ev, t) => {
+          ev.preventDefault();
+          const startY = ev.clientY;
+          const startH = t.editorH || 220;
+          const maxH = () => Math.max(150, window.innerHeight - 320);
+          const onMove = (e) => {
+            t.editorH = Math.min(Math.max(100, startH + (e.clientY - startY)), maxH());
+          };
+          const onUp = () => {
+            document.removeEventListener('mousemove', onMove);
+            document.removeEventListener('mouseup', onUp);
+            const cm = wbCmRegistry.get(t.id);
+            if (cm) cm.refresh();
+          };
+          document.addEventListener('mousemove', onMove);
+          document.addEventListener('mouseup', onUp);
+        };
+
+        // --- 执行 / 取消 ---
+        const runWb = async (tab) => {
+          tab = tab || wbTabs.value[wbActive.value];
+          if (!tab || tab.running) return;
+          if (!tab.sid) return openWbPicker(wbTabs.value.indexOf(tab));
+          const cm = wbCmRegistry.get(tab.id);
+          const sql = ((cm ? cm.getValue() : tab.sql) || '').trim();
+          if (!sql) return alert('SQL 为空');
+          tab.running = true;
+          tab.result = null;
+          tab.page = 0;
+          try {
+            const res = await fetch(`/api/workbench/sessions/${tab.sid}/query`, {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ sql, max_rows: tab.maxRows }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail) || ('HTTP ' + res.status);
+              if (res.status === 404) {
+                tab.sid = null;
+                alert(msg + '\n请重新配置数据源');
+                openWbPicker(wbTabs.value.indexOf(tab));
+              } else {
+                tab.result = { status: 'FAILED', error: msg, columns: [], rows: [], row_count: 0, duration: 0 };
+              }
+              return;
+            }
+            tab.result = d;
+            loadWbHistory();
+          } catch (e) {
+            tab.result = { status: 'FAILED', error: String(e), columns: [], rows: [], row_count: 0, duration: 0 };
+          } finally {
+            tab.running = false;
+          }
+        };
+        const cancelWb = async (tab) => {
+          if (!tab || !tab.sid) return;
+          await fetch(`/api/workbench/sessions/${tab.sid}/cancel`, { method: 'POST' });
+        };
+
+        // --- 结果分页 / 导出 ---
+        const WB_PAGE_SIZE = 200;
+        const wbPageRows = (t) => {
+          const rows = (t.result && t.result.rows) || [];
+          const start = (t.page || 0) * WB_PAGE_SIZE;
+          return rows.slice(start, start + WB_PAGE_SIZE);
+        };
+        const wbPageCount = (t) => Math.max(1, Math.ceil(((t.result && t.result.rows) || []).length / WB_PAGE_SIZE));
+        const wbPage = (t, delta) => {
+          t.page = Math.min(Math.max(0, (t.page || 0) + delta), wbPageCount(t) - 1);
+        };
+        const wbFileName = (t) => `workbench_${(t.name || 'query').replace(/[^\w\u4e00-\u9fa5-]+/g, '_')}_${new Date().toISOString().slice(0, 19).replace(/[:T]/g, '')}`;
+        const downloadBlob = (content, filename, mime) => {
+          const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
+          const a = document.createElement('a');
+          a.href = URL.createObjectURL(blob);
+          a.download = filename;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+        };
+        const exportWbCsv = (t) => {
+          const r = t.result;
+          if (!r || !r.columns.length) return alert('没有可导出的结果');
+          const esc = (v) => {
+            const s = v === null || v === undefined ? '' : String(v);
+            return /[",\n\r]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s;
+          };
+          const lines = [r.columns.map(c => esc(c.name)).join(',')]
+            .concat(r.rows.map(row => row.map(esc).join(',')));
+          downloadBlob('\ufeff' + lines.join('\r\n'), `${wbFileName(t)}.csv`, 'text/csv;charset=utf-8');
+        };
+        const exportWbExcel = (t) => {
+          const r = t.result;
+          if (!r || !r.columns.length) return alert('没有可导出的结果');
+          const aoa = [r.columns.map(c => c.name)]
+            .concat(r.rows.map(row => row.map(v => (v === null || v === undefined) ? '' : v)));
+          const ws = XLSX.utils.aoa_to_sheet(aoa);
+          const wb = XLSX.utils.book_new();
+          XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+          XLSX.writeFile(wb, `${wbFileName(t)}.xlsx`);
+        };
+
+        // --- 查询历史 ---
+        const loadWbHistory = async () => {
+          try {
+            const res = await fetch('/api/workbench/history?limit=100');
+            if (res.ok) wbHistory.value = await res.json();
+          } catch (e) { /* 忽略 */ }
+        };
+        const toggleWbHistory = () => {
+          wbHistoryOpen.value = !wbHistoryOpen.value;
+          if (wbHistoryOpen.value) loadWbHistory();
+        };
+        const useWbHistory = (h) => {
+          const t = wbTabs.value[wbActive.value];
+          if (!t) return;
+          const cm = wbCmRegistry.get(t.id);
+          if (cm) { cm.setValue(h.sql_text); cm.focus(); } else t.sql = h.sql_text;
+          wbHistoryOpen.value = false;
+        };
+        const delWbHistory = async (id) => {
+          await fetch(`/api/workbench/history/${id}`, { method: 'DELETE' });
+          loadWbHistory();
+        };
+        const clearWbHistory = async () => {
+          if (!confirm('清空全部查询历史？')) return;
+          await fetch('/api/workbench/history', { method: 'DELETE' });
+          loadWbHistory();
+        };
+
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
           authChecked, authed, authInitialized, authUser, authBusy, authError, authForm,
@@ -5753,7 +6378,15 @@
           tfHistoryTab, tfVersions, loadTfVersions, toggleTfVersionDetail, restoreTfVersion,
           sysSection, setSysSection,
           gitSyncTask, gitForm, gitSaving, gitMsg, loadGitConfig, saveGitConfig,
-          tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey
+          tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
+          wbInited, wbTabs, wbActive, wbTree, wbHistory, wbHistoryOpen,
+          wbTreeW, wbTreeCollapsed, toggleWbTree, startWbTreeResize,
+          wbPickerVisible, wbPickerFor, wbPickerSel, wbPickerAlias, wbPickerSaving,
+          openWorkbench, loadWbTree, toggleWbNode, wbAliasFor, insertWbText, insertWbTable,
+          newWbTab, openWbPicker, applyWbPicker, closeWbTab, switchWbTab,
+          formatWbSql, runWb, cancelWb, startWbResize,
+          wbPageRows, wbPageCount, wbPage, exportWbCsv, exportWbExcel,
+          loadWbHistory, toggleWbHistory, useWbHistory, delWbHistory, clearWbHistory
         };
       }
     }).mount('#app');

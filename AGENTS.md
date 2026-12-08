@@ -27,6 +27,7 @@
 | `backend/transform_engine.py` | **转换引擎**（DuckDB SQL Transform：输入注册/步骤执行/结果校验/事务发布/深度校验） |
 | `backend/transform_api.py` | 转换任务 REST API（`/api/transform/*`，APIRouter） |
 | `backend/transform_git.py` | 转换任务 SQL 资产 Git 导出（dulwich，对接内网 Gitea） |
+| `backend/workbench.py` | **SQL 工作台**（跨库只读查询：会话管理 / 查询执行 / 查询历史） |
 | `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
 | `backend/mssql_ddl.py` | SQL Server DDL/DML 直连（pymssql） |
 | `backend/static/index.html` | Web 控制台（任务管理 / 源库·目标库管理 / 转换任务 / 弹窗表单） |
@@ -119,6 +120,9 @@
 - **阶段耗时明细**：`perf_timings`（run_id+kind 定位批次、phase EXTRACT/COMPUTE/WRITE、step 细分、
   db_type、conn_id、object_name、rows_count、duration、detail）——抽取/计算/写入三阶段事件流，
   性能统计看板聚合用；删除运行历史时按 run_id/task_id 级联清理
+- **SQL 工作台**：`workbench_history`（created_at、conn_ids JSON、sql_text、status、
+  row_count、duration、error_msg）——查询执行历史；查询**会话本身是内存态**（空闲 30 分钟
+  回收、进程重启失效），每个标签一个独立 DuckDB 会话
 
 ## 7. API 一览
 
@@ -162,6 +166,14 @@ GIT_USERNAME/GIT_BRANCH 写 .env，令牌留空保持）、POST `/tasks/{id}/git
 失败不覆盖已保存配置）；认证支持**两种**：https+令牌（GIT_TOKEN）或 **SSH 密钥**（仓库地址 ssh:// 或 git@ 时
 自动启用，私钥在 `data/git-ssh/id_ed25519`，公钥经 GET `/git/config` 的 ssh_public_key 展示于系统管理页，
 需注册到 Gitea「设置 → SSH 密钥」；容器需 openssh-client，Dockerfile 已含）
+**SQL 工作台（`/api/workbench/*`，严格只读跨库查询）**：POST `/sessions`（创建查询会话：
+conn_ids 挂载数据源 + 可自定义别名（缺省 `db{id}`），每会话独立 DuckDB 连接）、
+GET `/sessions`、DELETE `/sessions/{sid}`、POST `/sessions/{sid}/query`（多语句逐条执行
+末句出结果集，max_rows≤10 万、超时可调默认 300s）、POST `/sessions/{sid}/cancel`（中断）、
+GET/DELETE `/history`（查询历史，支持 q 搜索）；只读白名单 SELECT/WITH/SHOW/DESCRIBE/
+SUMMARIZE/EXPLAIN + 危险函数黑名单（禁 mssql_scan/read_parquet 等绕过挂载的通道），
+工作台页：左数据源树（懒加载，双击插入 `别名.schema.表`）+ 多标签独立会话 + CodeMirror
+补全 + 结果表格（分页 200/页）+ CSV/Excel 导出（前端 SheetJS，vendor 本地化）+ 历史抽屉
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
@@ -222,6 +234,13 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   （占位列定义 `year VARCHAR, month VARCHAR`）——源表不存在时按占位列定义建空表注册，
   支撑增量模型自引用输出表（dbt {{this}}）首跑场景；界面输入卡片有开关（「可选输入」）。
   已落地实例：转换任务 #10「乘用车市场份额·月度」（dbt 迁移，hist 自引用 + UPSERT 写 DuckLake）
+- **SQL 工作台（2026-12 新增）**：侧栏「SQL 工作台」页——左侧数据源树（连接→schema→表→字段
+  懒加载，双击插入 `别名.schema.表`），右侧**多标签查询窗口（每标签独立 DuckDB 会话**，
+  手动勾选挂载数据源、别名可自定义），**跨库 SQL 自由 JOIN**（mysql/mssql/postgres/ducklake），
+  CodeMirror 编辑器 Ctrl+Space 补全（关键字/函数/别名/表/字段）、Ctrl+Enter 运行、
+  **严格只读**（语句白名单+危险函数黑名单）、结果表格（列头带类型、200/页分页、行数耗时）、
+  **导出 CSV/Excel**（前端 SheetJS）、**查询历史**（SQLite 持久化，回填/删除/清空）；
+  会话空闲 30 分钟自动回收。实测：ducklake×mssql 跨库 JOIN、只读拦截、Excel 导出文件落地
 - **转换任务（DuckDB SQL Transform，2026-12 新增）**：**多模型建模（dbt models 式）**——一个任务多个模型按序执行，
   每模型写一张表，下游模型 SQL 可 `FROM 上游模型ID` 引用其结果（内存复用，不重复读库）；
   多源输入注册（每源一 ATTACH 别名 cdb{id}，表/查询两种模式，scan 远程视图 / materialize 本地物化，

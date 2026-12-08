@@ -247,6 +247,18 @@ def init_db():
         detail TEXT DEFAULT '',
         created_at TEXT DEFAULT ''
     );
+
+    -- 19. SQL 工作台查询历史
+    CREATE TABLE IF NOT EXISTS workbench_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        created_at TEXT NOT NULL,
+        conn_ids TEXT DEFAULT '[]',   -- 会话挂载的连接 ID（JSON）
+        sql_text TEXT NOT NULL,
+        status TEXT NOT NULL,         -- 'SUCCESS' | 'FAILED' | 'TIMEOUT' | 'CANCELLED'
+        row_count INTEGER DEFAULT 0,
+        duration REAL DEFAULT 0,
+        error_msg TEXT DEFAULT ''
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",

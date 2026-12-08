@@ -45,6 +45,8 @@ app.mount("/static", StaticFiles(directory="backend/static"), name="static")
 # DuckDB SQL Transform 模块（转换任务 API）
 from backend.transform_api import router as transform_router  # noqa: E402
 app.include_router(transform_router)
+from backend.workbench import router as workbench_router  # noqa: E402
+app.include_router(workbench_router)
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
