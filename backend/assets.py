@@ -200,8 +200,9 @@ def _model_refs(sql_text: str, names: set) -> list:
 
 def lineage(db) -> dict:
     """数据血缘（表去重展示）：
-    inputs  全部输入表（每张表只出现一次）：使用者 + 是否资产(📚) + 是否模型产出
-    outputs 全部模型产出表：产出方 + 模型间依赖（仅模型级，不展开输入）+ 被谁消费"""
+    inputs  全部输入表（每张表只出现一次）：使用者（含输入说明）+ 是否资产(📚) + 是否模型产出
+    outputs 全部模型产出表：产出方 + 模型间依赖（仅模型级，不展开输入）+ 被谁消费
+    assets  资产清单（id/name/type/description 业务说明，悬停提示用）"""
     assets = {a["id"]: dict(a) for a in db.execute("SELECT * FROM data_assets")}
     tasks_meta = {t["id"]: t["name"] for t in db.execute("SELECT id, name FROM transform_tasks")}
 
@@ -215,6 +216,7 @@ def lineage(db) -> dict:
         refs_all = _model_refs(m["sql_text"], model_keys)
         item = {"task_id": m["task_id"], "task_name": tasks_meta.get(m["task_id"], ""),
                 "model_key": m["model_key"], "name": m["name"] or "",
+                "description": m.get("description") or "",
                 "datasource_id": m["datasource_id"], "schema_name": m["schema_name"] or "",
                 "table_name": m["table_name"], "model_refs": refs_all,
                 "asset_id": next((aid for aid, a in assets.items()
@@ -244,6 +246,7 @@ def lineage(db) -> dict:
         row["consumers"].append({"task_id": s["task_id"],
                                  "task_name": tasks_meta.get(s["task_id"], ""),
                                  "alias": s["alias"], "cols": len(cols),
+                                 "description": s.get("description") or "",
                                  "filter_sql": s.get("filter_sql") or ""})
         # 挂接产出关系（跨任务消费链）
         prod = out_index.get((s["datasource_id"], (tname or "").lower()))
@@ -255,7 +258,9 @@ def lineage(db) -> dict:
                                           "task_name": tasks_meta.get(s["task_id"], ""),
                                           "alias": s["alias"]})
 
-    return {"inputs": list(inputs.values()), "outputs": outputs}
+    return {"inputs": list(inputs.values()), "outputs": outputs,
+            "assets": [{"id": aid, "name": a["name"], "asset_type": a["asset_type"],
+                        "description": a.get("description") or ""} for aid, a in assets.items()]}
 
 
 # ---------------------------------------------------------------------------

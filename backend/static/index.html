@@ -4726,7 +4726,7 @@
             for (const c of inp.consumers) {
               add({ id: 'k:' + c.task_id, kind: 'task', label: c.task_name, asset: false, taskId: c.task_id, meta: {} });
               links.push({ sid: id, tid: 'k:' + c.task_id,
-                label: `${inp.table} → ${c.task_name}\n别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? `\n过滤: ${c.filter_sql}` : '') });
+                label: `${inp.table} → ${c.task_name}\n别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? `\n过滤: ${c.filter_sql}` : '') + ((c.description || '').trim() ? `\n说明: ${c.description}` : '') });
             }
           }
           for (const o of d.outputs) {
@@ -4776,10 +4776,33 @@
           ? (kind === 'task' ? '#6366f1' : kind === 'output' ? '#a78bfa' : '#64748b')
           : (kind === 'task' ? '#4f46e5' : kind === 'output' ? '#8b5cf6' : '#64748b');
         const graphLinkAlpha = (l) => !graphFocus.value ? 1 : (graphFocus.value.edges.has(l.key) ? 1 : 0.06);
+        const lineageAssetDesc = (id) => (((lineageData.value || {}).assets || []).find(x => x.id === id) || {}).description || '';
         const graphTipText = (n) => {
           const t = n.meta || {};
-          if (n.kind === 'input') return `<b>${n.label}</b>${n.asset ? '（📚 共享资产）' : ''}<br/>使用者：${(t.consumers || []).map(c => `${c.task_name}（${c.alias}·${c.cols} 列）`).join('、') || '—'}`;
-          if (n.kind === 'output') return `<b>${n.label}</b><br/>产出：${t.task_name || ''} · 模型 ${t.model_key || ''}${t.name ? `（${t.name}）` : ''}${(t.model_refs || []).length ? `<br/>模型依赖：${t.model_refs.join(', ')}` : ''}${(t.consumers || []).length ? `<br/>下游消费：${t.consumers.map(c => c.task_name).join('、')}` : ''}`;
+          if (n.kind === 'input') {
+            // 资产节点 → 数据资产「业务说明」；普通节点 → 输入说明（与资产一致的简洁展示：去重、不带任务名）
+            const assetDesc = (n.asset ? lineageAssetDesc(t.asset_id) : '').trim();
+            const cons = (t.consumers || []);
+            let h = `<b>${n.label}</b>${n.asset ? '（📚 共享资产）' : ''}`;
+            if (assetDesc) {
+              h += `<br/>业务说明：${assetDesc}`;
+            } else {
+              const descs = [...new Set(cons.map(c => (c.description || '').trim()).filter(Boolean))];
+              if (descs.length) h += `<br/>输入说明：${descs.join('；')}`;
+            }
+            h += `<br/>使用者：${cons.map(c => `${c.task_name}（${c.alias}·${c.cols} 列）`).join('、') || '—'}`;
+            return h;
+          }
+          if (n.kind === 'output') {
+            const assetDesc = n.asset ? lineageAssetDesc(t.asset_id) : '';
+            let h = `<b>${n.label}</b>${n.asset ? '（📚 模型产出资产）' : ''}`;
+            if ((assetDesc || '').trim()) h += `<br/>业务说明：${assetDesc}`;
+            h += `<br/>产出：${t.task_name || ''} · 模型 ${t.model_key || ''}${t.name ? `（${t.name}）` : ''}`;
+            if (!(assetDesc || '').trim() && (t.description || '').trim()) h += `<br/>模型说明：${t.description}`;
+            if ((t.model_refs || []).length) h += `<br/>模型依赖：${t.model_refs.join(', ')}`;
+            if ((t.consumers || []).length) h += `<br/>下游消费：${t.consumers.map(c => c.task_name).join('、')}`;
+            return h;
+          }
           return `<b>转换任务：${n.label}</b>`;
         };
         const drawFgNode = (node, ctx) => {
@@ -4828,7 +4851,6 @@
               fg = ForceGraph()(el)
                 .backgroundColor(graphBg())
                 .nodeId('id')
-                .nodeLabel(n => graphTipText(n))
                 .nodeCanvasObject(drawFgNode)
                 .nodePointerAreaPaint((n, color, ctx) => {
                   const w = n.__w || 120, h = n.__h || 28;
@@ -4876,6 +4898,42 @@
                     graphFocus.value = null;
                   }
                   fg.graphData(graphFiltered());
+                });
+              }
+              // 悬停提示自实现（节点信息：资产业务说明 / 输入说明）：
+              // 内置 nodeLabel tooltip 依赖内部悬停检测不稳定，改用几何拾取 + 自绘浮层，
+              // 与点击选中同一命中机制
+              if (!el.__fgHoverPatched) {
+                el.__fgHoverPatched = true;
+                el.addEventListener('pointermove', (e) => {
+                  if (!fg) return;
+                  const n = pickNodeAt(e.clientX, e.clientY);
+                  let tip = document.getElementById('fg-tip');
+                  if (!n) {
+                    if (tip) tip.style.display = 'none';
+                    return;
+                  }
+                  if (!tip) {
+                    tip = document.createElement('div');
+                    tip.id = 'fg-tip';
+                    tip.style.cssText = 'position:fixed;z-index:70;max-width:360px;background:#1e293b;color:#e2e8f0;'
+                      + 'font-size:11px;line-height:1.7;padding:8px 10px;border-radius:8px;pointer-events:none;'
+                      + 'box-shadow:0 4px 16px rgba(0,0,0,.25);word-break:break-all';
+                    document.body.appendChild(tip);
+                  }
+                  tip.innerHTML = graphTipText(n);
+                  tip.style.display = 'block';
+                  const pad = 14;
+                  let x = e.clientX + pad, y = e.clientY + pad;
+                  const tw = tip.offsetWidth, th = tip.offsetHeight;
+                  if (x + tw + 12 > window.innerWidth) x = Math.max(4, e.clientX - tw - pad);
+                  if (y + th + 12 > window.innerHeight) y = Math.max(4, e.clientY - th - pad);
+                  tip.style.left = x + 'px';
+                  tip.style.top = y + 'px';
+                });
+                el.addEventListener('pointerleave', () => {
+                  const tip = document.getElementById('fg-tip');
+                  if (tip) tip.style.display = 'none';
                 });
               }
             }
