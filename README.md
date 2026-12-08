@@ -68,6 +68,10 @@
 
 ![转换任务编辑器](docs/screenshots/transform-editor.png)
 
+**SQL 工作台**——数据源树、多标签跨库查询、结果展示与导出
+
+![SQL 工作台](docs/screenshots/workbench.png)
+
 **数据资产与血缘图谱**——共享表配置、字段字典统一管理，图谱聚焦上下游链路
 
 ![血缘图谱](docs/screenshots/lineage-graph.png)
