@@ -185,13 +185,23 @@
             <h1 class="text-2xl font-bold text-slate-900 dark:text-white">运行看板</h1>
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">系统实际运行总览：{{ dashboard ? dashboard.date : '' }} 当日运行统计与配置资产概览</p>
           </div>
-          <button @click="loadDashboard"
-            class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
-            ↻ 刷新
-          </button>
+          <div class="flex items-center gap-2">
+            <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
+              <button @click="dashTab = 'overview'"
+                :class="dashTab === 'overview' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                class="px-3.5 py-2 whitespace-nowrap transition">📊 运行总览</button>
+              <button @click="dashTab = 'perf'; loadPerformance(perfRange)"
+                :class="dashTab === 'perf' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                class="px-3.5 py-2 whitespace-nowrap transition">⏱ 性能统计</button>
+            </div>
+            <button @click="dashTab === 'overview' ? loadDashboard() : loadPerformance(perfRange)"
+              class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
+              ↻ 刷新
+            </button>
+          </div>
         </div>
 
-        <template v-if="dashboard">
+        <template v-if="dashboard && dashTab === 'overview'">
           <!-- A. 今日运行 KPI -->
           <div class="grid grid-cols-2 lg:grid-cols-4 gap-4">
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -491,7 +501,164 @@
             </div>
           </div>
         </template>
-        <div v-else class="py-20 text-center text-slate-400 text-sm">加载中...</div>
+        <div v-else-if="dashTab === 'overview'" class="py-20 text-center text-slate-400 text-sm">加载中...</div>
+
+        <!-- ===== 性能统计：抽取 / 计算 / 写入 三阶段耗时 ===== -->
+        <div v-if="dashTab === 'perf'">
+          <div v-if="!perfData" class="py-20 text-center text-slate-400 text-sm">加载中...</div>
+          <template v-else>
+            <!-- 范围切换 -->
+            <div class="flex items-center gap-2 mb-4">
+              <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
+                <button v-for="r in [['day', '当日'], ['7d', '近 7 天'], ['30d', '近 30 天']]" :key="r[0]"
+                  @click="perfRange = r[0]; loadPerformance(r[0])"
+                  :class="perfRange === r[0] ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                  class="px-3 py-1.5 whitespace-nowrap transition">{{ r[1] }}</button>
+              </div>
+              <span class="text-xs text-slate-400">统计自 {{ perfData.range.first_at || '—' }} 起（阶段耗时自功能上线起采集）</span>
+            </div>
+
+            <!-- 三阶段 KPI -->
+            <div class="grid grid-cols-1 lg:grid-cols-3 gap-4">
+              <div v-for="p in [['extract', '📥 抽取（源库 → DuckDB）', 'bg-indigo-500'],
+                                ['compute', '⚙️ 计算（DuckDB SQL）', 'bg-violet-500'],
+                                ['write', '📤 写入（DuckDB → 目标库）', 'bg-emerald-500']]" :key="p[0]"
+                class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+                <div class="text-xs text-slate-400">{{ p[1] }}</div>
+                <div class="mt-1 text-2xl font-bold text-slate-900 dark:text-white">{{ fmtDurMs(perfData.phases[p[0]].duration) }}</div>
+                <div class="mt-1 text-xs text-slate-500 dark:text-slate-400">
+                  {{ fmtRows(perfData.phases[p[0]].rows) }} 行 · {{ perfData.phases[p[0]].events }} 次
+                  <template v-if="perfData.phases[p[0]].duration > 0">
+                    · 平均 <span class="font-semibold text-slate-700 dark:text-slate-200">{{ fmtSpeed(perfData.phases[p[0]].rows, perfData.phases[p[0]].duration) }}</span> 行/秒
+                  </template>
+                </div>
+                <div class="mt-2.5 h-1.5 rounded-full bg-slate-100 dark:bg-slate-800 overflow-hidden">
+                  <div class="h-full rounded-full" :class="p[2]" :style="{ width: perfData.phases[p[0]].share + '%' }"></div>
+                </div>
+                <div class="mt-1 text-[10px] text-slate-400">占三阶段总耗时 {{ perfData.phases[p[0]].share }}%</div>
+                <div v-if="perfData.phases[p[0]].top" class="mt-2 pt-2 border-t border-slate-50 dark:border-slate-800 flex items-center gap-1.5 text-[11px]"
+                  :title="'该阶段耗时最长的任务：' + perfData.phases[p[0]].top.task_name">
+                  <span class="text-slate-400 shrink-0">⏱ 耗时最长</span>
+                  <span class="font-medium text-slate-700 dark:text-slate-200 truncate">{{ perfData.phases[p[0]].top.task_name }}</span>
+                  <span class="text-slate-400 shrink-0 ml-auto whitespace-nowrap">{{ fmtDurMs(perfData.phases[p[0]].top.duration) }} · {{ fmtRows(perfData.phases[p[0]].top.rows) }} 行</span>
+                </div>
+              </div>
+            </div>
+
+            <!-- 抽取 / 写入性能（按库类型，展开看连接明细） -->
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-4 mt-4">
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+                <div class="px-5 py-3 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100">📥 抽取性能（按源库类型，点击展开连接明细）</div>
+                <table class="w-full text-xs">
+                  <thead><tr class="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                    <th class="px-4 py-2 font-medium">类型</th><th class="px-2 py-2 font-medium text-right">批次</th>
+                    <th class="px-2 py-2 font-medium text-right">行数</th><th class="px-2 py-2 font-medium text-right">耗时</th>
+                    <th class="px-4 py-2 font-medium text-right">行/秒</th></tr></thead>
+                  <tbody>
+                    <template v-for="t in perfData.extract_by_type" :key="t.db_type">
+                      <tr class="border-b border-slate-50 dark:border-slate-800/60 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        @click="togglePerfRow('x-' + t.db_type)">
+                        <td class="px-4 py-2 font-medium text-slate-700 dark:text-slate-200">{{ t.db_type }} <span class="text-slate-400">{{ perfExpanded['x-' + t.db_type] ? '▾' : '▸' }}</span></td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ t.batches }}</td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ fmtRows(t.rows) }}</td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ fmtDurMs(t.duration) }}</td>
+                        <td class="px-4 py-2 text-right font-semibold text-slate-800 dark:text-slate-100">{{ fmtRows(t.rows_per_sec) }}</td>
+                      </tr>
+                      <tr v-for="c in (perfExpanded['x-' + t.db_type] ? t.conns : [])" :key="'c' + c.conn_id">
+                        <td class="px-4 py-1.5 pl-8 text-slate-500">↳ {{ c.conn_name }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ c.batches }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ fmtRows(c.rows) }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ fmtDurMs(c.duration) }}</td>
+                        <td class="px-4 py-1.5 text-right text-slate-500">{{ fmtRows(c.rows_per_sec) }}</td>
+                      </tr>
+                    </template>
+                    <tr v-if="!perfData.extract_by_type.length"><td colspan="5" class="px-4 py-6 text-center text-slate-400">暂无抽取记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden">
+                <div class="px-5 py-3 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100">📤 写入性能（按目标库类型，点击展开连接明细）</div>
+                <table class="w-full text-xs">
+                  <thead><tr class="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                    <th class="px-4 py-2 font-medium">类型</th><th class="px-2 py-2 font-medium text-right">批次</th>
+                    <th class="px-2 py-2 font-medium text-right">行数</th><th class="px-2 py-2 font-medium text-right">耗时</th>
+                    <th class="px-2 py-2 font-medium text-right">行/秒</th><th class="px-4 py-2 font-medium text-right">索引构建</th></tr></thead>
+                  <tbody>
+                    <template v-for="t in perfData.write_by_type" :key="t.db_type">
+                      <tr class="border-b border-slate-50 dark:border-slate-800/60 cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40"
+                        @click="togglePerfRow('w-' + t.db_type)">
+                        <td class="px-4 py-2 font-medium text-slate-700 dark:text-slate-200">{{ t.db_type }} <span class="text-slate-400">{{ perfExpanded['w-' + t.db_type] ? '▾' : '▸' }}</span></td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ t.batches }}</td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ fmtRows(t.rows) }}</td>
+                        <td class="px-2 py-2 text-right text-slate-500">{{ fmtDurMs(t.duration) }}</td>
+                        <td class="px-2 py-2 text-right font-semibold text-slate-800 dark:text-slate-100">{{ fmtRows(t.rows_per_sec) }}</td>
+                        <td class="px-4 py-2 text-right text-amber-600 dark:text-amber-300">{{ t.index_duration ? fmtDurMs(t.index_duration) : '—' }}</td>
+                      </tr>
+                      <tr v-for="c in (perfExpanded['w-' + t.db_type] ? t.conns : [])" :key="'wc' + c.conn_id">
+                        <td class="px-4 py-1.5 pl-8 text-slate-500">↳ {{ c.conn_name }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ c.batches }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ fmtRows(c.rows) }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-400">{{ fmtDurMs(c.duration) }}</td>
+                        <td class="px-2 py-1.5 text-right text-slate-500">{{ fmtRows(c.rows_per_sec) }}</td>
+                        <td></td>
+                      </tr>
+                    </template>
+                    <tr v-if="!perfData.write_by_type.length"><td colspan="6" class="px-4 py-6 text-center text-slate-400">暂无写入记录</td></tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- SQL 计算耗时 TOP -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden mt-4">
+              <div class="px-5 py-3 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100">⚙️ SQL 计算耗时 TOP 10（转换任务逐语句）</div>
+              <table class="w-full text-xs">
+                <thead><tr class="text-left text-slate-400 border-b border-slate-100 dark:border-slate-800">
+                  <th class="px-4 py-2 font-medium">时间</th><th class="px-2 py-2 font-medium">任务</th>
+                  <th class="px-2 py-2 font-medium">模型</th><th class="px-2 py-2 font-medium text-right">行数</th>
+                  <th class="px-2 py-2 font-medium text-right">耗时</th><th class="px-4 py-2 font-medium">语句</th></tr></thead>
+                <tbody>
+                  <tr v-for="(e, i) in perfData.compute_top" :key="i" class="border-b border-slate-50 dark:border-slate-800/60 last:border-0">
+                    <td class="px-4 py-2 text-slate-400 whitespace-nowrap">{{ e.created_at }}</td>
+                    <td class="px-2 py-2 text-slate-700 dark:text-slate-200">{{ e.task_name }}</td>
+                    <td class="px-2 py-2 font-mono text-slate-500">{{ e.object_name }}</td>
+                    <td class="px-2 py-2 text-right text-slate-500">{{ fmtRows(e.rows_count) }}</td>
+                    <td class="px-2 py-2 text-right font-semibold text-slate-800 dark:text-slate-100">{{ fmtDurMs(e.duration) }}</td>
+                    <td class="px-4 py-2 font-mono text-slate-400 truncate max-w-[360px]" :title="e.detail">{{ e.detail || '—' }}</td>
+                  </tr>
+                  <tr v-if="!perfData.compute_top.length"><td colspan="6" class="px-4 py-6 text-center text-slate-400">暂无计算记录</td></tr>
+                </tbody>
+              </table>
+            </div>
+
+            <!-- 阶段耗时趋势 -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm mt-4">
+              <div class="px-5 pt-4">
+                <div class="flex items-center gap-2">
+                  <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📈 阶段耗时趋势（近 30 天）</h2>
+                  <span class="text-xs text-slate-400">堆叠：抽取 / 计算 / 写入，悬停看当日行数</span>
+                </div>
+              </div>
+              <div class="p-5">
+                <div v-if="!perfData.trend_daily.length" class="py-8 text-center text-slate-400 text-sm">暂无数据</div>
+                <div v-else class="h-40 flex items-end gap-[3px]">
+                  <div v-for="d in perfData.trend_daily" :key="d.key" class="flex-1 h-full flex flex-col justify-end group relative"
+                    :title="d.key + '　' + fmtDurMs((d.extract || 0) + (d.compute || 0) + (d.write || 0)) + ' · ' + fmtRows(d.rows || 0) + ' 行'">
+                    <div class="w-full rounded-t" :style="{ height: perfBarH(d, 'write'), background: '#10b981' }"></div>
+                    <div class="w-full" :style="{ height: perfBarH(d, 'compute'), background: '#8b5cf6' }"></div>
+                    <div class="w-full rounded-b" :style="{ height: perfBarH(d, 'extract'), background: '#6366f1' }"></div>
+                  </div>
+                </div>
+                <div class="mt-2 flex items-center gap-4 text-[10px] text-slate-400">
+                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#6366f1"></span>抽取</span>
+                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#8b5cf6"></span>计算</span>
+                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#10b981"></span>写入</span>
+                </div>
+              </div>
+            </div>
+          </template>
+        </div>
       </div>
 
       <!-- ==================== 视图 1：任务列表 ==================== -->
@@ -3200,6 +3367,25 @@
             if (res.ok) dashboard.value = await res.json();
           } catch (e) { /* 加载失败保持原状 */ }
         };
+
+        // --- 性能统计（抽取/计算/写入 三阶段耗时与行速） ---
+        const dashTab = ref('overview');
+        const perfData = ref(null);
+        const perfRange = ref('30d');
+        const perfExpanded = ref({});
+        const loadPerformance = async (r) => {
+          try {
+            const res = await fetch(`/api/dashboard/performance?range=${r || perfRange.value}`);
+            if (res.ok) perfData.value = await res.json();
+          } catch (e) { /* 加载失败保持原状 */ }
+        };
+        const togglePerfRow = (k) => { perfExpanded.value[k] = !perfExpanded.value[k]; };
+        const fmtSpeed = (rows, dur) => (dur > 0 ? fmtRows(Math.round(rows / dur)) : '—');
+        const perfBarH = (d, phase) => {
+          const days = (perfData.value && perfData.value.trend_daily) || [];
+          const max = Math.max(...days.map(x => (x.extract || 0) + (x.compute || 0) + (x.write || 0)), 1);
+          return (((d[phase] || 0) / max) * 100).toFixed(1) + '%';
+        };
         const fmtRows = (n) => {
           n = Number(n) || 0;
           if (n >= 100000000) return (n / 100000000).toFixed(1).replace(/\.0$/, '') + ' 亿';
@@ -3212,6 +3398,13 @@
           const m = Math.floor(s / 60), r = s % 60;
           if (m < 60) return m + ' 分' + (r ? ' ' + r + ' 秒' : '');
           return Math.floor(m / 60) + ' 时 ' + (m % 60) + ' 分';
+        };
+        // 精确时长（性能统计用）：统一以秒显示（含小数），不换算分钟/毫秒
+        const fmtDurMs = (s) => {
+          s = Number(s) || 0;
+          if (s < 1) return (Math.round(s * 100) / 100) + ' 秒';
+          if (s < 10) return (Math.round(s * 10) / 10) + ' 秒';
+          return Math.round(s) + ' 秒';
         };
         const barPct = (which) => {
           const t = dashboard.value && dashboard.value.today;
@@ -5428,6 +5621,7 @@
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
           engineInfo, loadEngineInfo,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
+          dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,
           trendBar, trendPeak, dailyAxis,
           backupSources, backupTargets, backupTasks, backupTransform, backupSecrets,
           restoreFile, restoreSummary, restoreResult, restoring,

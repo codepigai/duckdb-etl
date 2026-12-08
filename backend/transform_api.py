@@ -475,6 +475,7 @@ def delete_transform_task(task_id: int):
     try:
         db.execute("DELETE FROM transform_step_runs WHERE run_id IN (SELECT id FROM transform_runs WHERE task_id = ?)",
                    (task_id,))
+        db.execute("DELETE FROM perf_timings WHERE task_id = ? AND kind = 'TRANSFORM'", (task_id,))
         db.execute("DELETE FROM transform_runs WHERE task_id = ?", (task_id,))
         db.execute("DELETE FROM transform_sources WHERE task_id = ?", (task_id,))
         db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
@@ -736,6 +737,7 @@ def delete_transform_run(run_id: int):
     db = get_db()
     try:
         db.execute("DELETE FROM transform_step_runs WHERE run_id = ?", (run_id,))
+        db.execute("DELETE FROM perf_timings WHERE run_id = ? AND kind = 'TRANSFORM'", (run_id,))
         db.execute("DELETE FROM transform_runs WHERE id = ?", (run_id,))
         db.commit()
     finally:
@@ -752,6 +754,7 @@ def clear_transform_runs(task_id: int):
         n = db.execute("SELECT COUNT(*) FROM transform_runs WHERE task_id = ?", (task_id,)).fetchone()[0]
         db.execute("DELETE FROM transform_step_runs WHERE run_id IN "
                    "(SELECT id FROM transform_runs WHERE task_id = ?)", (task_id,))
+        db.execute("DELETE FROM perf_timings WHERE task_id = ? AND kind = 'TRANSFORM'", (task_id,))
         db.execute("DELETE FROM transform_runs WHERE task_id = ?", (task_id,))
         db.commit()
     finally:

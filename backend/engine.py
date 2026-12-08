@@ -5,7 +5,7 @@ import time
 import duckdb
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from backend.models import get_db
+from backend.models import get_db, perf_record
 from backend.mssql_ddl import (
     ddl_connect,
     ensure_indexes,
@@ -245,12 +245,15 @@ def decode_select_expr(col: str, need_decode: bool) -> str:
 
 def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
                       non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
-    """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存"""
+    """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存。
+    返回（抽取耗时, 写入耗时）供阶段耗时统计"""
     stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
     blob_proj = ", ".join(
         f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
+    t0 = time.time()
     con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
     con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_rel};")
+    e_dur = time.time() - t0
     col_list = ", ".join(f"[{c}]" for c in cols)
     sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
     if with_audit:
@@ -258,13 +261,16 @@ def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
         sel += f", '{sync_ts}', '{sync_ts}'"
     cur = ddl_con.cursor()
     try:
+        t0 = time.time()
         cur.execute(
             f"INSERT INTO [{dst_schema}].[{dst_t}] ({col_list}) "
             f"SELECT {sel} FROM [{dst_schema}].[stg_bin_{dst_t}]"
         )
+        w_dur = time.time() - t0
     finally:
         cur.close()
     con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+    return e_dur, w_dur
 
 
 def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dict:
@@ -299,6 +305,13 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
     total_rows = 0
     failed_cnt = 0
     tables_result = []   # 逐表执行结果（返回给调用方）
+
+    def _perf(phase, step, obj, rows, dur, detail=""):
+        """阶段耗时统计（EXTRACT 抽取 / WRITE 写入）"""
+        perf_record(run_id, "SYNC", task_id, phase, step,
+                    db_type=(src_conn["type"] if phase == "EXTRACT" else dst_conn["type"]),
+                    conn_id=(task["source_id"] if phase == "EXTRACT" else task["target_id"]),
+                    object_name=obj, rows_count=rows, duration=dur, detail=detail)
 
     con = duckdb.connect()
     ddl_con = None   # SQL Server DDL 直连（建索引 / 干净删表），仅 mssql 目标库
@@ -376,15 +389,26 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                     resolve_pk_cols(cols, pk_list), log=step_log)
                     if non_uni:
-                        write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
-                                          src_full, sync_ts, with_audit=True)
+                        e_dur, w_dur = write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
+                                                         src_full, sync_ts, with_audit=True)
                     else:
-                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                        # 抽取/写入分相：源库 → 本地暂存 → 目标库（与增量/GBK 通道一致，阶段耗时可分别统计）
+                        t0 = time.time()
+                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        e_dur = time.time() - t0
+                        t0 = time.time()
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
+                        w_dur = time.time() - t0
+                        con.execute("DROP TABLE IF EXISTS __stg_load;")
                     rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
                     _log(logs, f"[{init_tag}] 写入初始全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
+                    _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur)
+                    _perf("WRITE", "target_write", dst_t, rows_cnt, w_dur)
                     if ddl_con:
+                        t0 = time.time()
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
                                        log=step_log)
+                        _perf("WRITE", "index_build", dst_t, rows_cnt, time.time() - t0, detail=init_tag)
                     tag = init_tag
                 elif mode == "full":
                     if ddl_con:
@@ -398,21 +422,40 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                             normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                         resolve_pk_cols(cols, pk_list), log=step_log)
                         if non_uni:
-                            write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
-                                              src_full, sync_ts, with_audit=True)
+                            e_dur, w_dur = write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
+                                                             src_full, sync_ts, with_audit=True)
                         else:
-                            con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                            # 抽取/写入分相：源库 → 本地暂存 → 目标库
+                            t0 = time.time()
+                            con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                            e_dur = time.time() - t0
+                            t0 = time.time()
+                            con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
+                            w_dur = time.time() - t0
+                            con.execute("DROP TABLE IF EXISTS __stg_load;")
                         rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
                         _log(logs, f"[FULL] 写入全量数据 {src_t} -> {full_dst} | {rows_cnt} 行")
+                        _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur)
+                        _perf("WRITE", "target_write", dst_t, rows_cnt, w_dur)
+                        t0 = time.time()
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
                                        log=step_log)
+                        _perf("WRITE", "index_build", dst_t, rows_cnt, time.time() - t0)
                     else:
-                        # PG 目标库保持原有 TRUNCATE + INSERT 流程（后续再优化）
+                        # PG 目标库保持原有 TRUNCATE + INSERT 流程（抽取/写入分相统计）
+                        t0 = time.time()
+                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        e_dur = time.time() - t0
                         con.execute("BEGIN TRANSACTION;")
                         con.execute(f"TRUNCATE TABLE {dst_ref};")
-                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {select_with_audit} FROM {src_full};")
+                        t0 = time.time()
+                        con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
+                        w_dur = time.time() - t0
                         con.execute("COMMIT;")
+                        con.execute("DROP TABLE IF EXISTS __stg_load;")
                         rows_cnt = con.execute(f"SELECT COUNT(*) FROM {dst_ref};").fetchone()[0]
+                        _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur)
+                        _perf("WRITE", "target_write", dst_t, rows_cnt, w_dur)
                     tag = "FULL"
                 else:
                     # 增量同步：保留已有记录的 duckengine_createtime，仅刷新 duckengine_updatetime
@@ -446,6 +489,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         )
 
                     # 1. 从源库抽取业务字段到内存（mssql 源：过滤条件下推到服务端执行）
+                    t0 = time.time()
                     src_delta = src_relation(con, src_conn, src_t, cols, where_sql)
                     stg_txt = qname("dst", dst_schema, f"stg_txt_{dst_t}")
                     if non_uni:
@@ -471,14 +515,20 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                             SELECT {cols_str} FROM {src_delta};
                         """)
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
+                    e_dur = time.time() - t0
+                    _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur,
+                          detail="gbk_decode" if non_uni else "")
                     tag = "INCR"
 
                     # 幂等索引检查：缺失自动补建（覆盖存量表迁移场景）
                     if ddl_con:
+                        t0 = time.time()
                         ensure_indexes(ddl_con, dst_schema, dst_t, cols, create_cci, create_pk_idx, pk_list,
                                        log=lambda lv, msg: _log(logs, f"[INCR] {msg}", lv))
+                        _perf("WRITE", "index_build", dst_t, rows_cnt, time.time() - t0, detail="check")
 
                     if rows_cnt > 0:
+                        t0 = time.time()
                         join_cond = " AND ".join([f"t.{qid(k)} = s.{qid(k)}" for k in pk_list])
                         join_be = " AND ".join([f"b.{qid(k)} = e.{qid(k)}" for k in pk_list])
                         b_cols = ", ".join([f"b.{qid(c)}" for c in cols])
@@ -512,6 +562,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT {dst_cols_with_audit} FROM delta_final;")
                         con.execute("COMMIT;")
                         con.execute(f"DROP TABLE IF EXISTS {stg_ref};")
+                        _perf("WRITE", "target_write", dst_t, rows_cnt, time.time() - t0, detail="upsert")
 
                     # 清理解码暂存（增量 0 行时也可能存在）
                     if non_uni:
@@ -656,6 +707,9 @@ def run_reorg(task_id: int, trigger_by: str = "API", table_id: int = None) -> di
                         reorganize_cci(conn, dst_schema, dst_t, cci)
                         t_dur = round(time.time() - t_start, 2)
                         _log(logs, f"[REORG] ALTER INDEX {cci} ON {full_dst} REORGANIZE ({t_dur}s)")
+                        perf_record(run_id, "REORG", task_id, "WRITE", "index_reorg",
+                                    db_type="mssql", conn_id=task["target_id"],
+                                    object_name=dst_t, duration=t_dur)
                 except Exception as e:
                     status = "FAILED"
                     err = str(e)

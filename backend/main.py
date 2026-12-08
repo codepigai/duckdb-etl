@@ -1,5 +1,5 @@
 import json
-from fastapi import FastAPI, BackgroundTasks, Cookie, HTTPException, Request, Response
+from fastapi import FastAPI, BackgroundTasks, Cookie, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
@@ -592,6 +592,7 @@ def delete_run(task_id: int, run_id: int):
         db.close()
         raise HTTPException(status_code=409, detail="该批次正在执行中，无法删除")
     db.execute("DELETE FROM task_run_details WHERE run_id = ?", (run_id,))
+    db.execute("DELETE FROM perf_timings WHERE run_id = ? AND kind != 'TRANSFORM'", (run_id,))
     db.execute("DELETE FROM task_runs WHERE id = ?", (run_id,))
     db.commit()
     db.close()
@@ -607,6 +608,7 @@ def clear_runs(task_id: int):
     if ids:
         marks = ",".join("?" * len(ids))
         db.execute(f"DELETE FROM task_run_details WHERE run_id IN ({marks})", ids)
+        db.execute(f"DELETE FROM perf_timings WHERE run_id IN ({marks}) AND kind != 'TRANSFORM'", ids)
         db.execute(f"DELETE FROM task_runs WHERE id IN ({marks})", ids)
     db.commit()
     db.close()
@@ -1116,6 +1118,7 @@ def backup_restore(payload: dict, session: str = Cookie(default="", alias=AUTH_C
             marks = ",".join("?" * len(del_ids))
             db.execute(f"DELETE FROM task_run_details WHERE run_id IN "
                        f"(SELECT id FROM task_runs WHERE task_id IN ({marks}))", del_ids)
+            db.execute(f"DELETE FROM perf_timings WHERE task_id IN ({marks}) AND kind != 'TRANSFORM'", del_ids)
             db.execute(f"DELETE FROM task_runs WHERE task_id IN ({marks})", del_ids)
         db.execute("DELETE FROM task_tables")
         db.execute("DELETE FROM tasks")
@@ -1502,6 +1505,128 @@ def dashboard_overview(date: str = ""):
     return {"date": day, "today": today, "history": history,
             "trend_daily": trend_daily, "trend_monthly": trend_monthly, "assets": assets,
             "failures": failures}
+
+
+# --- 性能统计（抽取/计算/写入三阶段耗时） ---
+@app.get("/api/dashboard/performance")
+def dashboard_performance(range_key: str = Query(default="30d", alias="range")):
+    """性能统计：抽取 / 计算 / 写入 三阶段耗时与行速（perf_timings 事件流聚合）。
+    range=day|7d|30d 影响汇总窗口；趋势固定近 30 天"""
+    rng_days = {"day": 1, "7d": 7}.get(range_key, 30)
+    since = (datetime.now() - timedelta(days=rng_days - 1)).strftime("%Y-%m-%d")
+    db = get_db()
+    try:
+        rows = [dict(r) for r in db.execute(
+            "SELECT * FROM perf_timings WHERE substr(created_at, 1, 10) >= ?", (since,))]
+        first_at = db.execute("SELECT MIN(created_at) FROM perf_timings").fetchone()[0] or ""
+        conn_names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM connections")}
+        task_names = {r["id"]: r["name"] for r in db.execute("SELECT id, name FROM tasks")}
+        task_names.update({r["id"]: r["name"] for r in db.execute("SELECT id, name FROM transform_tasks")})
+        trend_rows = [dict(r) for r in db.execute(
+            "SELECT substr(created_at, 1, 10) d, phase, step, SUM(duration) dur, SUM(rows_count) rows "
+            "FROM perf_timings GROUP BY d, phase, step")]
+    finally:
+        db.close()
+
+    def _agg(events, row_events=None):
+        # row_events：行数统计口径（WRITE 阶段索引事件的 rows 与写入重复，不计行）
+        return {"rows": sum(e["rows_count"] or 0 for e in (row_events if row_events is not None else events)),
+                "duration": round(sum(e["duration"] or 0 for e in events), 1),
+                "events": len(events)}
+
+    write_events = [e for e in rows if e["phase"] == "WRITE"]
+    phases = {
+        "extract": _agg([e for e in rows if e["phase"] == "EXTRACT"]),
+        "compute": _agg([e for e in rows if e["phase"] == "COMPUTE"]),
+        "write": _agg(write_events,
+                      row_events=[e for e in write_events if e["step"] not in ("index_build", "index_reorg")]),
+    }
+
+    def _top_task(events):
+        """该阶段耗时最长的任务（按任务聚合 duration）"""
+        agg = {}
+        for e in events:
+            a = agg.setdefault(e["task_id"], {"task_id": e["task_id"], "duration": 0.0, "rows": 0})
+            a["duration"] += e["duration"] or 0
+            if e["step"] not in ("index_build", "index_reorg"):
+                a["rows"] += e["rows_count"] or 0
+        if not agg:
+            return None
+        best = max(agg.values(), key=lambda a: a["duration"])
+        return {"task_id": best["task_id"],
+                "task_name": task_names.get(best["task_id"], f"任务 #{best['task_id']}"),
+                "duration": round(best["duration"], 1), "rows": best["rows"]}
+
+    phases["extract"]["top"] = _top_task([e for e in rows if e["phase"] == "EXTRACT"])
+    phases["compute"]["top"] = _top_task([e for e in rows if e["phase"] == "COMPUTE"])
+    phases["write"]["top"] = _top_task(write_events)
+    total_dur = sum(p["duration"] for p in phases.values()) or 1
+    for p in phases.values():
+        p["share"] = round(p["duration"] / total_dur * 100)
+
+    def _by_type(events, with_index=False):
+        agg = {}
+        for e in events:
+            t = agg.setdefault(e["db_type"] or "unknown",
+                               {"db_type": e["db_type"] or "unknown", "rows": 0, "duration": 0.0,
+                                "batches": 0, "index_duration": 0.0, "conns": {}})
+            is_idx = e["step"] in ("index_build", "index_reorg")
+            if with_index and is_idx:
+                t["index_duration"] += e["duration"] or 0
+            else:
+                t["rows"] += e["rows_count"] or 0
+                t["duration"] += e["duration"] or 0
+                t["batches"] += 1
+            c = t["conns"].setdefault(e["conn_id"], {"conn_id": e["conn_id"],
+                                                     "conn_name": conn_names.get(e["conn_id"], f"连接 #{e['conn_id']}"),
+                                                     "rows": 0, "duration": 0.0, "batches": 0})
+            if not (with_index and is_idx):
+                c["rows"] += e["rows_count"] or 0
+                c["duration"] += e["duration"] or 0
+                c["batches"] += 1
+        out = []
+        for t in agg.values():
+            t["duration"] = round(t["duration"], 1)
+            t["index_duration"] = round(t["index_duration"], 1)
+            t["rows_per_sec"] = round(t["rows"] / t["duration"]) if t["duration"] > 0 else 0
+            t["avg_duration"] = round(t["duration"] / t["batches"], 2) if t["batches"] else 0
+            conns = []
+            for c in t["conns"].values():
+                c["duration"] = round(c["duration"], 1)
+                c["rows_per_sec"] = round(c["rows"] / c["duration"]) if c["duration"] > 0 else 0
+                conns.append(c)
+            t["conns"] = sorted(conns, key=lambda x: x["duration"], reverse=True)
+            out.append(t)
+        return sorted(out, key=lambda x: x["duration"], reverse=True)
+
+    extract_by_type = _by_type([e for e in rows if e["phase"] == "EXTRACT"])
+    write_by_type = _by_type([e for e in rows if e["phase"] == "WRITE"], with_index=True)
+
+    compute_top = sorted((e for e in rows if e["phase"] == "COMPUTE"),
+                         key=lambda e: e["duration"] or 0, reverse=True)[:10]
+    compute_top = [{"created_at": e["created_at"], "task_name": task_names.get(e["task_id"], f"任务 #{e['task_id']}"),
+                    "object_name": e["object_name"], "rows_count": e["rows_count"],
+                    "duration": e["duration"], "detail": e["detail"]} for e in compute_top]
+
+    d0 = datetime.now() - timedelta(days=29)
+    keys = [(d0 + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(30)]
+    by_day = {}
+    for r in trend_rows:
+        if r["d"] >= keys[0]:
+            d = by_day.setdefault(r["d"], {"extract": 0.0, "compute": 0.0, "write": 0.0, "rows": 0})
+            key = r["phase"].lower()
+            if key in d:
+                d[key] += float(r["dur"] or 0)
+            if r["step"] not in ("index_build", "index_reorg"):
+                d["rows"] += int(r["rows"] or 0)
+    trend_daily = [{"key": k, **{kk: round(vv, 1) if isinstance(vv, float) else vv
+                                 for kk, vv in by_day.get(k, {"extract": 0.0, "compute": 0.0, "write": 0.0, "rows": 0}).items()}}
+                   for k in keys]
+
+    return {"range": {"key": range_key, "since": since, "first_at": first_at},
+            "phases": phases, "extract_by_type": extract_by_type,
+            "write_by_type": write_by_type, "compute_top": compute_top,
+            "trend_daily": trend_daily}
 
 
 # --- 源库元数据发现 API（表/字段选择用） ---

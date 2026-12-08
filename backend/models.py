@@ -1,5 +1,6 @@
 import os
 import sqlite3
+from datetime import datetime
 
 DB_PATH = os.path.join("data", "meta.db")
 
@@ -227,6 +228,23 @@ def init_db():
         data_type TEXT DEFAULT '',
         description TEXT DEFAULT ''
     );
+
+    -- 18. 阶段耗时明细（抽取/计算/写入 三阶段，性能统计看板用；按事件流记录）
+    CREATE TABLE IF NOT EXISTS perf_timings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,           -- task_runs.id 或 transform_runs.id（kind 区分）
+        kind TEXT DEFAULT 'SYNC',          -- 'SYNC' | 'REORG' | 'TRANSFORM'
+        task_id INTEGER NOT NULL,
+        phase TEXT NOT NULL,               -- 'EXTRACT' 抽取 | 'COMPUTE' 计算 | 'WRITE' 写入
+        step TEXT DEFAULT '',              -- source_extract/input_extract/sql_stmt/target_write/index_build/publish
+        db_type TEXT DEFAULT '',           -- 涉及库类型 mysql/mssql/postgres（抽取=源、写入=目标）
+        conn_id INTEGER DEFAULT NULL,
+        object_name TEXT DEFAULT '',       -- 表名/输入别名/模型 ID
+        rows_count INTEGER DEFAULT 0,
+        duration REAL DEFAULT 0,
+        detail TEXT DEFAULT '',
+        created_at TEXT DEFAULT ''
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
@@ -270,3 +288,20 @@ def init_db():
                  tgt["with_audit"]))
     conn.commit()
     conn.close()
+
+
+def perf_record(run_id, kind, task_id, phase, step="", db_type="", conn_id=None,
+                object_name="", rows_count=0, duration=0.0, detail=""):
+    """记录一条阶段耗时（抽取/计算/写入）。统计失败不影响主流程。"""
+    try:
+        conn = get_db()
+        conn.execute(
+            "INSERT INTO perf_timings (run_id, kind, task_id, phase, step, db_type, conn_id, "
+            "object_name, rows_count, duration, detail, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (run_id, kind, task_id, phase, step, db_type, conn_id,
+             object_name, int(rows_count or 0), round(float(duration or 0), 3), detail or "",
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+        conn.commit()
+        conn.close()
+    except Exception:
+        pass

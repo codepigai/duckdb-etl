@@ -103,6 +103,9 @@
   `data_asset_columns`（字段字典：column_name、data_type、description）；
   `transform_sources.asset_id` 引用资产（NULL=任务私有输入）；
   说明合并=资产字典+任务覆盖（覆盖优先），启动时 migrate_assets 幂等迁移存量配置
+- **阶段耗时明细**：`perf_timings`（run_id+kind 定位批次、phase EXTRACT/COMPUTE/WRITE、step 细分、
+  db_type、conn_id、object_name、rows_count、duration、detail）——抽取/计算/写入三阶段事件流，
+  性能统计看板聚合用；删除运行历史时按 run_id/task_id 级联清理
 
 ## 7. API 一览
 
@@ -152,6 +155,8 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
 被删除任务的运行日志一并清理、保留任务日志跟随 ID 保留）
 **运行看板**：GET `/api/dashboard/overview?date=`（只读统计：当日批次成败、增量/全量处理行数与耗时、
 耗时 TOP5、资产概览含类型分布、**当日失败任务明细** failures（含任务级初始化失败，错误从日志提取）；date 缺省当天）
+**性能统计**：GET `/api/dashboard/performance?range=day|7d|30d`（三阶段耗时/行数/行速、
+抽取与写入按库类型+连接明细、SQL 逐语句计算 TOP10、近 30 天阶段耗时趋势；数据自上线起采集）
 **通用**：任意接口带 `?pretty=true` → JSON 缩进格式化输出（调度平台日志可读），默认紧凑
 
 > 注意：暂无 DELETE tasks / task-tables 接口（表配置可用 enabled 开关停用）；如需要可补。
@@ -188,6 +193,11 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   **当日失败任务卡片**（有失败时显示）：失败/部分失败 · 同步/重组/转换 · 任务 · 失败表/模型 ·
   时间 · 错误摘要（表级取明细错误，任务级初始化失败从运行日志提取 FATAL/ERROR 行），
   「查看任务」一键跳转对应任务运行历史定位；
+- **性能统计看板（2026-12 新增）**：看板内子 Tab「运行总览｜⏱ 性能统计」——三阶段 KPI
+  （抽取/计算/写入：耗时·行数·行速·占比条）、抽取与写入性能表（按库类型汇总、点击展开连接明细、
+  写入含索引构建单列）、SQL 计算耗时 TOP10（转换任务逐语句摘要）、近 30 天阶段耗时堆叠趋势。
+  埋点：引擎在抽取（源→DuckDB，全量路径已改本地暂存分相）/计算（转换逐语句）/写入
+  （Upsert+索引构建/发布）处记 perf_timings 事件；同步内部合并算写入阶段
   纯 CSS 可视化无图表依赖，数据来自 GET /api/dashboard/overview（支持 ?date= 查历史日）
 - **转换任务（DuckDB SQL Transform，2026-12 新增）**：**多模型建模（dbt models 式）**——一个任务多个模型按序执行，
   每模型写一张表，下游模型 SQL 可 `FROM 上游模型ID` 引用其结果（内存复用，不重复读库）；

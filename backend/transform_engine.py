@@ -23,7 +23,7 @@ import shutil
 import threading
 import duckdb
 from datetime import datetime
-from backend.models import get_db
+from backend.models import get_db, perf_record
 from backend import assets as bassets
 from backend.engine import (
     render_env,
@@ -344,7 +344,8 @@ def _desc_types(con, rel: str) -> list:
     return [(r[0], r[1]) for r in con.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall()]
 
 
-def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: bool = False):
+def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: bool = False,
+                  perf_ctx: dict | None = None):
     """把单个输入注册为 DuckDB 可查询对象（别名 -> 视图 / 临时表）。
     precheck=True：注册为空数据视图（LIMIT 0，不拉源数据），仅供校验时语法/绑定检查"""
     alias = s["alias"]
@@ -403,6 +404,13 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
     proj_sql = ", ".join(proj) if proj else "*"
 
     obj = qid(alias)
+
+    def _perf(rows, dur, detail=""):
+        if perf_ctx:
+            perf_record(perf_ctx.get("run_id"), "TRANSFORM", perf_ctx.get("task_id"), "EXTRACT",
+                        "input_extract", db_type=conn_row["type"], conn_id=s["datasource_id"],
+                        object_name=alias, rows_count=rows, duration=dur, detail=detail)
+
     if precheck:
         con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel} LIMIT 0;")
         _log(logs, f"输入 `{alias}` 校验注册完成（空数据视图，不拉源数据）")
@@ -410,16 +418,20 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
     if decode_cols or read_mode == "materialize":
         if read_mode == "scan" and decode_cols:
             _log(logs, f"输入 `{alias}` 含 GBK 解码列 {decode_cols}，自动改为本地物化（解码需一次性落地）", "WARN")
+        t0 = time.time()
         con.execute(f"CREATE OR REPLACE TEMP TABLE {obj} AS SELECT {proj_sql} FROM {rel};")
         n = con.execute(f"SELECT COUNT(*) FROM {obj};").fetchone()[0]
         _log(logs, f"输入 `{alias}` 已本地物化（{conn_row['name']}）| {n} 行")
+        _perf(n, time.time() - t0, "materialize" + ("+gbk_decode" if decode_cols else ""))
     else:
         # TEMP VIEW：会话级对象，不受 search_path 影响（普通 VIEW 会建到 search_path 首位库）
+        t0 = time.time()
         con.execute(f"CREATE OR REPLACE TEMP VIEW {obj} AS SELECT {proj_sql} FROM {rel};")
         _log(logs, f"输入 `{alias}` 已注册为远程扫描视图（{conn_row['name']}）")
+        _perf(0, time.time() - t0, "scan")
 
 
-def register_inputs(con, cfg: dict, logs: list, precheck: bool = False):
+def register_inputs(con, cfg: dict, logs: list, precheck: bool = False, perf_ctx: dict | None = None):
     """注册全部输入：每个数据源 ATTACH 一次（别名 cdb{datasource_id}），逐个别名注册。
     两阶段：先完成全部 ATTACH 并设置 search_path（查询模式表名解析需要），再注册对象。
     precheck=True 时全部注册为空数据视图（深度校验用，不拉源数据）"""
@@ -456,7 +468,7 @@ def register_inputs(con, cfg: dict, logs: list, precheck: bool = False):
         for s in cfg["sources"]:
             conn_row, alias_db = attached[s["datasource_id"]]
             try:
-                _register_one(con, s, conn_row, alias_db, logs, precheck=precheck)
+                _register_one(con, s, conn_row, alias_db, logs, precheck=precheck, perf_ctx=perf_ctx)
             except Exception as e:
                 msg = str(e)
                 hint = ""
@@ -509,10 +521,21 @@ def _exec_stmt(con, sql: str, state: dict, key: str, logs: list):
 
 
 def execute_model(con, model: dict, out_table: str, logs: list,
-                  state: dict, model_runs: list) -> tuple:
+                  state: dict, model_runs: list, perf_ctx: dict | None = None) -> tuple:
     """执行一个模型：duckdb 引擎解析语句，前置语句逐条执行，最后一句 SELECT 落 out_table。
-    返回 (结果列 [(name, type)], 行数)。模型间引用：上游模型已注册为同名 TEMP VIEW"""
+    返回 (结果列 [(name, type)], 行数)。模型间引用：上游模型已注册为同名 TEMP VIEW。
+    perf_ctx 非空时逐语句记录 COMPUTE 阶段耗时（多步 SQL 每步耗时）"""
     key, name = model["model_key"], model.get("name") or ""
+
+    def _perf(rows, dur, detail=""):
+        if perf_ctx:
+            perf_record(perf_ctx.get("run_id"), "TRANSFORM", perf_ctx.get("task_id"), "COMPUTE",
+                        "sql_stmt", db_type="duckdb", object_name=key,
+                        rows_count=rows, duration=dur, detail=detail)
+
+    def _stmt_summary(query, idx, total):
+        s = " ".join(str(query).split())
+        return f"{idx}/{total}: " + (s[:70] + ("…" if len(s) > 70 else ""))
     check_sql_safety(model["sql_text"], f"模型 `{key}`")
     t0 = time.time()
     try:
@@ -536,15 +559,20 @@ def execute_model(con, model: dict, out_table: str, logs: list,
             f"建表/清洗等过程写成前置语句（CREATE TEMP TABLE ...）")
 
     try:
-        for st in stmts[:-1]:
+        n_stmts = len(stmts)
+        for si, st in enumerate(stmts[:-1], 1):
             _check_stop(state)
+            t0 = time.time()
             _exec_stmt(con, st.query, state, key, logs)
+            _perf(0, time.time() - t0, _stmt_summary(st.query, si, n_stmts))
         _check_stop(state)
+        t0 = time.time()
         _exec_stmt(
             con,
             f"CREATE OR REPLACE TEMP TABLE {out_table} AS "
             f"SELECT * FROM ({last.query.rstrip().rstrip(';')}) AS __model_wrap;",
             state, key, logs)
+        last_dur = time.time() - t0
     except TransformCancelled:
         dur = round(time.time() - t0, 2)
         model_runs.append({"step_key": key, "name": name, "status": "FAILED",
@@ -554,6 +582,7 @@ def execute_model(con, model: dict, out_table: str, logs: list,
 
     cols = _desc_types(con, out_table)
     rows = con.execute(f"SELECT COUNT(*) FROM {out_table};").fetchone()[0]
+    _perf(rows, last_dur, _stmt_summary(last.query, len(stmts), len(stmts)) + "（模型输出）")
     dur = round(time.time() - t0, 2)
     model_runs.append({"step_key": key, "name": name, "status": "SUCCESS",
                        "row_count": rows, "duration": dur, "error_msg": ""})
@@ -816,7 +845,7 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
         with _active_lock:
             _active_runs[run_id]["con"] = con
 
-        register_inputs(con, cfg, logs)
+        register_inputs(con, cfg, logs, perf_ctx={"run_id": run_id, "task_id": task_id})
         # 挂载全部模型目标库（发布用）后关闭外部访问：模型 SQL 无法再触达外部世界
         target_conns = {}
         for m in cfg["models"]:
@@ -839,12 +868,18 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
             out_table = f"__model_out_{i}"
             try:
                 _check_stop(state)
-                result_cols, _rows = execute_model(con, m, out_table, logs, state, model_runs)
+                result_cols, _rows = execute_model(con, m, out_table, logs, state, model_runs,
+                                                   perf_ctx={"run_id": run_id, "task_id": task_id})
                 check_result_schema(key, result_cols, logs)
                 bassets.sync_model_columns(task_id, key, result_cols)   # MODEL 资产字典补齐列名/类型
                 conn_row, alias = target_conns[m["datasource_id"]]
                 sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+                t_pub = time.time()
                 written = publish(con, out_table, m, conn_row, alias, logs, sync_ts, pub_state)
+                perf_record(run_id, "TRANSFORM", task_id, "WRITE", "publish",
+                            db_type=conn_row["type"], conn_id=m["datasource_id"],
+                            object_name=key, rows_count=written, duration=time.time() - t_pub,
+                            detail=m["write_mode"])
                 total_rows += written
                 register_model_view(con, key, out_table)
                 ok_cnt += 1
