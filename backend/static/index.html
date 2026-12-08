@@ -610,6 +610,58 @@
               </div>
             </div>
 
+            <!-- 阶段耗时趋势 -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm mt-4">
+              <div class="px-5 pt-4">
+                <div class="flex items-center gap-2">
+                  <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📈 阶段耗时趋势（近 30 天）</h2>
+                  <span class="text-xs text-slate-400">堆叠：抽取 / 计算 / 写入，悬停柱体看分阶段明细</span>
+                </div>
+              </div>
+              <div class="p-5">
+                <div v-if="!perfData.trend_daily.length" class="py-8 text-center text-slate-400 text-sm">暂无数据</div>
+                <div v-else class="flex items-stretch gap-2">
+                  <!-- Y 轴：时间刻度（随阶段开关重算） -->
+                  <div class="flex flex-col justify-between h-40 shrink-0 w-14 text-[9px] text-slate-400 text-right">
+                    <span v-for="t in perfAxisTicks()" :key="t">{{ t }}</span>
+                  </div>
+                  <div class="flex-1 min-w-0">
+                    <div class="relative h-40">
+                      <!-- 水平网格线 -->
+                      <div v-for="i in [0, 1, 2, 3, 4]" :key="'g' + i"
+                        class="absolute inset-x-0 border-t pointer-events-none"
+                        :class="i === 0 ? 'border-slate-200 dark:border-slate-700' : 'border-slate-100 dark:border-slate-800'"
+                        :style="{ bottom: (i * 25) + '%' }"></div>
+                      <!-- 堆叠柱：悬停提示只挂在柱段上（空白区域不触发） -->
+                      <div class="absolute inset-0 flex items-end gap-[3px]">
+                        <div v-for="d in perfData.trend_daily" :key="d.key" class="flex-1 h-full flex flex-col justify-end">
+                          <div class="w-full rounded-t" :style="{ height: perfBarH(d, 'write'), background: '#10b981' }" :title="perfBarTip(d)"></div>
+                          <div class="w-full" :style="{ height: perfBarH(d, 'compute'), background: '#8b5cf6' }" :title="perfBarTip(d)"></div>
+                          <div class="w-full rounded-b" :style="{ height: perfBarH(d, 'extract'), background: '#6366f1' }" :title="perfBarTip(d)"></div>
+                        </div>
+                      </div>
+                    </div>
+                    <!-- X 轴：日期（每 5 天一个刻度，短格式避免列内截断） -->
+                    <div class="flex gap-[3px] mt-1 text-[9px] text-slate-400">
+                      <div v-for="(d, i) in perfData.trend_daily" :key="'x' + d.key"
+                        class="flex-1 text-center overflow-hidden whitespace-nowrap">
+                        {{ (i % 5 === 0 || i === perfData.trend_daily.length - 1) ? perfXLabel(d.key) : '' }}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+                <div class="mt-2 flex items-center gap-4 text-[10px]">
+                  <button v-for="s in [['extract', '抽取', '#6366f1'], ['compute', '计算', '#8b5cf6'], ['write', '写入', '#10b981']]" :key="s[0]"
+                    @click="togglePerfSeries(s[0])" type="button"
+                    class="flex items-center gap-1 transition"
+                    :class="perfSeries[s[0]] ? 'text-slate-500 dark:text-slate-400' : 'text-slate-300 dark:text-slate-600 line-through'"
+                    :title="perfSeries[s[0]] ? '点击隐藏「' + s[1] + '」' : '点击显示「' + s[1] + '」'">
+                    <span class="w-2.5 h-2.5 rounded-sm transition" :class="perfSeries[s[0]] ? '' : 'opacity-30'" :style="{ background: s[2] }"></span>{{ s[1] }}
+                  </button>
+                  <span class="text-slate-300 dark:text-slate-600 ml-1">图例可点击开关</span>
+                </div>
+              </div>
+            </div>
             <!-- SQL 计算耗时 TOP -->
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden mt-4">
               <div class="px-5 py-3 border-b border-slate-100 dark:border-slate-800 text-sm font-semibold text-slate-800 dark:text-slate-100">⚙️ SQL 计算耗时 TOP 10（转换任务逐语句）</div>
@@ -632,31 +684,6 @@
               </table>
             </div>
 
-            <!-- 阶段耗时趋势 -->
-            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm mt-4">
-              <div class="px-5 pt-4">
-                <div class="flex items-center gap-2">
-                  <h2 class="font-semibold text-slate-900 dark:text-white text-sm">📈 阶段耗时趋势（近 30 天）</h2>
-                  <span class="text-xs text-slate-400">堆叠：抽取 / 计算 / 写入，悬停看当日行数</span>
-                </div>
-              </div>
-              <div class="p-5">
-                <div v-if="!perfData.trend_daily.length" class="py-8 text-center text-slate-400 text-sm">暂无数据</div>
-                <div v-else class="h-40 flex items-end gap-[3px]">
-                  <div v-for="d in perfData.trend_daily" :key="d.key" class="flex-1 h-full flex flex-col justify-end group relative"
-                    :title="d.key + '　' + fmtDurMs((d.extract || 0) + (d.compute || 0) + (d.write || 0)) + ' · ' + fmtRows(d.rows || 0) + ' 行'">
-                    <div class="w-full rounded-t" :style="{ height: perfBarH(d, 'write'), background: '#10b981' }"></div>
-                    <div class="w-full" :style="{ height: perfBarH(d, 'compute'), background: '#8b5cf6' }"></div>
-                    <div class="w-full rounded-b" :style="{ height: perfBarH(d, 'extract'), background: '#6366f1' }"></div>
-                  </div>
-                </div>
-                <div class="mt-2 flex items-center gap-4 text-[10px] text-slate-400">
-                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#6366f1"></span>抽取</span>
-                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#8b5cf6"></span>计算</span>
-                  <span class="flex items-center gap-1"><span class="w-2.5 h-2.5 rounded-sm" style="background:#10b981"></span>写入</span>
-                </div>
-              </div>
-            </div>
           </template>
         </div>
       </div>
@@ -3380,11 +3407,36 @@
           } catch (e) { /* 加载失败保持原状 */ }
         };
         const togglePerfRow = (k) => { perfExpanded.value[k] = !perfExpanded.value[k]; };
+        // 趋势图：阶段显示开关 + 悬停分阶段明细
+        const perfSeries = ref({ extract: true, compute: true, write: true });
+        const togglePerfSeries = (k) => { perfSeries.value[k] = !perfSeries.value[k]; };
+        const perfBarTip = (d) => `${d.key}\n📥 抽取 ${fmtDurMs(d.extract || 0)}\n⚙️ 计算 ${fmtDurMs(d.compute || 0)}\n📤 写入 ${fmtDurMs(d.write || 0)}\n合计 ${fmtRows(d.rows || 0)} 行`;
         const fmtSpeed = (rows, dur) => (dur > 0 ? fmtRows(Math.round(rows / dur)) : '—');
-        const perfBarH = (d, phase) => {
+        // 纵轴上限：按可见阶段的最大日耗时取整（1/2/5×10^n），随图例开关重算
+        const perfAxisMax = () => {
           const days = (perfData.value && perfData.value.trend_daily) || [];
-          const max = Math.max(...days.map(x => (x.extract || 0) + (x.compute || 0) + (x.write || 0)), 1);
-          return (((d[phase] || 0) / max) * 100).toFixed(1) + '%';
+          const total = (x) => (perfSeries.value.extract ? (x.extract || 0) : 0)
+            + (perfSeries.value.compute ? (x.compute || 0) : 0)
+            + (perfSeries.value.write ? (x.write || 0) : 0);
+          const max = Math.max(...days.map(total), 0);
+          if (max <= 0) return 1;
+          const pow = Math.pow(10, Math.floor(Math.log10(max)));
+          const n = max / pow;
+          const step = n <= 1 ? 1 : n <= 2 ? 2 : n <= 5 ? 5 : 10;
+          return step * pow;
+        };
+        const perfAxisTicks = () => {
+          const m = perfAxisMax();
+          return [m, m * 0.75, m * 0.5, m * 0.25, 0].map(v => fmtDurMs(Math.round(v * 100) / 100));
+        };
+        // X 轴短日期：2026-11-09 -> 11/9（窄列内不截断）
+        const perfXLabel = (k) => {
+          const [mm, dd] = String(k).slice(5).split('-');
+          return Number(mm) + '/' + Number(dd);
+        };
+        const perfBarH = (d, phase) => {
+          if (!perfSeries.value[phase]) return '0';
+          return (((d[phase] || 0) / perfAxisMax()) * 100).toFixed(1) + '%';
         };
         const fmtRows = (n) => {
           n = Number(n) || 0;
@@ -5622,6 +5674,7 @@
           engineInfo, loadEngineInfo,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,
+          perfSeries, togglePerfSeries, perfBarTip, perfAxisTicks, perfXLabel,
           trendBar, trendPeak, dailyAxis,
           backupSources, backupTargets, backupTasks, backupTransform, backupSecrets,
           restoreFile, restoreSummary, restoreResult, restoring,
