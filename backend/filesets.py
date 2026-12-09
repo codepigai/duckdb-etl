@@ -374,7 +374,8 @@ def preview_file(fid: int, limit: int = 50):
         raise HTTPException(status_code=404, detail="数据文件已不存在")
     con = duckdb.connect()
     try:
-        cols = _describe(con, f"(SELECT * FROM read_parquet('{parquet_path}'))")
+        cols = [{"name": r[0], "type": r[1]} for r in con.execute(
+            f"DESCRIBE SELECT * FROM read_parquet('{parquet_path}')").fetchall()]
         rows = [[_json_val(v) for v in r] for r in con.execute(
             f"SELECT * FROM read_parquet('{parquet_path}') LIMIT {limit}").fetchall()]
         return {"columns": cols, "rows": rows}

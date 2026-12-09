@@ -6663,8 +6663,17 @@
           if (fsPreview.value && fsPreview.value.id === f.id) { fsPreview.value = null; return; }
           try {
             const res = await fetch(`/api/filesets/files/${f.id}/preview?limit=20`);
-            if (res.ok) fsPreview.value = { id: f.id, ...(await res.json()) };
-          } catch (e) { /* 忽略 */ }
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              const msg = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail) || ('HTTP ' + res.status);
+              fsMsg.value = '预览失败: ' + msg;
+              return;
+            }
+            fsMsg.value = '';
+            fsPreview.value = { id: f.id, ...d };
+          } catch (e) {
+            fsMsg.value = '预览失败: ' + e;
+          }
         };
         const deleteFileSet = async (f) => {
           if (!confirm(`删除文件表「${f.table_name}」？（表与留存文件一并删除）`)) return;
