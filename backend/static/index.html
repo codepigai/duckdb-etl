@@ -2628,18 +2628,30 @@
       </div>
     </div>
 
-    <!-- ==================== 转换任务编辑弹窗（新建 / 编辑） ==================== -->
-    <div v-if="tfVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/50" @click="closeTfEditor"></div>
-      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-4xl border border-slate-200 dark:border-slate-800">
-        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-          <h3 class="font-semibold text-slate-900 dark:text-white">{{ tfEditId ? `编辑转换任务 #${tfEditId}` : '新建转换任务' }}</h3>
-          <button @click="closeTfEditor" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+    <!-- ==================== 转换任务编辑页（新建 / 编辑，全屏页面） ==================== -->
+    <div v-if="tfVisible" class="fixed inset-0 z-40 bg-white dark:bg-slate-950 flex flex-col">
+      <div class="flex-1 flex flex-col min-h-0">
+        <div class="px-6 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center gap-4 shrink-0">
+          <button @click="closeTfEditor"
+            class="flex items-center gap-1 text-sm text-slate-500 hover:text-indigo-600 dark:hover:text-indigo-300 transition shrink-0">
+            ← 返回
+          </button>
+          <h3 class="font-semibold text-slate-900 dark:text-white whitespace-nowrap">{{ tfEditId ? `编辑转换任务 #${tfEditId}` : '新建转换任务' }}</h3>
+          <div class="flex items-center gap-1">
+            <button v-for="sec in [['basic', '一、基本信息'], ['inputs', '二、数据输入'], ['models', '三、数据模型']]" :key="sec[0]"
+              @click="tfSection = sec[0]"
+              :class="tfSection === sec[0] ? 'bg-indigo-600 text-white' : 'text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="px-3 py-1.5 rounded-lg text-xs font-medium transition whitespace-nowrap">
+              {{ sec[1] }}<template v-if="sec[0] === 'inputs'">（{{ tfForm.sources.length }}）</template><template v-if="sec[0] === 'models'">（{{ tfForm.models.length }}）</template>
+            </button>
+          </div>
+          <div class="ml-auto text-xs text-slate-400 shrink-0">{{ tfForm.name || '未命名任务' }}</div>
         </div>
 
-        <div class="p-6 space-y-6 max-h-[72vh] overflow-y-auto">
+        <div class="flex-1 overflow-y-auto">
+        <div class="max-w-[1500px] mx-auto p-6 space-y-6">
           <!-- 一、基本信息 -->
-          <div class="space-y-4">
+          <div v-show="tfSection === 'basic'" class="space-y-4">
             <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">一、基本信息</div>
             <div class="grid grid-cols-2 gap-4">
               <div>
@@ -2675,10 +2687,31 @@
                   class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               </div>
             </div>
+            <div>
+              <div class="flex items-center gap-2 mb-1">
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">
+                  任务文档 <span class="text-[10px] text-slate-400 font-normal">Markdown · 业务计算规则说明（类 dbt overview.md，随 Git 同步导出 overview.md）</span>
+                </label>
+                <div class="ml-auto flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-[11px]">
+                  <button type="button" @click="tfDocMode = 'edit'"
+                    :class="tfDocMode === 'edit' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                    class="px-2.5 py-1">编辑</button>
+                  <button type="button" @click="tfDocMode = 'preview'"
+                    :class="tfDocMode === 'preview' ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-950 text-slate-500'"
+                    class="px-2.5 py-1">预览</button>
+                </div>
+              </div>
+              <textarea v-if="tfDocMode === 'edit'" v-model="tfForm.doc_text" rows="12"
+                placeholder="# 任务说明&#10;&#10;## 业务口径&#10;- 指标定义、统计范围、排除规则……&#10;&#10;## 计算规则&#10;- 分步口径、增量策略、特殊处理……&#10;&#10;## 数据来源&#10;- 各输入表的业务含义……"
+                class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono leading-relaxed text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+              <div v-else
+                class="w-full min-h-[16rem] max-h-[36rem] overflow-y-auto px-5 py-4 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm leading-relaxed text-slate-700 dark:text-slate-200"
+                v-html="renderMd(tfForm.doc_text)"></div>
+            </div>
           </div>
 
           <!-- 二、数据输入（source.yml 式：字段说明 + 折叠勾选） -->
-          <div class="space-y-3">
+          <div v-show="tfSection === 'inputs'" class="space-y-3">
             <div class="flex items-center justify-between">
               <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
                 二、数据输入（{{ tfForm.sources.length }} 个，注册为 DuckDB 别名）
@@ -2952,7 +2985,7 @@
           </div>
 
           <!-- 三、数据模型（dbt models 式：多模型建模，模型间可调用） -->
-          <div class="space-y-3">
+          <div v-show="tfSection === 'models'" class="space-y-3">
             <div class="flex items-center justify-between">
               <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">
                 三、数据模型（{{ tfForm.models.length }} 个，按序执行，每个模型写一张表）
@@ -3069,6 +3102,7 @@
             </div>
           </div>
 
+        </div>
         </div>
 
         <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex flex-col gap-2.5">
@@ -4347,10 +4381,12 @@
         };
 
         const openTfEditor = async (task) => {
+          tfSection.value = 'basic';
+          tfDocMode.value = 'edit';
           await loadConnections();
           loadAssets();   // 资产库选项（输入卡片「从资产库选择」）
           const blank = () => ({
-            name: '', description: '', enabled: true, resources: defaultTfResources(), change_note: '',
+            name: '', description: '', doc_text: '', enabled: true, resources: defaultTfResources(), change_note: '',
             sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
                         filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
                         allow_missing: false, placeholderText: '',
@@ -4368,6 +4404,7 @@
             const f = blank();
             tfEditId.value = task.id;
             f.name = d.name; f.description = d.description || '';
+            f.doc_text = d.doc_text || '';
             f.enabled = d.enabled !== false;
             f.resources = { ...defaultTfResources(), ...(d.resources || {}) };
             f.sources = (d.sources || []).map(s => ({
@@ -4563,6 +4600,9 @@
             if (k.trim() && !seen.has(k)) { rows.push({ key: 'e:' + k, name: k, type: '', kind: 'extra' }); seen.add(k); }
           }
           (s.extraDescRows || []).forEach((r, idx) => rows.push({ key: 'm:' + idx, name: r.col, type: '', kind: 'manual', row: r }));
+          // 已填说明的行排前（长列表里一眼看到自己填的，避免"存了却找不到"的错觉）
+          const filled = (r) => (((s.descMap || {})[r.name]) || (r.row && r.row.text) || '').trim() ? 0 : 1;
+          rows.sort((a, b) => filled(a) - filled(b));
           return rows;
         };
         const addTfDescRow = (s) => s.extraDescRows.push({ col: '', text: '' });
@@ -4577,10 +4617,119 @@
           + (s.extraDescRows || []).filter(r => r.col.trim() && r.text.trim()).length;
         const tfDescMissing = (s) => tfDescFields(s).filter(f => !(((s.descMap || {})[f.name]) || '').trim()).length;
         const tfDescKind = (s, name) => {
+          // 徽标只针对挂接了共享资产的输入：共享=与资产字典一致 / 覆盖=本任务独有；
+          // 无资产的输入是普通任务级说明，没有"覆盖"概念，不显示徽标
+          if (!s.asset_id) return '';
           const val = ((s.descMap || {})[name] || '').trim();
           if (!val) return '';
           const shared = ((s.asset_descriptions || {})[name] || '').trim();
           return shared && shared === val ? 'shared' : 'override';
+        };
+
+        // --- 转换编辑器：分段导航 / 任务文档预览 ---
+        const tfSection = ref('basic');        // basic | inputs | models（全屏编辑页分段）
+        const tfDocMode = ref('edit');         // 任务文档：edit | preview
+        const renderMd = (src) => {
+          // 轻量 Markdown 渲染（任务文档预览用）：先整体转义再打标记，防注入
+          const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+          const inline = (s) => s
+            .replace(/`([^`]+)`/g, '<code class="px-1 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] font-mono">$1</code>')
+            .replace(/\*\*([^*]+)\*\*/g, '<b>$1</b>')
+            .replace(/(^|[^*\w])\*([^*\n]+)\*/g, '$1<i>$2</i>')
+            .replace(/\[([^\]]+)\]\(([^)\s]+)\)/g,
+              '<a href="$2" target="_blank" rel="noreferrer" class="text-indigo-500 dark:text-indigo-300 underline">$1</a>');
+          const lines = esc(String(src || '')).split(/\r?\n/);
+          const out = [];
+          let inCode = false, codeBuf = [], para = [], tableRows = [], quote = [];
+          let listStack = [];   // [{type, items}]，按缩进嵌套
+          const flushPara = () => {
+            if (para.length) { out.push('<p class="my-2 leading-relaxed">' + inline(para.join(' ')) + '</p>'); para = []; }
+          };
+          const flushList = () => {
+            while (listStack.length) {
+              const lv = listStack.pop();
+              const inner = lv.items.join('');
+              const html = `<${lv.type} class="my-1 pl-6 space-y-1 ${lv.type === 'ul' ? 'list-disc' : 'list-decimal'}">${inner}</${lv.type}>`;
+              if (listStack.length) listStack[listStack.length - 1].items.push(html);
+              else out.push(html);
+            }
+          };
+          const flushQuote = () => {
+            if (quote.length) {
+              out.push('<blockquote class="my-2 pl-3 border-l-4 border-slate-300 dark:border-slate-600 text-slate-500 dark:text-slate-400 italic">'
+                + inline(quote.join(' ')) + '</blockquote>');
+              quote = [];
+            }
+          };
+          const flushTable = () => {
+            if (!tableRows.length) return;
+            const cells = (r) => r.replace(/^\||\|$/g, '').split('|').map(c => inline(c.trim()));
+            const head = tableRows[0];
+            const body = tableRows.slice(1).filter(r => !/^[\s|:-]+$/.test(r));
+            out.push('<div class="overflow-x-auto my-2"><table class="w-full text-xs border border-slate-200 dark:border-slate-700 rounded-lg">'
+              + '<thead class="bg-slate-50 dark:bg-slate-800"><tr>'
+              + cells(head).map(c => `<th class="px-2.5 py-1.5 text-left font-semibold border-b border-slate-200 dark:border-slate-700">${c}</th>`).join('')
+              + '</tr></thead><tbody>'
+              + body.map(r => '<tr class="border-t border-slate-100 dark:border-slate-800">'
+                + cells(r).map(c => `<td class="px-2.5 py-1.5">${c}</td>`).join('') + '</tr>').join('')
+              + '</tbody></table></div>');
+            tableRows = [];
+          };
+          const flushAll = () => { flushPara(); flushList(); flushTable(); flushQuote(); };
+          for (const raw of lines) {
+            if (/^\s*```/.test(raw)) {
+              if (inCode) {
+                out.push('<pre class="my-2 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-mono overflow-x-auto">'
+                  + codeBuf.join('\n').replace(/\n$/, '') + '</pre>');
+                codeBuf = []; inCode = false;
+              } else {
+                flushAll(); inCode = true;
+              }
+              continue;
+            }
+            if (inCode) { codeBuf.push(raw); continue; }
+            if (/^\s*\|.*\|\s*$/.test(raw)) { flushPara(); flushList(); flushQuote(); tableRows.push(raw.trim()); continue; }
+            flushTable();
+            const q = raw.match(/^\s*(?:>|&gt;)\s?(.*)$/);
+            if (q) { flushPara(); flushList(); quote.push(q[1]); continue; }
+            flushQuote();
+            const h = raw.match(/^(#{1,6})\s+(.*)$/);
+            if (h) {
+              flushAll();
+              const lv = h[1].length;
+              const sz = ['text-lg', 'text-base', 'text-sm'][Math.min(lv, 3) - 1] || 'text-sm';
+              out.push(`<h${lv} class="${sz} font-bold mt-4 mb-2 text-slate-900 dark:text-white">${inline(h[2])}</h${lv}>`);
+              continue;
+            }
+            if (/^\s*(-{3,}|\*{3,})\s*$/.test(raw)) { flushAll(); out.push('<hr class="my-3 border-slate-200 dark:border-slate-700">'); continue; }
+            const li = raw.match(/^(\s*)([-*+]|\d+[.)])\s+(.*)$/);
+            if (li) {
+              flushPara(); flushTable();
+              const type = /[-*+]/.test(li[2]) ? 'ul' : 'ol';
+              const depth = Math.min(Math.floor(li[1].replace(/\t/g, '  ').length / 2), 6);
+              while (listStack.length > depth + 1) {
+                const lv = listStack.pop();
+                const html = `<${lv.type} class="my-1 pl-6 space-y-1 ${lv.type === 'ul' ? 'list-disc' : 'list-decimal'}">${lv.items.join('')}</${lv.type}>`;
+                if (listStack.length) listStack[listStack.length - 1].items.push(html);
+                else out.push(html);
+              }
+              if (listStack.length === depth + 1 && listStack[depth].type !== type) {
+                const lv = listStack.pop();
+                const html = `<${lv.type} class="my-1 pl-6 space-y-1 ${lv.type === 'ul' ? 'list-disc' : 'list-decimal'}">${lv.items.join('')}</${lv.type}>`;
+                listStack[listStack.length - 1].items.push(html);
+              }
+              while (listStack.length < depth + 1) listStack.push({ type, items: [] });
+              listStack[depth].items.push(`<li>${inline(li[3])}</li>`);
+              continue;
+            }
+            flushList();
+            if (!raw.trim()) { flushPara(); continue; }
+            para.push(raw.trim());
+          }
+          if (inCode && codeBuf.length) out.push('<pre class="my-2 px-3 py-2 rounded-lg bg-slate-100 dark:bg-slate-800 text-[11px] font-mono overflow-x-auto">' + codeBuf.join('\n') + '</pre>');
+          flushAll();
+          return out.join('') || '<span class="text-slate-400 text-xs">（暂无文档内容，切回「编辑」开始编写）</span>';
         };
 
         // --- 数据资产（共享表配置 + 字段字典 + 血缘） ---
@@ -5109,7 +5258,8 @@
         const buildTfPayload = () => {
           const f = tfForm.value;
           return {
-            name: f.name, description: f.description || '', enabled: !!f.enabled,
+            name: f.name, description: f.description || '', doc_text: f.doc_text || '',
+            enabled: !!f.enabled,
             change_note: f.change_note || '',
             resources: {
               threads: f.resources.threads, memory_limit: f.resources.memory_limit,
@@ -5223,6 +5373,7 @@
         const saveTfTask = async () => {
           if (!guardTfForm()) return;
           const warns = tfDocWarnings();
+          const descN = (tfForm.value.sources || []).reduce((n, s) => n + tfDescCount(s), 0);
           tfSaving.value = true; tfEditorMsg.value = null;
           try {
             const isEdit = !!tfEditId.value;
@@ -5237,9 +5388,9 @@
             }
             closeTfEditor();
             await loadTransformTasks();
-            if (warns.length) {
-              alert('✅ 任务已保存\n\n⚠ 说明待补（不影响运行，建议尽快补齐）：\n' + warns.map(w => '  · ' + w).join('\n'));
-            }
+            // 保存确认带字段说明计数（重新打开任务 → 展开输入卡片即可见已保存的说明）
+            alert(`✅ 任务已保存（字段说明 ${descN} 条）\n\n重新打开任务 → 展开输入卡片可查看已保存的说明。`
+              + (warns.length ? '\n\n⚠ 说明待补（不影响运行，建议尽快补齐）：\n' + warns.map(w => '  · ' + w).join('\n') : ''));
           } finally { tfSaving.value = false; }
         };
 
@@ -6734,7 +6885,7 @@
           loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange, toggleTfSourceCard,
           addTfModel, removeTfModel, moveTfModel, tfModeBtn, removeTfSource,
           addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay, tfDescKind,
-          tfFilterSummary, tfPreviewModelKey,
+          tfFilterSummary, tfPreviewModelKey, tfSection, tfDocMode, renderMd,
           assetList, assetView, assetOpenId, assetDetail, assetSaving, lineageData,
           loadAssets, toggleAsset, saveAssetDetail, deleteAsset, loadLineage, lineageAssetName,
           assetDiffHint, applyTfAsset, saveTfSourceAsAsset,

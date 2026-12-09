@@ -291,6 +291,7 @@ def init_db():
         "ALTER TABLE transform_sources ADD COLUMN allow_missing INTEGER DEFAULT 0",
         "ALTER TABLE transform_sources ADD COLUMN placeholder_columns TEXT DEFAULT ''",
         "ALTER TABLE file_datasets ADD COLUMN stored_name TEXT DEFAULT ''",
+        "ALTER TABLE transform_tasks ADD COLUMN doc_text TEXT DEFAULT ''",   # 任务文档（markdown，随 Git 导出 overview.md）
     ):
         try:
             cur.execute(ddl)

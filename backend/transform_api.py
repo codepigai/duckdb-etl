@@ -63,6 +63,7 @@ class ModelReq(BaseModel):
 class TaskReq(BaseModel):
     name: str
     description: str = ""
+    doc_text: str = ""               # 任务文档（markdown，类 dbt overview.md，随 Git 导出）
     enabled: bool = True
     resources: dict = {}
     sources: list[SourceReq]
@@ -192,6 +193,7 @@ def _dump_config(cfg: dict) -> dict:
         "id": task["id"],
         "name": task["name"],
         "description": task.get("description", ""),
+        "doc_text": task.get("doc_text") or "",
         "enabled": bool(task.get("enabled", 1)),
         "resources": res if isinstance(res, dict) else json.loads(res or "{}"),
         "last_status": task.get("last_status", "IDLE"),
@@ -215,6 +217,7 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
             "id": task_id,
             "name": req.name,
             "description": req.description,
+            "doc_text": req.doc_text or "",
             "enabled": 1 if req.enabled else 0,
             "resources": req.resources or {},
         },
@@ -353,6 +356,7 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
 
     return TaskReq(
         name=task["name"], description=task.get("description", ""),
+        doc_text=task.get("doc_text") or "",
         enabled=bool(task.get("enabled", 1)), resources=task.get("resources") or {},
         sources=sources, models=models)
 
@@ -363,15 +367,15 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
     try:
         if task_id:
             db.execute(
-                "UPDATE transform_tasks SET name=?, description=?, enabled=?, resources=? WHERE id=?",
-                (req.name, req.description, 1 if req.enabled else 0,
+                "UPDATE transform_tasks SET name=?, description=?, doc_text=?, enabled=?, resources=? WHERE id=?",
+                (req.name, req.description, req.doc_text or "", 1 if req.enabled else 0,
                  json.dumps(req.resources or {}, ensure_ascii=False), task_id))
             db.execute("DELETE FROM transform_sources WHERE task_id = ?", (task_id,))
             db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
         else:
             cur = db.execute(
-                "INSERT INTO transform_tasks (name, description, enabled, resources) VALUES (?, ?, ?, ?)",
-                (req.name, req.description, 1 if req.enabled else 0,
+                "INSERT INTO transform_tasks (name, description, doc_text, enabled, resources) VALUES (?, ?, ?, ?, ?)",
+                (req.name, req.description, req.doc_text or "", 1 if req.enabled else 0,
                  json.dumps(req.resources or {}, ensure_ascii=False)))
             task_id = cur.lastrowid
         for s in cfg["sources"]:

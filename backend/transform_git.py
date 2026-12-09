@@ -4,6 +4,7 @@ dbt 式文件布局（单向导出：系统 -> Git），SQL 变更可在 Gitea �
     transforms/
       task_004_开票数据报表/
         task.json          # 任务配置（输入 / 输出 / 写入策略 / 资源）
+      overview.md        # 任务文档（业务计算规则说明，markdown）
         01_step1.sql       # 每步骤一个 SQL 文件（头部注释：step_key / 名称 / 是否结果步骤）
 
 凭据沿用 .env 模式：GIT_REPO_URL / GIT_TOKEN / GIT_USERNAME / GIT_BRANCH。
@@ -112,6 +113,7 @@ def export_task_files(cfg: dict) -> str:
 
     布局（dbt 风格）：
       task.json      任务配置（输入/模型元信息/资源）
+      overview.md    任务文档（业务计算规则说明，markdown）
       sources.yml    输入与字段人工说明（source.yml 式文档）
       models/NN_key.sql  每模型一个 SQL 文件"""
     task = cfg["task"]
@@ -151,6 +153,13 @@ def export_task_files(cfg: dict) -> str:
     }
     with open(os.path.join(out_dir, "task.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=2)
+
+    # overview.md：任务文档（业务计算规则说明，类 dbt overview.md，随 Git 供业务侧阅读）
+    doc = (task.get("doc_text") or "").strip()
+    if not doc:
+        doc = f"# {task['name']}\n\n> 任务文档未填写（在转换任务编辑器「基本信息 → 任务文档」中维护）\n"
+    with open(os.path.join(out_dir, "overview.md"), "w", encoding="utf-8") as f:
+        f.write(doc + "\n")
 
     # sources.yml：输入与字段人工说明（source.yml 式文档，供业务侧阅读）
     def yq(v: str) -> str:
