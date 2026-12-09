@@ -292,6 +292,7 @@ def init_db():
         "ALTER TABLE transform_sources ADD COLUMN placeholder_columns TEXT DEFAULT ''",
         "ALTER TABLE file_datasets ADD COLUMN stored_name TEXT DEFAULT ''",
         "ALTER TABLE transform_tasks ADD COLUMN doc_text TEXT DEFAULT ''",   # 任务文档（markdown，随 Git 导出 overview.md）
+        "ALTER TABLE transform_runs ADD COLUMN output_snapshots TEXT DEFAULT '{}'",  # 运行产出快照映射 {"model_key": snapshot_id}（ducklake 时间旅行定位）
     ):
         try:
             cur.execute(ddl)

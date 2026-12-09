@@ -10,6 +10,7 @@ import html
 import json
 import time
 import threading
+import duckdb
 from datetime import datetime
 from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
 from fastapi.responses import HTMLResponse
@@ -741,6 +742,80 @@ def get_transform_run_logs(run_id: int):
     if not run:
         raise HTTPException(status_code=404, detail=f"运行 ID={run_id} 不存在")
     return {"run_id": run_id, "status": run["status"], "logs": run["logs"]}
+
+
+@router.get("/runs/{run_id}/lake-data")
+def run_lake_data(run_id: int, model_key: str = "", version: int | None = None, limit: int = 50):
+    """时间旅行：查看某次运行产出表的「当时数据」（仅 DuckLake 目标）。
+
+    version 缺省用运行记录的发布快照号（精确）；历史运行无快照记录时按运行时间
+    就近定位 ≤ 运行时刻的最新快照（近似，exact=false）。返回该版本数据与快照清单（可切换）"""
+    from datetime import date
+    from backend.engine import attach_ducklake, lake_data_path, render_env, qname
+    limit = max(1, min(int(limit), 500))
+    db = get_db()
+    try:
+        run = db.execute("SELECT * FROM transform_runs WHERE id = ?", (run_id,)).fetchone()
+        if not run:
+            raise HTTPException(status_code=404, detail="运行记录不存在")
+        cfg = json.loads(run["config_snapshot"] or "{}")
+        models = cfg.get("models") or []
+        m = (next((x for x in models if x.get("model_key") == model_key), None) if model_key
+             else (models[-1] if models else None))
+        if not m:
+            raise HTTPException(status_code=400, detail="该运行没有可查看的模型产出")
+        conn_row = db.execute("SELECT * FROM connections WHERE id = ?", (m.get("datasource_id"),)).fetchone()
+        snaps_map = json.loads(run["output_snapshots"] or "{}")
+        started_at = run["started_at"]
+        run_status = run["status"]
+    finally:
+        db.close()
+    if not conn_row or conn_row["type"] != "ducklake":
+        raise HTTPException(status_code=400, detail="仅 DuckLake 目标支持查看当时数据")
+    schema = m.get("schema_name") or "main"
+    table = m["table_name"]
+
+    exact = True
+    con = duckdb.connect()
+    try:
+        attach_ducklake(con, render_env(conn_row["dsn"]), lake_data_path(conn_row), "lakeq", read_only=True)
+        snaps = [{"snapshot_id": int(r[0]), "snapshot_time": str(r[1])[:19], "changes": str(r[2] or "")}
+                 for r in con.execute(
+                     "SELECT snapshot_id, snapshot_time, changes FROM ducklake_snapshots('lakeq') "
+                     "ORDER BY snapshot_id").fetchall()]
+        if version is None:
+            v = snaps_map.get(m.get("model_key"))
+            if v is not None:
+                version = int(v)
+            else:
+                # 近似定位：运行开始时刻之前最新的快照
+                exact = False
+                cand = [s for s in snaps if s["snapshot_time"] <= str(started_at)[:19]]
+                version = cand[-1]["snapshot_id"] if cand else (snaps[-1]["snapshot_id"] if snaps else None)
+        if version is None:
+            raise HTTPException(status_code=404, detail="该湖仓还没有任何快照")
+        version = int(version)
+        if not any(s["snapshot_id"] == version for s in snaps):
+            raise HTTPException(status_code=404, detail=f"快照 {version} 不存在")
+        try:
+            cols = [{"name": r[0], "type": r[1]} for r in con.execute(
+                f"DESCRIBE SELECT * FROM {qname('lakeq', schema, table)} AT (VERSION => {version})").fetchall()]
+            rows = [[(v.isoformat() if isinstance(v, (datetime, date)) else v)
+                     for v in r] for r in con.execute(
+                f"SELECT * FROM {qname('lakeq', schema, table)} AT (VERSION => {version}) "
+                f"LIMIT {limit}").fetchall()]
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"该快照版本下表不可查（可能尚未创建或已删除）: {e}")
+        return {
+            "run_id": run_id, "run_status": run_status,
+            "model_key": m.get("model_key"), "schema": schema, "table": table,
+            "datasource_id": m.get("datasource_id"),
+            "version": version, "exact": exact,
+            "snapshots": snaps[-100:],
+            "columns": cols, "rows": rows, "row_count": len(rows), "limit": limit,
+        }
+    finally:
+        con.close()
 
 
 @router.delete("/runs/{run_id}")

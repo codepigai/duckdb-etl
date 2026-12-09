@@ -910,6 +910,7 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
     model_runs = []
     start_total = time.time()
     total_rows = 0
+    out_snaps = {}   # ducklake 目标发布后的快照映射 {"model_key": snapshot_id}（时间旅行定位）
     pub_state = {"state": ""}
     state = {"reason": None}
     temp_dir = os.path.join("data", "duckdb-temp", f"run-{run_id}")
@@ -967,6 +968,16 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
                 sync_ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
                 t_pub = time.time()
                 written = publish(con, out_table, m, conn_row, alias, logs, sync_ts, pub_state)
+                if conn_row["type"] == "ducklake":
+                    # 记录本次发布的快照号（时间旅行：运行历史可回看当时数据）
+                    try:
+                        snap = con.execute(
+                            f"SELECT snapshot_id FROM ducklake_snapshots('{alias}') "
+                            f"ORDER BY snapshot_id DESC LIMIT 1").fetchone()
+                        if snap:
+                            out_snaps[key] = int(snap[0])
+                    except Exception:
+                        pass
                 perf_record(run_id, "TRANSFORM", task_id, "WRITE", "publish",
                             db_type=conn_row["type"], conn_id=m["datasource_id"],
                             object_name=key, rows_count=written, duration=time.time() - t_pub,
@@ -1023,8 +1034,9 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
 
     db = get_db()
     db.execute(
-        "UPDATE transform_runs SET status=?, finished_at=?, duration=?, rows_written=?, logs=?, publication_state=? WHERE id=?",
-        (status, fin_str, total_dur, total_rows, "\n".join(logs), pub_state.get("state", ""), run_id))
+        "UPDATE transform_runs SET status=?, finished_at=?, duration=?, rows_written=?, logs=?, publication_state=?, output_snapshots=? WHERE id=?",
+        (status, fin_str, total_dur, total_rows, "\n".join(logs), pub_state.get("state", ""),
+         json.dumps(out_snaps, ensure_ascii=False), run_id))
     seq_map = {m["model_key"]: m["seq"] for m in cfg["models"]}
     for sr in model_runs:
         db.execute(

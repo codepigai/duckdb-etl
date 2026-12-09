@@ -18,6 +18,12 @@
   <script src="/static/vendor/force-graph.min.js"></script>
   <script src="/static/vendor/xlsx.full.min.js"></script>
   <style>
+    /* SQL 编辑器选区高亮加强（默认太淡，多条语句里选中不明显） */
+    .CodeMirror-selected { background: rgba(99, 102, 241, 0.32) !important; }
+    .CodeMirror-focused .CodeMirror-selected { background: rgba(99, 102, 241, 0.45) !important; }
+    .CodeMirror-line::selection, .CodeMirror-line span::selection { background: rgba(99, 102, 241, 0.45); }
+  </style>
+  <style>
     /* SQL 自动补全下拉（暗色适配 + 分类标识） */
     .CodeMirror-hints {
       background: #1e293b; border: 1px solid #334155; border-radius: 8px;
@@ -1298,6 +1304,8 @@
                             <td class="py-2 text-right">
                               <button @click="toggleTfRunDetail(r)"
                                 class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 mr-1">{{ r.expanded ? '收起' : '详情' }}</button>
+                              <button @click="openTfLakeData(r)" title="时间旅行：查看该次运行产出表的当时数据（DuckLake 目标）"
+                                class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 mr-1">⏱ 当时数据</button>
                               <button v-if="r.status === 'RUNNING'" @click="cancelTfRun(r)"
                                 class="px-2 py-0.5 rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50 mr-1">取消</button>
                               <button @click="deleteTfRun(r)"
@@ -3140,6 +3148,76 @@
               </button>
             </div>
           </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 时间旅行：运行产出数据查看（DuckLake） ==================== -->
+    <div v-if="tfLakeVisible" class="fixed inset-0 z-[70] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="tfLakeVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-6xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">
+            ⏱ 当时数据
+            <span v-if="tfLake" class="text-xs font-normal text-slate-400 ml-2">
+              {{ tfLake.schema }}.{{ tfLake.table }} · 快照 v{{ tfLake.version }} ·
+              <span v-if="tfLake.exact" class="text-emerald-600">精确（该次运行的发布快照）</span>
+              <span v-else class="text-amber-600">近似（按运行时间就近定位快照）</span>
+            </span>
+          </h3>
+          <button @click="tfLakeVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="px-6 py-2.5 border-b border-slate-100 dark:border-slate-800">
+          <div class="flex items-center gap-2">
+            <span class="text-[10px] text-slate-400 whitespace-nowrap">完整查询</span>
+            <code class="flex-1 min-w-0 px-2.5 py-1.5 bg-slate-100 dark:bg-slate-800 rounded text-[11px] font-mono text-slate-700 dark:text-slate-200 overflow-x-auto whitespace-nowrap">{{ tfLakeSql }}</code>
+            <button @click="copyTfLakeSql"
+              class="px-2.5 py-1 rounded border shrink-0 text-xs transition"
+              :class="tfLakeCopied ? 'border-emerald-300 text-emerald-600' : 'border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'">
+              {{ tfLakeCopied ? '✓ 已复制' : '复制' }}
+            </button>
+          </div>
+          <div class="text-[10px] text-slate-400 mt-1">
+            复制到 SQL 工作台即可取<b>全量</b>数据（别名为会话挂载时的缺省名 <span class="font-mono">db{{ tfLake?.datasource_id }}</span>，查最新版可省略 <span class="font-mono">AT (VERSION => n)</span>）
+          </div>
+        </div>
+        <div class="px-6 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+          <span class="text-xs text-slate-400 whitespace-nowrap">切换版本</span>
+          <select v-model.number="tfLakeVersion" @change="loadTfLakeData()"
+            class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+            <option v-for="s in (tfLake?.snapshots || []).slice().reverse()" :key="s.snapshot_id" :value="s.snapshot_id">
+              v{{ s.snapshot_id }} · {{ s.snapshot_time }} · {{ (s.changes || '').slice(0, 60) }}
+            </option>
+          </select>
+          <span class="text-[10px] text-slate-400 whitespace-nowrap">前 {{ tfLake?.limit || 100 }} 行 · 运行 #{{ tfLake?.run_id }}</span>
+        </div>
+        <div class="max-h-[58vh] overflow-auto">
+          <table v-if="tfLake && tfLake.columns && tfLake.columns.length" class="w-full text-xs font-mono">
+            <thead class="sticky top-0 bg-slate-50 dark:bg-slate-800">
+              <tr>
+                <th v-for="c in tfLake.columns" :key="c.name"
+                  class="px-3 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 font-semibold">
+                  {{ c.name }} <span class="text-slate-400 font-normal text-[9px]">{{ c.type }}</span>
+                </th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="(row, ri) in tfLake.rows" :key="ri"
+                class="border-b border-slate-100 dark:border-slate-800/60 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+                <td v-for="(v, ci) in row" :key="ci"
+                  class="px-3 py-1 whitespace-nowrap max-w-[320px] truncate"
+                  :class="v === null ? 'text-slate-400 italic' : 'text-slate-700 dark:text-slate-200'"
+                  :title="v === null ? 'NULL' : String(v)">{{ v === null ? 'NULL' : v }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="tfLakeError" class="p-4 text-xs text-rose-600">{{ tfLakeError }}</div>
+          <div v-if="!tfLake && !tfLakeError" class="p-6 text-center text-xs text-slate-400">加载中…</div>
+        </div>
+        <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <span class="text-[10px] text-slate-400">快照来自 DuckLake 写入事务（同步/转换每次发布各留一版）；切换版本即时间旅行回看</span>
+          <button @click="tfLakeVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
         </div>
       </div>
     </div>
@@ -5561,10 +5639,10 @@
         const copyGitSshKey = async () => {
           const key = gitForm.value.ssh_public_key;
           if (!key) return;
-          try {
-            await navigator.clipboard.writeText(key);
+          const ok = await copyText(key);   // 兼容 http（非 localhost）环境
+          if (ok) {
             gitMsg.value = '✅ 公钥已复制到剪贴板';
-          } catch (e) {
+          } else {
             // 剪贴板不可用时选中文本方便手动复制
             const ta = [...document.querySelectorAll('textarea')].find(t => (t.value || '').startsWith('ssh-'));
             if (ta) { ta.focus(); ta.select(); }
@@ -6634,7 +6712,9 @@
           if (!tab || tab.running) return;
           if (!tab.sid) return openWbPicker(wbTabs.value.indexOf(tab));
           const cm = wbCmRegistry.get(tab.id);
-          const sql = ((cm ? cm.getValue() : tab.sql) || '').trim();
+          // 有选区时只执行选中的 SQL（多语句文件里单条调试）；否则执行全文
+          const sel = cm ? cm.getSelection() : '';
+          const sql = ((sel && sel.trim()) ? sel : (cm ? cm.getValue() : tab.sql) || '').trim();
           if (!sql) return alert('SQL 为空');
           const maxRows = (opts && opts.maxRows) || tab.maxRows || 200;
           tab.running = true;
@@ -6843,6 +6923,54 @@
         };
         const tfConnType = (id) => (connections.value.find(c => c.id === id) || {}).type || '';
 
+        // --- 时间旅行：运行产出数据查看（DuckLake 目标） ---
+        const tfLakeVisible = ref(false);
+        const tfLake = ref(null);
+        const tfLakeVersion = ref(null);
+        const tfLakeError = ref('');
+        const tfLakeCopied = ref(false);
+        // 弹窗内的完整查询 SQL（复制到 SQL 工作台取全量；别名缺省 db{连接id}）
+        const tfLakeSql = computed(() => {
+          const d = tfLake.value;
+          if (!d) return '';
+          return `SELECT * FROM db${d.datasource_id}.${d.schema}.${d.table} AT (VERSION => ${d.version})`;
+        });
+        const copyTfLakeSql = async () => {
+          const ok = await copyText(tfLakeSql.value);   // 复制 helper 兼容 http（非 localhost）环境
+          if (ok) {
+            tfLakeCopied.value = true;
+            setTimeout(() => { tfLakeCopied.value = false; }, 1500);
+          } else {
+            alert('复制失败，请手动选择文本复制');
+          }
+        };
+        const openTfLakeData = async (r) => {
+          tfLakeVisible.value = true;
+          tfLake.value = null;
+          tfLakeError.value = '';
+          tfLakeVersion.value = null;
+          await loadTfLakeData(r.id);
+        };
+        const loadTfLakeData = async (runId) => {
+          const rid = runId || (tfLake.value || {}).run_id;
+          if (!rid) return;
+          tfLakeError.value = '';
+          try {
+            let url = `/api/transform/runs/${rid}/lake-data?limit=100`;
+            if (tfLakeVersion.value != null) url += `&version=${tfLakeVersion.value}`;
+            const res = await fetch(url);
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              tfLakeError.value = typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail) || ('HTTP ' + res.status);
+              return;
+            }
+            tfLake.value = d;
+            tfLakeVersion.value = d.version;
+          } catch (e) {
+            tfLakeError.value = String(e);
+          }
+        };
+
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
           authChecked, authed, authInitialized, authUser, authBusy, authError, authForm,
@@ -6905,6 +7033,8 @@
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
           fileSetVisible, fileSetConn, fileSetFiles, fsUploading, fsMsg, fsForm, fsPreview,
           openFileSet, uploadFileSet, previewFileSet, deleteFileSet, fmtBytes, tfConnType,
+          tfLakeVisible, tfLake, tfLakeVersion, tfLakeError, openTfLakeData, loadTfLakeData,
+          tfLakeSql, tfLakeCopied, copyTfLakeSql,
           wbInited, wbTabs, wbActive, wbTree, wbHistory, wbHistoryOpen,
           wbTreeW, wbTreeCollapsed, toggleWbTree, startWbTreeResize,
           wbPickerVisible, wbPickerFor, wbPickerSel, wbPickerAlias, wbPickerSaving,
