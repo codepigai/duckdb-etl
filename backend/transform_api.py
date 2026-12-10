@@ -745,11 +745,13 @@ def get_transform_run_logs(run_id: int):
 
 
 @router.get("/runs/{run_id}/lake-data")
-def run_lake_data(run_id: int, model_key: str = "", version: int | None = None, limit: int = 50):
-    """时间旅行：查看某次运行产出表的「当时数据」（仅 DuckLake 目标）。
+def run_lake_data(run_id: int, view: str = "", model_key: str = "", version: int | None = None, limit: int = 50):
+    """时间旅行：查看某次运行相关的「当时数据」（仅 DuckLake 表）。
 
-    version 缺省用运行记录的发布快照号（精确）；历史运行无快照记录时按运行时间
-    就近定位 ≤ 运行时刻的最新快照（近似，exact=false）。返回该版本数据与快照清单（可切换）"""
+    view：'output:{model_key}' 产出表 / 'input:{alias}' 输入表，缺省=最后一个模型的产出表。
+    version 缺省=该次运行的发布快照（全库版本锚点，产出/输入同锚；精确）；
+    历史运行无快照记录时按运行时间就近定位 ≤ 运行时刻的最新快照（近似，exact=false）。
+    返回该版本数据、可选表清单与快照清单（可切换）"""
     from datetime import date
     from backend.engine import attach_ducklake, lake_data_path, render_env, qname
     limit = max(1, min(int(limit), 500))
@@ -760,35 +762,76 @@ def run_lake_data(run_id: int, model_key: str = "", version: int | None = None, 
             raise HTTPException(status_code=404, detail="运行记录不存在")
         cfg = json.loads(run["config_snapshot"] or "{}")
         models = cfg.get("models") or []
-        m = (next((x for x in models if x.get("model_key") == model_key), None) if model_key
-             else (models[-1] if models else None))
-        if not m:
-            raise HTTPException(status_code=400, detail="该运行没有可查看的模型产出")
-        conn_row = db.execute("SELECT * FROM connections WHERE id = ?", (m.get("datasource_id"),)).fetchone()
+        sources = cfg.get("sources") or []
         snaps_map = json.loads(run["output_snapshots"] or "{}")
         started_at = run["started_at"]
         run_status = run["status"]
+
+        def _lake_meta(did):
+            row = db.execute("SELECT * FROM connections WHERE id = ?", (did,)).fetchone()
+            if not row or row["type"] != "ducklake":
+                return None
+            return {"dsn": row["dsn"], "data_path": row["data_path"] or "",
+                    "name": row["name"], "conn_id": row["id"]}
+
+        # 可查看的表清单（DuckLake 表才有历史版本）：产出表 + ducklake 输入表
+        tables = []
+        for m in models:
+            lm = _lake_meta(m.get("datasource_id"))
+            if lm:
+                tables.append({"view": f"output:{m['model_key']}",
+                               "label": f"产出 · {m['table_name']}",
+                               "kind": "output", "model_key": m["model_key"],
+                               "datasource_id": m["datasource_id"],
+                               "schema": m.get("schema_name") or "main",
+                               "table": m["table_name"], "_lake": lm})
+        for s in sources:
+            lm = _lake_meta(s.get("datasource_id"))
+            if not lm or s.get("is_query"):
+                continue
+            parts = str(s["source_ref"]).split(".")
+            schema, table = (parts[-2], parts[-1]) if len(parts) >= 2 else ("main", parts[0])
+            tables.append({"view": f"input:{s['alias']}",
+                           "label": f"输入 · {s['alias']}（{table}）",
+                           "kind": "input", "model_key": "",
+                           "datasource_id": s["datasource_id"],
+                           "schema": schema, "table": table, "_lake": lm})
     finally:
         db.close()
-    if not conn_row or conn_row["type"] != "ducklake":
-        raise HTTPException(status_code=400, detail="仅 DuckLake 目标支持查看当时数据")
-    schema = m.get("schema_name") or "main"
-    table = m["table_name"]
+    if not tables:
+        raise HTTPException(status_code=400, detail="该运行没有 DuckLake 表可回看（仅 DuckLake 表有历史版本）")
+
+    # 目标表解析：view > model_key > 缺省最后一个产出表
+    sel = None
+    if view:
+        sel = next((t for t in tables if t["view"] == view), None)
+        if not sel:
+            raise HTTPException(status_code=404, detail=f"表 {view} 不在可查看清单中")
+    else:
+        if model_key:
+            sel = next((t for t in tables if t["view"] == f"output:{model_key}"), None)
+        if not sel:
+            outs = [t for t in tables if t["kind"] == "output"]
+            sel = outs[-1] if outs else tables[0]
 
     exact = True
     con = duckdb.connect()
     try:
-        attach_ducklake(con, render_env(conn_row["dsn"]), lake_data_path(conn_row), "lakeq", read_only=True)
+        lm = sel["_lake"]
+        attach_ducklake(con, render_env(lm["dsn"]),
+                        lake_data_path({"data_path": lm["data_path"], "name": lm["name"]}),
+                        "lakeq", read_only=True)
         snaps = [{"snapshot_id": int(r[0]), "snapshot_time": str(r[1])[:19], "changes": str(r[2] or "")}
                  for r in con.execute(
                      "SELECT snapshot_id, snapshot_time, changes FROM ducklake_snapshots('lakeq') "
                      "ORDER BY snapshot_id").fetchall()]
         if version is None:
-            v = snaps_map.get(m.get("model_key"))
+            v = snaps_map.get(sel.get("model_key") or "") if sel["kind"] == "output" else None
+            if v is None and snaps_map:
+                v = max(int(x) for x in snaps_map.values())   # 全库版本锚点：产出/输入同锚
             if v is not None:
                 version = int(v)
             else:
-                # 近似定位：运行开始时刻之前最新的快照
                 exact = False
                 cand = [s for s in snaps if s["snapshot_time"] <= str(started_at)[:19]]
                 version = cand[-1]["snapshot_id"] if cand else (snaps[-1]["snapshot_id"] if snaps else None)
@@ -797,6 +840,7 @@ def run_lake_data(run_id: int, model_key: str = "", version: int | None = None, 
         version = int(version)
         if not any(s["snapshot_id"] == version for s in snaps):
             raise HTTPException(status_code=404, detail=f"快照 {version} 不存在")
+        schema, table = sel["schema"], sel["table"]
         try:
             cols = [{"name": r[0], "type": r[1]} for r in con.execute(
                 f"DESCRIBE SELECT * FROM {qname('lakeq', schema, table)} AT (VERSION => {version})").fetchall()]
@@ -806,12 +850,14 @@ def run_lake_data(run_id: int, model_key: str = "", version: int | None = None, 
                 f"LIMIT {limit}").fetchall()]
         except Exception as e:
             raise HTTPException(status_code=400, detail=f"该快照版本下表不可查（可能尚未创建或已删除）: {e}")
+        clean_tables = [{k: v for k, v in t.items() if not k.startswith("_")} for t in tables]
         return {
             "run_id": run_id, "run_status": run_status,
-            "model_key": m.get("model_key"), "schema": schema, "table": table,
-            "datasource_id": m.get("datasource_id"),
+            "view": sel["view"], "kind": sel["kind"], "model_key": sel.get("model_key") or "",
+            "schema": schema, "table": table,
+            "datasource_id": sel["datasource_id"],
             "version": version, "exact": exact,
-            "snapshots": snaps[-100:],
+            "tables": clean_tables, "snapshots": snaps[-100:],
             "columns": cols, "rows": rows, "row_count": len(rows), "limit": limit,
         }
     finally:

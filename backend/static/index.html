@@ -971,6 +971,11 @@
                       class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                       ✎
                     </button>
+                    <button @click.stop="deleteTableConfig(tbl)"
+                      title="删除表配置（连带清理该表的运行日志明细）"
+                      class="px-2 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 rounded-md text-xs font-medium transition">
+                      🗑
+                    </button>
                   </div>
                 </td>
               </tr>
@@ -2086,6 +2091,13 @@
               class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
               <span>🗂</span> Git 同步
             </button>
+            <button @click="setSysSection('lake'); openLakeMaint()"
+              :class="sysSection === 'lake'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>🕘</span> 湖仓维护
+            </button>
             <div class="hidden lg:block px-3 pt-3 pb-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wide">更多功能位</div>
             <div class="hidden lg:block px-3 pb-2 text-[11px] text-slate-400 leading-relaxed">后续系统级功能（调度接入 / 日志清理 / 安全等）在此追加</div>
           </aside>
@@ -2189,6 +2201,135 @@
           </div>
 
           <!-- ===== Git 同步 ===== -->
+          <!-- 湖仓维护（DuckLake 快照保留期 / 数据文件清理） -->
+          <div v-if="sysSection === 'lake'">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm">
+              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-3">
+                <h2 class="text-sm font-semibold text-slate-900 dark:text-white">🕘 湖仓维护（DuckLake）</h2>
+                <select v-model="lakeConnId" @change="loadLakeOverview"
+                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option v-for="c in lakeConns" :key="c.id" :value="c.id">{{ c.name }}</option>
+                </select>
+              </div>
+              <div class="p-6 space-y-5">
+                <div v-if="lakeOverview" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                    <div class="text-[10px] text-slate-400">快照数</div>
+                    <div class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ lakeOverview.snapshot_count }}</div>
+                  </div>
+                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                    <div class="text-[10px] text-slate-400">最早快照</div>
+                    <div class="text-xs font-mono text-slate-700 dark:text-slate-200 mt-1">{{ lakeOverview.first_snapshot || '—' }}</div>
+                  </div>
+                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                    <div class="text-[10px] text-slate-400">最新快照</div>
+                    <div class="text-xs font-mono text-slate-700 dark:text-slate-200 mt-1">{{ lakeOverview.last_snapshot || '—' }}</div>
+                  </div>
+                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
+                    <div class="text-[10px] text-slate-400">表</div>
+                    <div class="text-xs text-slate-700 dark:text-slate-200 mt-1">
+                      <div v-for="t in lakeOverview.tables" :key="t.schema + t.table" class="truncate">
+                        {{ t.schema }}.{{ t.table }} <span class="text-slate-400">{{ t.rows === null ? '' : fmtRows(t.rows) + ' 行' }}</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
+                  <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">快照保留期清理</div>
+                  <div class="flex items-center gap-3 flex-wrap">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs text-slate-500">保留</span>
+                      <input v-model.number="lakeKeepDays" type="number" min="1" max="3650"
+                        class="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" />
+                      <span class="text-xs text-slate-500">天（更早的快照过期，其数据文件被清理）</span>
+                    </div>
+                    <div class="ml-auto flex items-center gap-2">
+                      <button @click="runLakeExpire(true)" :disabled="lakeBusy"
+                        class="px-3.5 py-1.5 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览影响</button>
+                      <button @click="confirmLakeExpire" :disabled="lakeBusy"
+                        class="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition disabled:opacity-50">
+                        {{ lakeBusy ? '执行中…' : '执行清理' }}
+                      </button>
+                    </div>
+                  </div>
+                  <div v-if="lakeResult" class="text-xs rounded-lg px-3 py-2"
+                    :class="lakeResult.error ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300' : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'">
+                    <div>{{ lakeResult.error || lakeResult.message }}</div>
+                    <div v-for="st in (lakeResult.steps || [])" :key="st.step" class="mt-1 font-mono text-[11px] opacity-80">
+                      {{ st.step }}: 影响 {{ st.affected }} 项
+                    </div>
+                    <div v-if="lakeResult.snapshot_count_now !== undefined" class="mt-1 opacity-80">
+                      剩余快照：{{ lakeResult.snapshot_count_now }}
+                    </div>
+                  </div>
+                </div>
+
+                <!-- 定时清理 -->
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
+                  <div class="flex items-center gap-2">
+                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">定时清理</div>
+                    <label class="ml-auto flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                      <input type="checkbox" v-model="lakeSched.enabled" class="accent-indigo-600" />
+                      启用（每天自动清理）
+                    </label>
+                  </div>
+                  <div class="flex items-center gap-3 flex-wrap">
+                    <div class="flex items-center gap-2">
+                      <span class="text-xs text-slate-500">每天</span>
+                      <input v-model="lakeSched.run_at" type="time"
+                        class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+                      <span class="text-xs text-slate-500">执行清理，保留</span>
+                      <input v-model.number="lakeSched.keep_days" type="number" min="1" max="3650"
+                        class="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" />
+                      <span class="text-xs text-slate-500">天</span>
+                    </div>
+                    <button @click="saveLakeSched"
+                      class="ml-auto px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">保存定时设置</button>
+                  </div>
+                  <div class="text-[10px] text-slate-400">引擎内调度：到点自动执行（当天只跑一次，服务重启后自动恢复），每次执行留存记录。</div>
+                </div>
+
+                <!-- 执行记录 -->
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-2">
+                  <div class="flex items-center">
+                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">执行记录（定时与手动）</div>
+                    <button @click="clearLakeRuns" class="ml-auto text-[11px] text-slate-400 hover:text-rose-500 transition">清空记录</button>
+                  </div>
+                  <div v-if="!lakeRuns.length" class="text-xs text-slate-400 py-2">暂无执行记录</div>
+                  <table v-else class="w-full text-[11px]">
+                    <thead>
+                      <tr class="text-slate-400 text-left">
+                        <th class="py-1 pr-2 font-medium">时间</th>
+                        <th class="py-1 pr-2 font-medium">保留天</th>
+                        <th class="py-1 pr-2 font-medium">状态</th>
+                        <th class="py-1 pr-2 font-medium">结果</th>
+                        <th class="py-1 font-medium">耗时</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <tr v-for="r in lakeRuns" :key="r.id" class="border-t border-slate-100 dark:border-slate-800/70">
+                        <td class="py-1 pr-2 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">{{ r.started_at }}</td>
+                        <td class="py-1 pr-2 text-slate-500">{{ r.keep_days }}</td>
+                        <td class="py-1 pr-2">
+                          <span class="font-medium" :class="r.status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">{{ r.status }}</span>
+                        </td>
+                        <td class="py-1 pr-2 text-slate-500 truncate max-w-[300px]"
+                          :title="r.message">{{ (r.steps || []).map(s => s.step + ':' + s.affected).join('、') || r.message }}</td>
+                        <td class="py-1 text-slate-400">{{ r.duration }}s</td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </div>
+
+                <div class="text-[11px] text-slate-400 leading-relaxed">
+                  💡 快照在每次写入事务（同步/转换发布）时产生；保留期外的快照不可再时间旅行。
+                  建议先「预览影响」确认数量后再执行清理；清理会同时处理孤儿文件（写入中断遗留）。
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div v-if="sysSection === 'git'">
         <!-- Git 同步（转换任务 SQL 资产 → 内网 Gitea） -->
         <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -3182,7 +3323,14 @@
           </div>
         </div>
         <div class="px-6 py-3 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
-          <span class="text-xs text-slate-400 whitespace-nowrap">切换版本</span>
+          <span class="text-xs text-slate-400 whitespace-nowrap">表</span>
+          <select v-model="tfLakeTable" @change="loadTfLakeData()"
+            class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200 max-w-[260px]">
+            <option v-for="t in (tfLake?.tables || [])" :key="t.view" :value="t.view">
+              {{ t.label }}<template v-if="t.kind === 'input'"> · 同期明细</template>
+            </option>
+          </select>
+          <span class="text-xs text-slate-400 whitespace-nowrap">版本</span>
           <select v-model.number="tfLakeVersion" @change="loadTfLakeData()"
             class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
             <option v-for="s in (tfLake?.snapshots || []).slice().reverse()" :key="s.snapshot_id" :value="s.snapshot_id">
@@ -5726,6 +5874,25 @@
           });
         };
 
+        const deleteTableConfig = async (tbl) => {
+          if (!confirm(`删除表配置「${tbl.src_table} → ${tbl.dst_table}」？\n将连带清理该表的运行日志明细（批次日志保留），不可恢复。`)) return;
+          try {
+            const res = await fetch(`/api/task-tables/${tbl.id}`, { method: 'DELETE' });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              alert('删除失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            await loadTasks();
+            const t = tasks.value.find(x => x.id === (currentTask.value && currentTask.value.id));
+            if (t) currentTask.value = t;
+            if (currentTask.value) await loadRuns(currentTask.value.id);
+            alert(d.message || '已删除');
+          } catch (e) {
+            alert('删除失败: ' + e);
+          }
+        };
+
         const testConnection = async (conn) => {
           if (!isConnExpanded(conn)) toggleConn(conn);  // 自动展开以显示测试结果
           conn.testing = true;
@@ -6923,10 +7090,95 @@
         };
         const tfConnType = (id) => (connections.value.find(c => c.id === id) || {}).type || '';
 
+        // --- 湖仓维护（DuckLake 快照保留期清理） ---
+        const lakeConnId = ref(null);
+        const lakeOverview = ref(null);
+        const lakeKeepDays = ref(90);
+        const lakeResult = ref(null);
+        const lakeBusy = ref(false);
+        const lakeConns = computed(() => connections.value.filter(c => c.enabled && c.type === 'ducklake'));
+        const openLakeMaint = async () => {
+          await loadConnections();
+          if (!lakeConnId.value && lakeConns.value.length) lakeConnId.value = lakeConns.value[0].id;
+          await loadLakeOverview();
+          await loadLakeSched();
+        };
+        const loadLakeOverview = async () => {
+          if (!lakeConnId.value) return;
+          lakeResult.value = null;
+          try {
+            const res = await fetch(`/api/lake/overview?conn_id=${lakeConnId.value}`);
+            lakeOverview.value = res.ok ? await res.json() : null;
+          } catch (e) { lakeOverview.value = null; }
+          loadLakeSched();
+        };
+        const runLakeExpire = async (dryRun) => {
+          if (!lakeConnId.value) return alert('请先选择 DuckLake 连接');
+          lakeBusy.value = true;
+          try {
+            const res = await fetch('/api/lake/expire', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_id: lakeConnId.value, keep_days: lakeKeepDays.value, dry_run: dryRun }),
+            });
+            const d = await res.json().catch(() => ({}));
+            lakeResult.value = res.ok ? d : { error: (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)) || '执行失败' };
+            if (!dryRun && res.ok) await loadLakeOverview();
+          } catch (e) {
+            lakeResult.value = { error: String(e) };
+          } finally {
+            lakeBusy.value = false;
+          }
+        };
+        const confirmLakeExpire = () => {
+          if (!confirm(`确认清理？保留 ${lakeKeepDays} 天外的快照将过期，其数据文件被删除（不可再时间旅行）。`)) return;
+          runLakeExpire(false);
+        };
+        // 定时清理配置 + 执行记录
+        const lakeSched = ref({ enabled: false, run_at: '03:00', keep_days: 90 });
+        const lakeRuns = ref([]);
+        const loadLakeSched = async () => {
+          if (!lakeConnId.value) return;
+          try {
+            const res = await fetch(`/api/lake/schedule?conn_id=${lakeConnId.value}`);
+            if (res.ok) {
+              const d = await res.json();
+              lakeSched.value = {
+                enabled: !!(d.schedule || {}).enabled,
+                run_at: (d.schedule || {}).run_at || '03:00',
+                keep_days: (d.schedule || {}).keep_days || 90,
+              };
+              lakeRuns.value = d.runs || [];
+            }
+          } catch (e) { /* 忽略 */ }
+        };
+        const saveLakeSched = async () => {
+          if (!lakeConnId.value) return alert('请先选择 DuckLake 连接');
+          try {
+            const res = await fetch('/api/lake/schedule', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_id: lakeConnId.value, ...lakeSched.value }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              alert('保存失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            alert('✅ 定时清理设置已保存' + (lakeSched.value.enabled ? `（每天 ${lakeSched.value.run_at} 执行）` : '（未启用）'));
+          } catch (e) {
+            alert('保存失败: ' + e);
+          }
+        };
+        const clearLakeRuns = async () => {
+          if (!confirm('清空全部维护执行记录？')) return;
+          await fetch('/api/lake/runs', { method: 'DELETE' });
+          await loadLakeSched();
+        };
+
         // --- 时间旅行：运行产出数据查看（DuckLake 目标） ---
         const tfLakeVisible = ref(false);
         const tfLake = ref(null);
         const tfLakeVersion = ref(null);
+        const tfLakeTable = ref('');       // 当前查看的表：output:{model_key} / input:{alias}
         const tfLakeError = ref('');
         const tfLakeCopied = ref(false);
         // 弹窗内的完整查询 SQL（复制到 SQL 工作台取全量；别名缺省 db{连接id}）
@@ -6949,6 +7201,7 @@
           tfLake.value = null;
           tfLakeError.value = '';
           tfLakeVersion.value = null;
+          tfLakeTable.value = '';
           await loadTfLakeData(r.id);
         };
         const loadTfLakeData = async (runId) => {
@@ -6957,6 +7210,7 @@
           tfLakeError.value = '';
           try {
             let url = `/api/transform/runs/${rid}/lake-data?limit=100`;
+            if (tfLakeTable.value) url += `&view=${encodeURIComponent(tfLakeTable.value)}`;
             if (tfLakeVersion.value != null) url += `&version=${tfLakeVersion.value}`;
             const res = await fetch(url);
             const d = await res.json().catch(() => ({}));
@@ -6965,6 +7219,7 @@
               return;
             }
             tfLake.value = d;
+            tfLakeTable.value = d.view;
             tfLakeVersion.value = d.version;
           } catch (e) {
             tfLakeError.value = String(e);
@@ -7004,7 +7259,7 @@
           doExport, onRestoreFile, doRestore,
           getConnName, gotoConn, gotoFailure, flashRunId, statusBadge, statusText, openTask,
           triggerOneTable, copyTableCurl,
-          toggleTable, testConnection, triggerSync, copyCurl, copyTfCurl,
+          toggleTable, deleteTableConfig, testConnection, triggerSync, copyCurl, copyTfCurl,
           openEditConn, saveEditConn, openDeleteConn, confirmDeleteConn,
           tfTasks, tfVisible, tfEditId, tfSaving, tfEditorMsg, tfBusyId, tfHistoryId, tfRuns,
           tfSrcExpanded, toggleTfSrc,
@@ -7033,8 +7288,11 @@
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
           fileSetVisible, fileSetConn, fileSetFiles, fsUploading, fsMsg, fsForm, fsPreview,
           openFileSet, uploadFileSet, previewFileSet, deleteFileSet, fmtBytes, tfConnType,
-          tfLakeVisible, tfLake, tfLakeVersion, tfLakeError, openTfLakeData, loadTfLakeData,
+          tfLakeVisible, tfLake, tfLakeVersion, tfLakeTable, tfLakeError, openTfLakeData, loadTfLakeData,
           tfLakeSql, tfLakeCopied, copyTfLakeSql,
+          lakeConnId, lakeOverview, lakeKeepDays, lakeResult, lakeBusy, lakeConns,
+          openLakeMaint, loadLakeOverview, runLakeExpire, confirmLakeExpire,
+          lakeSched, lakeRuns, loadLakeSched, saveLakeSched, clearLakeRuns,
           wbInited, wbTabs, wbActive, wbTree, wbHistory, wbHistoryOpen,
           wbTreeW, wbTreeCollapsed, toggleWbTree, startWbTreeResize,
           wbPickerVisible, wbPickerFor, wbPickerSel, wbPickerAlias, wbPickerSaving,

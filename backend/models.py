@@ -273,6 +273,27 @@ def init_db():
         file_size INTEGER DEFAULT 0,
         created_at TEXT NOT NULL
     );
+
+    -- 21. 湖仓维护定时配置（DuckLake 快照保留期清理，每连接一行）
+    CREATE TABLE IF NOT EXISTS lake_maint_schedule (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id INTEGER NOT NULL,
+        keep_days INTEGER DEFAULT 90,
+        run_at TEXT DEFAULT '03:00',      -- 每天执行时刻 HH:MM
+        enabled INTEGER DEFAULT 0
+    );
+
+    -- 22. 湖仓维护执行记录（定时/手动清理留存）
+    CREATE TABLE IF NOT EXISTS lake_maint_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        conn_id INTEGER NOT NULL,
+        started_at TEXT NOT NULL,
+        keep_days INTEGER DEFAULT 90,
+        status TEXT DEFAULT 'SUCCESS',
+        message TEXT DEFAULT '',
+        steps TEXT DEFAULT '[]',
+        duration REAL DEFAULT 0
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",

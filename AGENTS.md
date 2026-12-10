@@ -197,6 +197,13 @@ POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；�
 （JSON 附件下载，可选源库/目标库/同步任务（含表配置），运行日志不随备份；with_secrets 默认 true 附带 .env 凭据）；
 POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替换现有配置，先校验后执行、校验不通过整体拒绝，
 被删除任务的运行日志一并清理、保留任务日志跟随 ID 保留）
+**湖仓维护（`/api/lake/*`，DuckLake）**：GET `/overview?conn_id=`（快照数/时间范围/表行数）、
+POST `/expire` {conn_id, keep_days, dry_run}（快照保留期清理：expire_snapshots + cleanup_old_files +
+delete_orphaned_files，dry_run 预览；实际执行留存记录）、GET/POST `/schedule`（每连接定时清理配置：
+HH:MM + 保留天数 + 启用，后台线程每天执行、当天去重、启动自动恢复）、GET/DELETE `/runs`（执行记录）；
+界面在系统管理「湖仓维护」
+**表配置删除**：DELETE `/api/task-tables/{id}`（删除表配置行并连带清理该表的运行日志明细，
+批次日志保留）——停用后可删（前端任务详情表行 🗑 按钮）
 **运行看板**：GET `/api/dashboard/overview?date=`（只读统计：当日批次成败、增量/全量处理行数与耗时、
 耗时 TOP5、资产概览含类型分布、**当日失败任务明细** failures（含任务级初始化失败，错误从日志提取）；date 缺省当天）
 **性能统计**：GET `/api/dashboard/performance?range=day|7d|30d`（三阶段耗时/行数/行速、
@@ -247,6 +254,12 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
   同步任务可写 DuckLake（full=事务覆盖、增量=事务 Upsert 临时表键中转、mssql GBK 列 UDF 引擎内解码），
   转换任务可读写 DuckLake（输入自动本地物化、输出走发布器），审计字段保留、每事务留快照可时间旅行；
   已实测：mssql 源 14.5 万行跨库全量 + 增量 Upsert + 转换 UPSERT 发布；连接测试/表字段发现复用现有探针
+- **明细版本化链路（2026-12）**：开票明细 源→DuckLake（任务21 full）→分发数仓（任务22 full，
+  BI 表名 ods_invdb_invdata_view_for_iiim 不变；旧任务8的表已禁用防双写）；物料分类→湖仓（任务23）；
+  转换任务 #10 输入 invdata/fit 改读湖仓（marketqty 保持 PG）——指标可回溯"当时明细"：
+  指标发布快照是全库版本锚点，明细表 AT (VERSION => 锚点) 即同期明细；运行历史「⏱ 当时数据」
+  弹窗支持**选表**（产出/输入，DuckLake 表才有历史）+ 版本切换 + 完整 SQL 复制；
+  湖仓维护（/api/lake/*，系统管理页）：快照保留期清理（expire + cleanup + orphaned，dry_run 预览）
 - **可选输入 allow_missing（2026-12 新增）**：transform_sources.allow_missing + placeholder_columns
   （占位列定义 `year VARCHAR, month VARCHAR`）——源表不存在时按占位列定义建空表注册，
   支撑增量模型自引用输出表（dbt {{this}}）首跑场景；界面输入卡片有开关（「可选输入」）。

@@ -303,6 +303,43 @@ def gbk_decode_expr(col: str) -> str:
             f"THEN gbk_decode({mojibake_blob_expr(col)}) ELSE {q} END AS {q}")
 
 
+# MSSQL_ 包装类型 → duckdb 原生类型（ducklake/parquet 不识别包装类型，
+# 会报 "Unsupported user-defined type"，写入前需 CAST 归一）
+_MSSQL_NATIVE = {
+    "NVARCHAR": "VARCHAR", "NCHAR": "VARCHAR", "VARCHAR": "VARCHAR", "CHAR": "VARCHAR",
+    "NTEXT": "VARCHAR", "TEXT": "VARCHAR",
+    "BIT": "BOOLEAN", "TINYINT": "SMALLINT", "INT": "INTEGER", "BIGINT": "BIGINT",
+    "FLOAT": "DOUBLE", "REAL": "FLOAT",
+    "MONEY": "DECIMAL(19,4)", "SMALLMONEY": "DECIMAL(19,4)",
+    "DATETIME": "TIMESTAMP", "SMALLDATETIME": "TIMESTAMP", "DATETIME2": "TIMESTAMP",
+    "DATETIMEOFFSET": "TIMESTAMP", "DATE": "DATE", "TIME": "TIME",
+    "UNIQUEIDENTIFIER": "VARCHAR", "SQL_VARIANT": "VARCHAR", "XML": "VARCHAR",
+    "BINARY": "BLOB", "VARBINARY": "BLOB", "IMAGE": "BLOB",
+}
+
+
+def _mssql_native_type(ts: str) -> str:
+    """MSSQL_NVARCHAR(30) -> VARCHAR；MSSQL_NUMERIC(38,4) -> DECIMAL(38,4)"""
+    body = str(ts)[len("MSSQL_"):]
+    base = body.split("(")[0].strip().upper()
+    if base in ("NUMERIC", "DECIMAL"):
+        return "DECIMAL" + body[len(base):] if "(" in body else "DECIMAL(38,18)"
+    return _MSSQL_NATIVE.get(base, "VARCHAR")   # 未知包装类型兜底 VARCHAR
+
+
+def ducklake_native_casts(con, rel: str) -> dict:
+    """检测关系中需要归一的 MSSQL_ 包装列 → {列名: 原生类型}（写 ducklake 前 CAST 用）"""
+    out = {}
+    try:
+        for row in con.execute(f"DESCRIBE SELECT * FROM {rel}").fetchall():
+            name, ty = row[0], str(row[1])
+            if ty.upper().startswith("MSSQL_"):
+                out[name] = _mssql_native_type(ty)
+    except Exception:
+        pass   # 元数据探测失败不阻塞（无包装列时按原样写）
+    return out
+
+
 def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
                       non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
     """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存。
@@ -452,9 +489,18 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                 if decode_in_duckdb:
                     from backend.transform_engine import register_gbk_udf
                     register_gbk_udf(con)
-                # 业务列投影（ducklake 目标的乱码列在投影处值级守卫解码）
-                cols_sel = ", ".join(
-                    gbk_decode_expr(c) if c in non_uni and decode_in_duckdb else qid(c) for c in cols)
+                # 业务列投影：ducklake 目标乱码列值级守卫解码 + MSSQL_ 包装列 CAST 归一
+                # （MSSQL_NVARCHAR 等包装类型 ducklake 不识别，报 Unsupported user-defined type）
+                native_casts = ducklake_native_casts(con, src_empty) if ducklake_dst else {}
+
+                def _col_expr(c):
+                    if c in non_uni and decode_in_duckdb:
+                        return gbk_decode_expr(c)
+                    if c in native_casts:
+                        return f"CAST({qid(c)} AS {native_casts[c]}) AS {qid(c)}"
+                    return qid(c)
+
+                cols_sel = ", ".join(_col_expr(c) for c in cols)
                 select_with_audit = (f"{cols_sel}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
                                      f"TIMESTAMP '{sync_ts}' AS {ut_col}")
 

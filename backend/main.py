@@ -8,7 +8,7 @@ from backend.models import init_db, get_db
 from backend.engine import run_task, run_reorg, attach_mssql_db
 import hashlib, hmac, os, secrets, threading, time, duckdb
 from datetime import datetime, timedelta
-from backend.engine import render_env, qts, tsql_literal, split_src_name
+from backend.engine import render_env, qts, tsql_literal, split_src_name, norm_ident
 import re
 from dotenv import set_key, unset_key, load_dotenv, dotenv_values
 
@@ -49,6 +49,8 @@ from backend.workbench import router as workbench_router  # noqa: E402
 app.include_router(workbench_router)
 from backend.filesets import router as filesets_router  # noqa: E402
 app.include_router(filesets_router)
+from backend.lake import router as lake_router  # noqa: E402
+app.include_router(lake_router)
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
@@ -260,6 +262,9 @@ def on_startup():
     # 资产库迁移（幂等）：现有转换配置自动登记 SOURCE/MODEL 资产、字段说明上移
     from backend.assets import migrate_assets
     migrate_assets()
+    # 湖仓维护定时清理（后台线程，按 lake_maint_schedule 每天 HH:MM 执行）
+    from backend.lake import start_lake_scheduler
+    start_lake_scheduler()
 
 # 托管单文件前端页面
 @app.get("/")
@@ -673,6 +678,27 @@ def toggle_table(table_id: int, req: ToggleTableReq):
     db.commit()
     db.close()
     return {"id": table_id, "enabled": req.enabled}
+
+
+@app.delete("/api/task-tables/{table_id}")
+def delete_task_table(table_id: int):
+    """删除表配置行：连带清理该表的运行日志明细（批次级日志保留）"""
+    db = get_db()
+    try:
+        tbl = db.execute("SELECT * FROM task_tables WHERE id = ?", (table_id,)).fetchone()
+        if not tbl:
+            raise HTTPException(status_code=404, detail="表配置不存在")
+        # 运行日志明细按「源表 -> 目标表」标签记录（engine 写入时做过 norm_ident）
+        label = f"{norm_ident(tbl['src_table'])} -> {norm_ident(tbl['dst_table'])}"
+        n = db.execute(
+            "DELETE FROM task_run_details WHERE table_name = ? AND run_id IN "
+            "(SELECT id FROM task_runs WHERE task_id = ?)",
+            (label, tbl["task_id"])).rowcount
+        db.execute("DELETE FROM task_tables WHERE id = ?", (table_id,))
+        db.commit()
+        return {"id": table_id, "message": f"表配置已删除，连带清理 {n} 条运行日志"}
+    finally:
+        db.close()
 
 
 @app.post("/api/connections")

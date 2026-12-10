@@ -41,6 +41,7 @@ from backend.engine import (
     src_relation,
     non_uni_columns,
     gbk_decode_expr,
+    ducklake_native_casts,
     table_exists,
     _is_non_unicode,
 )
@@ -751,7 +752,13 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
         stg_ref = qname(dst_alias, dst_schema, stg_name)
 
     ct_col, ut_col = qid("duckengine_createtime"), qid("duckengine_updatetime")
-    cols_str = ", ".join(qid(c) for c in col_names)
+    # ducklake 目标：MSSQL_ 包装类型列 CAST 归一（包装类型 ducklake 不识别）
+    cast_map = ducklake_native_casts(con, result_table) if is_lake else {}
+
+    def _qcol(c):
+        return f"CAST({qid(c)} AS {cast_map[c]}) AS {qid(c)}" if c in cast_map else qid(c)
+
+    cols_str = ", ".join(_qcol(c) for c in col_names)
     cols_with_audit = f"{cols_str}, {ct_col}, {ut_col}" if with_audit else cols_str
     select_with_audit = (f"{cols_str}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
                          f"TIMESTAMP '{sync_ts}' AS {ut_col}") if with_audit else cols_str
@@ -801,7 +808,9 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
                 if with_audit:
                     # 老记录保留原 createtime（与同步引擎 Upsert 语义一致）
                     join_be = " AND ".join(f"b.{qid(k)} = e.{qid(k)}" for k in key_columns)
-                    b_cols = ", ".join(f"b.{qid(c)}" for c in col_names)
+                    b_cols = ", ".join(
+                        (f"CAST(b.{qid(c)} AS {cast_map[c]}) AS {qid(c)}" if c in cast_map
+                         else f"b.{qid(c)}") for c in col_names)
                     con.execute(
                         f"CREATE OR REPLACE TEMP TABLE __existing_ct AS "
                         f"SELECT {pk_str}, {ct_col} FROM {dst_ref} AS t "
