@@ -294,6 +294,15 @@ def init_db():
         steps TEXT DEFAULT '[]',
         duration REAL DEFAULT 0
     );
+
+    -- 23. SQL 工作台保存的 SQL 文件（备查 / 复用）
+    CREATE TABLE IF NOT EXISTS workbench_sql_files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        sql_text TEXT NOT NULL,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",

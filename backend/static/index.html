@@ -14,6 +14,8 @@
   <script src="/static/vendor/codemirror/codemirror.min.js"></script>
   <script src="/static/vendor/codemirror/sql.min.js"></script>
   <script src="/static/vendor/codemirror/show-hint.min.js"></script>
+  <script src="/static/vendor/codemirror/matchbrackets.min.js"></script>
+  <script src="/static/vendor/codemirror/closebrackets.min.js"></script>
   <script src="/static/vendor/codemirror/sql-formatter.min.js"></script>
   <script src="/static/vendor/force-graph.min.js"></script>
   <script src="/static/vendor/xlsx.full.min.js"></script>
@@ -22,6 +24,9 @@
     .CodeMirror-selected { background: rgba(99, 102, 241, 0.32) !important; }
     .CodeMirror-focused .CodeMirror-selected { background: rgba(99, 102, 241, 0.45) !important; }
     .CodeMirror-line::selection, .CodeMirror-line span::selection { background: rgba(99, 102, 241, 0.45); }
+    /* 括号配对高亮（点击/光标定位括号时显示关联括号） */
+    .CodeMirror-matchingbracket { color: #22c55e !important; background: rgba(34, 197, 94, 0.22); border-radius: 2px; font-weight: bold; }
+    .CodeMirror-nonmatchingbracket { color: #f43f5e !important; background: rgba(244, 63, 94, 0.22); border-radius: 2px; font-weight: bold; }
   </style>
   <style>
     /* SQL 自动补全下拉（暗色适配 + 分类标识） */
@@ -1723,6 +1728,8 @@
             </button>
             <button @click="newWbTab" class="px-2 py-1.5 text-xs text-slate-500 hover:text-indigo-500 transition whitespace-nowrap">＋ 新建</button>
             <div class="ml-auto flex items-center gap-1.5 shrink-0">
+              <button @click="openSqlFiles"
+                class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📂 SQL 文件</button>
               <button @click="toggleWbHistory"
                 class="px-2.5 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800 transition">🕑 查询历史</button>
             </div>
@@ -1745,6 +1752,9 @@
                   class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition">■ 停止</button>
                 <button @click="formatWbSql(t)"
                   class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">格式化</button>
+                <button @click="wbDialectVisible = true"
+                  class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                  title="SQL Server / MySQL / PostgreSQL → DuckDB 语法对照">📚 方言速查</button>
                 <button @click="exportWbCsv(t)"
                   class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">导出 CSV</button>
                 <button @click="exportWbExcel(t)"
@@ -1793,7 +1803,7 @@
                       已达 10 万行上限仍截断（请聚合 / 分批 / 导出）
                     </span>
                     <span v-else-if="t.fullFetched" class="text-emerald-600 dark:text-emerald-400 shrink-0">已获取全部</span>
-                    <span v-if="t.result.error" class="text-rose-600 truncate">{{ t.result.error }}</span>
+                    <span v-if="t.result.error" class="text-rose-600 shrink-0">⚠ 错误（见下方完整信息）</span>
                     <button @click="runWbFull(t)" :disabled="t.running"
                       class="ml-auto shrink-0 px-2 py-0.5 rounded border border-indigo-300 dark:border-indigo-700 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/40 disabled:opacity-50 transition"
                       title="重新查询并取回全部结果行（上限 10 万行）">⬇ 获取全量</button>
@@ -1814,6 +1824,19 @@
                   </template>
                   <span v-else-if="t.running" class="text-amber-600">查询执行中…</span>
                   <span v-else class="text-slate-400">Ctrl+Enter 运行 · Ctrl+Space 自动补全 · 严格只读</span>
+                </div>
+                <!-- 完整错误信息（换行展示，不再截断） -->
+                <div v-if="t.result && t.result.error"
+                  class="px-3 py-2 border-b border-rose-100 dark:border-rose-900/50 bg-rose-50/60 dark:bg-rose-950/30 max-h-44 overflow-y-auto">
+                  <pre class="text-[11px] font-mono text-rose-700 dark:text-rose-300 whitespace-pre-wrap break-words leading-relaxed">{{ t.result.error }}</pre>
+                </div>
+                <!-- 方言提示（报错时自动给出 DuckDB 写法建议） -->
+                <div v-if="t.dialectHints && t.dialectHints.length"
+                  class="px-3 py-2 border-b border-amber-100 dark:border-amber-900/50 bg-amber-50/60 dark:bg-amber-950/30 text-[11px] text-amber-700 dark:text-amber-300">
+                  <div class="font-medium">📚 方言提示（DuckDB 写法建议，命中 {{ t.dialectHints.length }} 处）——详细对照点工具栏「方言速查」</div>
+                  <div v-for="(h, hi) in t.dialectHints.slice(0, 8)" :key="hi" class="mt-0.5">
+                    第 {{ h.line }} 行 <b class="font-mono">{{ h.name }}</b> → {{ h.tip }}
+                  </div>
                 </div>
                 <div class="flex-1 overflow-auto">
                   <table v-if="t.result && t.result.columns.length" class="w-full text-xs font-mono">
@@ -2228,8 +2251,12 @@
                   <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
                     <div class="text-[10px] text-slate-400">表</div>
                     <div class="text-xs text-slate-700 dark:text-slate-200 mt-1">
-                      <div v-for="t in lakeOverview.tables" :key="t.schema + t.table" class="truncate">
-                        {{ t.schema }}.{{ t.table }} <span class="text-slate-400">{{ t.rows === null ? '' : fmtRows(t.rows) + ' 行' }}</span>
+                      <div v-for="t in lakeOverview.tables" :key="t.schema + t.table"
+                        class="flex items-center gap-1 py-0.5">
+                        <span class="truncate">{{ t.schema }}.{{ t.table }}</span>
+                        <span class="text-slate-400 shrink-0">{{ t.rows === null ? '' : fmtRows(t.rows) + ' 行' }}</span>
+                        <button @click="dropLakeTable(t)" title="删除该湖仓表（旧快照保留期内可恢复）"
+                          class="ml-auto shrink-0 px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-900 text-rose-500 text-[10px] hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
                       </div>
                     </div>
                   </div>
@@ -2263,6 +2290,53 @@
                       剩余快照：{{ lakeResult.snapshot_count_now }}
                     </div>
                   </div>
+                </div>
+
+                <!-- 按条件删除行（受控删行） -->
+                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
+                  <div class="flex items-center gap-2">
+                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">按条件删除行</div>
+                    <span class="text-[10px] text-slate-400">先预览影响行数，确认后执行；删除是快照事务，删错可按旧版本恢复</span>
+                  </div>
+                  <select v-model="lakeDel.table"
+                    class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                    <option value="" disabled>选择要删行的表</option>
+                    <option v-for="t in (lakeOverview?.tables || [])" :key="t.schema + t.table" :value="t.schema + '.' + t.table">
+                      {{ t.schema }}.{{ t.table }}（{{ t.rows === null ? '?' : fmtRows(t.rows) }} 行）
+                    </option>
+                  </select>
+                  <textarea v-model="lakeDel.where" rows="2"
+                    placeholder="WHERE 条件（不含 WHERE 关键字），如：&quot;year&quot; = '2023' AND &quot;month&quot; = '01' ；清空整表写 1=1"
+                    class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+                  <div class="flex items-center gap-2">
+                    <button @click="previewLakeDelete" :disabled="lakeDel.busy"
+                      class="px-3.5 py-1.5 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览影响</button>
+                    <button v-if="lakeDel.preview" @click="confirmLakeDelete" :disabled="lakeDel.busy"
+                      class="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition disabled:opacity-50">
+                      删除 {{ fmtRows(lakeDel.preview.affected) }} 行
+                    </button>
+                  </div>
+                  <div v-if="lakeDel.preview" class="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/30 p-3 space-y-2">
+                    <div class="text-xs text-amber-700 dark:text-amber-300">
+                      将删除 <b>{{ fmtRows(lakeDel.preview.affected) }}</b> 行（全表 {{ fmtRows(lakeDel.preview.total_rows) }} 行）
+                    </div>
+                    <div v-if="lakeDel.preview.sample && lakeDel.preview.sample.length" class="overflow-x-auto">
+                      <table class="w-full text-[10px] font-mono">
+                        <thead>
+                          <tr class="text-slate-500">
+                            <th v-for="c in lakeDel.preview.columns" :key="c.name" class="px-2 py-1 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c.name }}</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          <tr v-for="(row, ri) in lakeDel.preview.sample" :key="ri" class="border-b border-slate-100 dark:border-slate-800/60">
+                            <td v-for="(v, ci) in row" :key="ci" class="px-2 py-0.5 whitespace-nowrap max-w-[160px] truncate"
+                              :class="v === null ? 'text-slate-400 italic' : ''">{{ v === null ? 'NULL' : v }}</td>
+                          </tr>
+                        </tbody>
+                      </table>
+                    </div>
+                  </div>
+                  <div v-if="lakeDel.result" class="text-xs rounded-lg px-3 py-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">{{ lakeDel.result }}</div>
                 </div>
 
                 <!-- 定时清理 -->
@@ -3481,6 +3555,106 @@
       </div>
     </div>
 
+        <!-- ==================== SQL 文件（备查 / 复用） ==================== -->
+    <div v-if="sqlFilesVisible" class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="sqlFilesVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">📂 SQL 文件（保存备查 / 随时调用）</h3>
+          <button @click="sqlFilesVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+          <input v-model="sqlFileName" placeholder="文件名（缺省=当前时间）"
+            class="flex-1 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+          <button @click="saveSqlFile"
+            class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition shrink-0">💾 保存当前标签的 SQL</button>
+        </div>
+        <div class="max-h-[52vh] overflow-y-auto">
+          <div v-if="!sqlFiles.length" class="py-10 text-center text-sm text-slate-400">还没有保存的 SQL</div>
+          <div v-for="f in sqlFiles" :key="f.id"
+            class="px-6 py-2.5 border-b border-slate-100 dark:border-slate-800/70 flex items-center gap-2 hover:bg-slate-50 dark:hover:bg-slate-800/40">
+            <div class="min-w-0 flex-1">
+              <div class="text-sm text-slate-800 dark:text-slate-200 truncate">{{ f.name }}</div>
+              <div class="text-[10px] text-slate-400">{{ f.updated_at }} · {{ (f.sql_text || '').split('\n').length }} 行</div>
+            </div>
+            <button @click="openSqlFile(f)"
+              class="px-2.5 py-1 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition shrink-0">打开</button>
+            <button @click="overwriteSqlFile(f)" title="用当前编辑器内容覆盖该文件"
+              class="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0">覆盖</button>
+            <button @click="deleteSqlFile(f)"
+              class="px-2.5 py-1 rounded border border-rose-200 dark:border-rose-900 text-rose-500 text-xs hover:bg-rose-50 dark:hover:bg-rose-950/50 transition shrink-0">删除</button>
+          </div>
+        </div>
+        <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <span class="text-[10px] text-slate-400">「打开」填入当前查询标签；「覆盖」用当前编辑器内容更新该文件</span>
+          <button @click="sqlFilesVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== SQL 方言速查（→ DuckDB） ==================== -->
+    <div v-if="wbDialectVisible" class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="wbDialectVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-5xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">📚 SQL 方言速查（SQL Server / MySQL / PostgreSQL → DuckDB）</h3>
+          <button @click="wbDialectVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="max-h-[68vh] overflow-y-auto p-4">
+          <table class="w-full text-xs">
+            <thead>
+              <tr class="text-slate-500 text-left">
+                <th class="px-2.5 py-2 font-semibold rounded-tl-lg">场景</th>
+                <th class="px-2.5 py-2 font-semibold">SQL Server (T-SQL)</th>
+                <th class="px-2.5 py-2 font-semibold">MySQL</th>
+                <th class="px-2.5 py-2 font-semibold">PostgreSQL</th>
+                <th class="px-2.5 py-2 font-semibold rounded-tr-lg bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300">DuckDB ✓</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in WB_DIALECT_ROWS" :key="r[0]" class="border-t border-slate-100 dark:border-slate-800/70">
+                <td class="px-2.5 py-1.5 text-slate-500 whitespace-nowrap">{{ r[0] }}</td>
+                <td class="px-2.5 py-1.5 font-mono text-slate-700 dark:text-slate-300">{{ r[1] }}</td>
+                <td class="px-2.5 py-1.5 font-mono text-slate-700 dark:text-slate-300">{{ r[2] }}</td>
+                <td class="px-2.5 py-1.5 font-mono text-slate-700 dark:text-slate-300">{{ r[3] }}</td>
+                <td class="px-2.5 py-1.5 font-mono text-indigo-700 dark:text-indigo-300 bg-indigo-50/50 dark:bg-indigo-950/30">{{ r[4] }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="mt-5">
+            <div class="text-xs font-semibold text-slate-600 dark:text-slate-300 mb-2">⏱ 时间旅行（DuckLake 专属：查历史版本 / 恢复删除）</div>
+            <table class="w-full text-xs">
+              <thead>
+                <tr class="text-slate-500 text-left">
+                  <th class="px-2.5 py-1.5 font-semibold w-40">场景</th>
+                  <th class="px-2.5 py-1.5 font-semibold bg-indigo-50 dark:bg-indigo-950/40 text-indigo-700 dark:text-indigo-300 rounded-tr-lg">DuckDB / DuckLake 写法</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in WB_TIMETRAVEL_ROWS" :key="r[0]" class="border-t border-slate-100 dark:border-slate-800/70">
+                  <td class="px-2.5 py-1.5 text-slate-500">{{ r[0] }}</td>
+                  <td class="px-2.5 py-1.5 font-mono text-indigo-700 dark:text-indigo-300 bg-indigo-50/40 dark:bg-indigo-950/20">{{ r[1] }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="text-[10px] text-slate-400 mt-1.5">
+              ⚠ 快照函数的目录名是<b>字符串参数</b>（ducklake_snapshots('db19')）；只有<b>表</b>用别名.schema.表 引用。
+              VERSION = 全库快照号（不是单表版本），表须在该快照已创建；快照过期清理后不可恢复。
+            </div>
+          </div>
+          <div class="text-[11px] text-slate-400 mt-3 leading-relaxed">
+            💡 报错时工作台会自动给「方言提示」（在结果区上方黄色条）；写转换任务 SQL 时校验也会提示。
+            DuckDB 对 <b>CAST / :: / substr / COALESCE / LIMIT</b> 等跨库通用写法都兼容，优先用通用写法可少踩方言差异。
+          </div>
+        </div>
+        <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+          <button @click="wbDialectVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
+        </div>
+      </div>
+    </div>
+
     <!-- ==================== 文件数据集管理弹窗 ==================== -->
     <div v-if="fileSetVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
       <div class="absolute inset-0 bg-black/50" @click="fileSetVisible = false"></div>
@@ -4419,6 +4593,7 @@
               const cm = CodeMirror.fromTextArea(el, {
                 mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
                 tabSize: 2, indentWithTabs: false, lineWrapping: true,
+                matchBrackets: true, autoCloseBrackets: true,
                 hint: tfSqlHint,
                 extraKeys: {
                   'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
@@ -4530,6 +4705,16 @@
           { re: /\bdatediff\s*\(/gi, name: 'DATEDIFF', tip: "DuckDB 用 date_diff('day', a, b)" },
           { re: /\bcharindex\s*\(/gi, name: 'CHARINDEX', tip: 'DuckDB 用 strpos(haystack, needle)' },
           { re: /\bconvert\s*\(/gi, name: 'CONVERT', tip: 'DuckDB 用 CAST(x AS type)，注意参数顺序相反' },
+          { re: /\btry_convert\s*\(/gi, name: 'TRY_CONVERT', tip: 'DuckDB 用 try_cast(x AS type)' },
+          { re: /\blen\s*\(/gi, name: 'LEN', tip: 'DuckDB 用 length(x)' },
+          { re: /\biif\s*\(/gi, name: 'IIF', tip: 'DuckDB 用 if(条件, a, b) 或 CASE WHEN' },
+          { re: /\bto_char\s*\(/gi, name: 'TO_CHAR', tip: "DuckDB 用 strftime(ts, '%Y-%m-%d')" },
+          { re: /\bto_date\s*\(/gi, name: 'TO_DATE', tip: "DuckDB 用 strptime(s, fmt) 或 CAST(s AS DATE)" },
+          { re: /\bstuff\s*\(/gi, name: 'STUFF', tip: 'DuckDB 用 substring_replace(原串, 新串, 起, 长)' },
+          { re: /\bcast\s*\(\s*[a-z_][a-z0-9_]*(\s*\([^)]*\))?\s*,/gi, name: 'CAST(type, x) 参数顺序', tip: 'DuckDB 的写法是 CAST(x AS type)——类型放后面' },
+          { re: /['"]\s*\+|\+\s*['"]/g, name: "'+' 字符串拼接", tip: 'DuckDB 字符串拼接用 ||（+ 仅做数值加法）' },
+          { re: /\\\\/g, name: '转义疑似双重转义（dbt 迁移常见）', tip: "DuckDB 字符串里 \\\\. 会变成正则'匹配反斜杠'导致提取落空；正则里的点建议写 [.] 免转义" },
+          { re: /\{%\s*\w+|\{\{\s*\w+/g, name: 'Jinja 模板（dbt）', tip: '工作台/转换是静态 SQL：is_incremental 改用 hist 判断，{{变量}} 需先展开成字面量' },
           { re: /\brownum\b/gi, name: 'ROWNUM', tip: 'DuckDB 用 row_number() OVER (...) 或 LIMIT' },
           { re: /\btop\s+\d+\b/gi, name: 'TOP n', tip: 'DuckDB 用 LIMIT n' },
           { re: /\blimit\s+\d+\s*,\s*\d+/gi, name: 'LIMIT x, y（MySQL 分页）', tip: 'DuckDB 用 LIMIT y OFFSET x' },
@@ -4569,6 +4754,7 @@
             const cm = CodeMirror.fromTextArea(el, {
               mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
               tabSize: 2, indentWithTabs: false, lineWrapping: false,
+              matchBrackets: true, autoCloseBrackets: true,
               hint: tfSqlHint,
               extraKeys: {
                 'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
@@ -6761,7 +6947,7 @@
                 name: '查询 ' + (wbTabs.value.length + 1),
                 sid: d.session_id, attached: d.attached,
                 sql: '', result: null, running: false, maxRows: 200, page: 0, pageSize: 20,
-                fullFetched: false, editorH: 220,
+                fullFetched: false, dialectHints: [], editorH: 220,
               };
               wbTabs.value.push(tab);
               wbActive.value = wbTabs.value.length - 1;
@@ -6805,6 +6991,7 @@
             const cm = CodeMirror.fromTextArea(el, {
               mode: 'text/x-sql', theme: 'material-darker', lineNumbers: true,
               tabSize: 2, indentWithTabs: false, lineWrapping: true,
+              matchBrackets: true, autoCloseBrackets: true,
               extraKeys: {
                 'Ctrl-Enter': () => runWb(tab),
                 'Cmd-Enter': () => runWb(tab),
@@ -6902,14 +7089,17 @@
                 openWbPicker(wbTabs.value.indexOf(tab));
               } else {
                 tab.result = { status: 'FAILED', error: msg, columns: [], rows: [], row_count: 0, duration: 0 };
+                tab.dialectHints = dialectHintsFor(sql);   // 报错时给 DuckDB 方言提示
               }
               return;
             }
             tab.result = d;
+            tab.dialectHints = d.status === 'FAILED' ? dialectHintsFor(sql) : [];
             tab.fullFetched = !!(opts && opts.full);
             loadWbHistory();
           } catch (e) {
             tab.result = { status: 'FAILED', error: String(e), columns: [], rows: [], row_count: 0, duration: 0 };
+            tab.dialectHints = dialectHintsFor(sql);
           } finally {
             tab.running = false;
           }
@@ -6999,6 +7189,190 @@
           if (!confirm('清空全部查询历史？')) return;
           await fetch('/api/workbench/history', { method: 'DELETE' });
           loadWbHistory();
+        };
+
+        // --- SQL 方言速查（工作台） ---
+        const wbDialectVisible = ref(false);
+        const WB_DIALECT_ROWS = [
+          ['类型转换', 'CONVERT(type, x) / CAST', 'CAST', 'CAST / x::type', 'CAST(x AS type)（:: 也兼容）'],
+          ['字符串拼接', '+', 'CONCAT() / +', '||', '||（+ 号不拼字符串）'],
+          ['长度', 'LEN()', 'CHAR_LENGTH()', 'LENGTH()', 'length()'],
+          ['空值替换', 'ISNULL()', 'IFNULL()', 'COALESCE()', 'COALESCE() / NULLIF()'],
+          ['取子串', 'SUBSTRING(x, a, b)', 'SUBSTRING / SUBSTR', 'SUBSTRING / SUBSTR', 'substr(x, a, b)'],
+          ['查找位置', 'CHARINDEX(needle, hay)', 'LOCATE(needle, hay)', 'POSITION()', 'strpos(haystack, needle)'],
+          ['当前时间', 'GETDATE()', 'NOW()', 'NOW()', 'now() / current_timestamp'],
+          ['时间加减', 'DATEADD(month, 1, ts)', 'DATE_ADD(ts, INTERVAL 1 MONTH)', "ts + INTERVAL '1 month'", "ts + INTERVAL '1' MONTH"],
+          ['时间差', 'DATEDIFF(day, a, b)', 'TIMESTAMPDIFF()', '-', "date_diff('day', a, b)"],
+          ['格式化时间', 'CONVERT(varchar, ts, 23)', 'DATE_FORMAT()', 'TO_CHAR()', "strftime(ts, '%Y-%m-%d')"],
+          ['字符串转日期', 'CONVERT(datetime, s, 101)', 'STR_TO_DATE()', 'TO_DATE()', "strptime(s, fmt) / CAST(s AS DATE)"],
+          ['日期截断', 'DATEADD(month, DATEDIFF(...))', 'DATE_FORMAT 组合', "date_trunc('month', ts)", "date_trunc('month', ts)"],
+          ['条件表达', 'IIF(cond, a, b)', 'IF(cond, a, b)', 'CASE WHEN', 'if(cond, a, b) / CASE WHEN'],
+          ['聚合拼接', 'STRING_AGG()', 'GROUP_CONCAT()', 'STRING_AGG()', "string_agg(x, ',' ORDER BY ...)"],
+          ['前 N 行', 'SELECT TOP n', 'LIMIT n', 'LIMIT n', 'LIMIT n'],
+          ['分页', 'OFFSET .. FETCH NEXT', 'LIMIT n OFFSET m', 'LIMIT / OFFSET', 'LIMIT n OFFSET m'],
+          ['标识符引用', '[表名]', '`表名`', '"表名"', '"表名"'],
+          ['截断表', 'TRUNCATE TABLE', 'TRUNCATE TABLE', 'TRUNCATE TABLE', 'DELETE FROM 表（无 TRUNCATE）'],
+          ['插入/更新', 'MERGE INTO', 'ON DUPLICATE KEY', 'ON CONFLICT', 'INSERT OR REPLACE / 转换任务 UPSERT'],
+          ['序列/行号', 'ROW_NUMBER() OVER', '窗口函数 / AUTO_INC', 'GENERATE_SERIES', 'generate_series(a, b) / 窗口函数 ✓'],
+        ];
+        // 时间旅行语法（DuckLake 专属；目录别名 db19 以实际挂载为准）
+        const WB_TIMETRAVEL_ROWS = [
+          ['查历史版本', 'SELECT * FROM db19.main.表名 AT (VERSION => 23)'],
+          ['按时间点查', "SELECT * FROM db19.main.表名 AT (TIMESTAMP => '2026-12-08 20:00:00')"],
+          ['快照清单（版本/时间/变更）', "SELECT * FROM ducklake_snapshots('db19') ORDER BY snapshot_id"],
+          ['表的版本变更明细', "SELECT * FROM ducklake_table_changes('db19', 'main', '表名', 20, 23)"],
+          ['两个版本对账', 'SELECT * FROM db19.main.表名 AT (VERSION => 20) EXCEPT SELECT * FROM db19.main.表名 AT (VERSION => 23)'],
+          ['恢复删除的表', 'CREATE TABLE db19.main.表名 AS SELECT * FROM db19.main.表名 AT (VERSION => 删除前版本)'],
+          ['恢复删除的行', 'INSERT INTO db19.main.表名 SELECT * FROM db19.main.表名 AT (VERSION => 删除前版本) WHERE 条件'],
+          ['清理旧快照（维护）', "系统管理 → 湖仓维护 → 快照保留期清理（或 ducklake_expire_snapshots）"],
+        ];
+
+        // --- SQL 文件（备查 / 复用） ---
+        const sqlFilesVisible = ref(false);
+        const sqlFiles = ref([]);
+        const sqlFileName = ref('');
+        const loadSqlFiles = async () => {
+          try {
+            const res = await fetch('/api/workbench/sql-files');
+            if (res.ok) sqlFiles.value = await res.json();
+          } catch (e) { /* 忽略 */ }
+        };
+        const openSqlFiles = async () => {
+          sqlFilesVisible.value = true;
+          await loadSqlFiles();
+        };
+        const _wbCurrentSql = () => {
+          const t = wbTabs.value[wbActive.value];
+          const cm = t && wbCmRegistry.get(t.id);
+          return cm ? cm.getValue() : ((t && t.sql) || '');
+        };
+        const saveSqlFile = async () => {
+          const sql = _wbCurrentSql();
+          if (!sql.trim()) return alert('当前标签没有 SQL 可保存');
+          const name = (sqlFileName.value || '').trim() || ('查询 ' + new Date().toLocaleString());
+          try {
+            const res = await fetch('/api/workbench/sql-files', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name, sql_text: sql }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) return alert('保存失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+            sqlFileName.value = '';
+            await loadSqlFiles();
+          } catch (e) {
+            alert('保存失败: ' + e);
+          }
+        };
+        const openSqlFile = (f) => {
+          const t = wbTabs.value[wbActive.value];
+          if (!t) return alert('请先新建查询标签');
+          const cm = wbCmRegistry.get(t.id);
+          if (cm) { cm.setValue(f.sql_text || ''); cm.focus(); } else t.sql = f.sql_text || '';
+          sqlFilesVisible.value = false;
+        };
+        const overwriteSqlFile = async (f) => {
+          const sql = _wbCurrentSql();
+          if (!sql.trim()) return alert('当前标签没有 SQL');
+          if (!confirm(`用当前编辑器内容覆盖「${f.name}」？`)) return;
+          try {
+            await fetch(`/api/workbench/sql-files/${f.id}`, {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name: f.name, sql_text: sql }),
+            });
+            await loadSqlFiles();
+          } catch (e) {
+            alert('覆盖失败: ' + e);
+          }
+        };
+        const deleteSqlFile = async (f) => {
+          if (!confirm(`删除 SQL 文件「${f.name}」？`)) return;
+          await fetch(`/api/workbench/sql-files/${f.id}`, { method: 'DELETE' });
+          await loadSqlFiles();
+        };
+
+        // --- 湖仓删表（受控入口，工作台保持只读） ---
+        const dropLakeTable = async (t) => {
+          const rows = t.rows === null ? '' : `（${fmtRows(t.rows)} 行）`;
+          if (!confirm(`删除湖仓表 ${t.schema}.${t.table} ${rows}？\n\n旧快照保留期内仍可按版本恢复（时间旅行）。`)) return;
+          try {
+            const res = await fetch('/api/lake/drop-table', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_id: lakeConnId.value, schema_name: t.schema, table: t.table }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              alert('删除失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            alert(d.message || '已删除');
+            if (d.recovery_sql) {
+              const ok = await copyText(d.recovery_sql);
+              alert((d.message || '已删除') + (ok ? '\n\n📋 恢复 SQL 已复制到剪贴板——粘到 SQL 工作台执行即可找回（旧快照保留期内有效）' : '\n\n恢复 SQL：\n' + d.recovery_sql));
+            }
+            await loadLakeOverview();
+            await loadLakeSched();
+          } catch (e) {
+            alert('删除失败: ' + e);
+          }
+        };
+
+        // --- 湖仓删行（预览 → 确认执行） ---
+        const lakeDel = ref({ table: '', where: '', busy: false, preview: null, result: '' });
+        const previewLakeDelete = async () => {
+          if (!lakeDel.value.table) return alert('请选择要删行的表');
+          if (!(lakeDel.value.where || '').trim()) return alert('请填写 WHERE 条件（清空整表写 1=1）');
+          lakeDel.value.busy = true;
+          lakeDel.value.result = '';
+          try {
+            const [sch, tbl] = lakeDel.value.table.split('.');
+            const res = await fetch('/api/lake/delete-rows', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_id: lakeConnId.value, schema_name: sch, table: tbl,
+                                     where: lakeDel.value.where, confirm: false }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              lakeDel.value.preview = null;
+              alert('预览失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            lakeDel.value.preview = d;
+          } catch (e) {
+            alert('预览失败: ' + e);
+          } finally {
+            lakeDel.value.busy = false;
+          }
+        };
+        const confirmLakeDelete = async () => {
+          const p = lakeDel.value.preview;
+          if (!p) return;
+          if (!confirm(`确认删除 ${p.affected} 行？\n\n这是快照事务，删错可按旧版本恢复（时间旅行）。`)) return;
+          lakeDel.value.busy = true;
+          try {
+            const [sch, tbl] = lakeDel.value.table.split('.');
+            const res = await fetch('/api/lake/delete-rows', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_id: lakeConnId.value, schema_name: sch, table: tbl,
+                                     where: lakeDel.value.where, confirm: true }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              alert('删除失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
+              return;
+            }
+            lakeDel.value.result = d.message || '删除完成';
+            if (d.recovery_sql) {
+              const ok = await copyText(d.recovery_sql);
+              if (ok) lakeDel.value.result += '　📋 恢复 SQL 已复制到剪贴板（粘到 SQL 工作台可找回被删的行）';
+            }
+            lakeDel.value.preview = null;
+            await loadLakeOverview();
+            await loadLakeSched();
+          } catch (e) {
+            alert('删除失败: ' + e);
+          } finally {
+            lakeDel.value.busy = false;
+          }
         };
 
         // ==================== 文件数据集（file dataset）管理 ====================
@@ -7292,13 +7666,15 @@
           tfLakeSql, tfLakeCopied, copyTfLakeSql,
           lakeConnId, lakeOverview, lakeKeepDays, lakeResult, lakeBusy, lakeConns,
           openLakeMaint, loadLakeOverview, runLakeExpire, confirmLakeExpire,
-          lakeSched, lakeRuns, loadLakeSched, saveLakeSched, clearLakeRuns,
+          lakeSched, lakeRuns, loadLakeSched, saveLakeSched, clearLakeRuns, dropLakeTable,
+          lakeDel, previewLakeDelete, confirmLakeDelete,
+          sqlFilesVisible, sqlFiles, sqlFileName, openSqlFiles, saveSqlFile, openSqlFile, overwriteSqlFile, deleteSqlFile,
           wbInited, wbTabs, wbActive, wbTree, wbHistory, wbHistoryOpen,
           wbTreeW, wbTreeCollapsed, toggleWbTree, startWbTreeResize,
           wbPickerVisible, wbPickerFor, wbPickerSel, wbPickerAlias, wbPickerSaving,
           openWorkbench, loadWbTree, refreshWbTree, toggleWbNode, wbAliasFor, insertWbText, insertWbTable,
           newWbTab, openWbPicker, applyWbPicker, closeWbTab, switchWbTab,
-          formatWbSql, runWb, runWbFull, cancelWb, startWbResize,
+          formatWbSql, runWb, runWbFull, cancelWb, startWbResize, wbDialectVisible, WB_DIALECT_ROWS, WB_TIMETRAVEL_ROWS,
           wbPageRows, wbPageCount, wbPage, wbPageSize, exportWbCsv, exportWbExcel,
           loadWbHistory, toggleWbHistory, useWbHistory, delWbHistory, clearWbHistory
         };

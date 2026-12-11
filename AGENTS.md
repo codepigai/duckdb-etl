@@ -200,8 +200,13 @@ POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替
 **湖仓维护（`/api/lake/*`，DuckLake）**：GET `/overview?conn_id=`（快照数/时间范围/表行数）、
 POST `/expire` {conn_id, keep_days, dry_run}（快照保留期清理：expire_snapshots + cleanup_old_files +
 delete_orphaned_files，dry_run 预览；实际执行留存记录）、GET/POST `/schedule`（每连接定时清理配置：
-HH:MM + 保留天数 + 启用，后台线程每天执行、当天去重、启动自动恢复）、GET/DELETE `/runs`（执行记录）；
-界面在系统管理「湖仓维护」
+HH:MM + 保留天数 + 启用，后台线程每天执行、当天去重、启动自动恢复）、GET/DELETE `/runs`（执行记录）、
+POST `/drop-table`（受控删表）与 POST `/delete-rows`（受控删行：WHERE 安全扫描 + 预览影响行数/样本 +
+confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本的恢复 SQL，删错粘到工作台即找回，
+快照保留期内有效）并留存记录；界面在系统管理「湖仓维护」（工作台保持严格只读，删除走受控入口）
+**SQL 工作台 SQL 文件**：GET/POST/PUT/DELETE `/api/workbench/sql-files`（保存备查/打开/覆盖/删除，
+落库 workbench_sql_files）；编辑器支持括号配对高亮（matchbrackets）+ 自动闭合 + 报错自动方言提示
+（23 条 MySQL/SQL Server/PG→DuckDB 规则）+「方言速查」（含时间旅行语法）
 **表配置删除**：DELETE `/api/task-tables/{id}`（删除表配置行并连带清理该表的运行日志明细，
 批次日志保留）——停用后可删（前端任务详情表行 🗑 按钮）
 **运行看板**：GET `/api/dashboard/overview?date=`（只读统计：当日批次成败、增量/全量处理行数与耗时、

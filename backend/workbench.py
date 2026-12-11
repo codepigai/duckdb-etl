@@ -343,6 +343,74 @@ def _record_history(sql: str, attached: list, status: str, row_count: int,
 
 
 # ---------------------------------------------------------------------------
+# SQL 文件（备查 / 复用）
+# ---------------------------------------------------------------------------
+
+class SqlFileReq(BaseModel):
+    name: str
+    sql_text: str = ""
+
+
+@router.get("/sql-files")
+def list_sql_files():
+    db = get_db()
+    try:
+        rows = db.execute("SELECT * FROM workbench_sql_files ORDER BY updated_at DESC").fetchall()
+        return [dict(r) for r in rows]
+    finally:
+        db.close()
+
+
+@router.post("/sql-files")
+def create_sql_file(req: SqlFileReq):
+    name = (req.name or "").strip()
+    if not name:
+        raise HTTPException(status_code=400, detail="文件名不能为空")
+    if len(name) > 100:
+        raise HTTPException(status_code=400, detail="文件名过长（≤100 字）")
+    now = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    db = get_db()
+    try:
+        cur = db.execute(
+            "INSERT INTO workbench_sql_files (name, sql_text, created_at, updated_at) VALUES (?,?,?,?)",
+            (name, req.sql_text or "", now, now))
+        db.commit()
+        return {"id": cur.lastrowid, "message": f"SQL 已保存：{name}"}
+    finally:
+        db.close()
+
+
+@router.put("/sql-files/{fid}")
+def update_sql_file(fid: int, req: SqlFileReq):
+    db = get_db()
+    try:
+        row = db.execute("SELECT * FROM workbench_sql_files WHERE id = ?", (fid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="SQL 文件不存在")
+        name = (req.name or "").strip() or row["name"]
+        db.execute("UPDATE workbench_sql_files SET name=?, sql_text=?, updated_at=? WHERE id=?",
+                   (name, req.sql_text or "", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fid))
+        db.commit()
+        return {"id": fid, "message": f"已更新：{name}"}
+    finally:
+        db.close()
+
+
+@router.delete("/sql-files/{fid}")
+def delete_sql_file(fid: int):
+    db = get_db()
+    try:
+        row = db.execute("SELECT name FROM workbench_sql_files WHERE id = ?", (fid,)).fetchone()
+        if not row:
+            raise HTTPException(status_code=404, detail="SQL 文件不存在")
+        db.execute("DELETE FROM workbench_sql_files WHERE id = ?", (fid,))
+        db.commit()
+        return {"ok": True, "message": f"已删除：{row['name']}"}
+    finally:
+        db.close()
+
+
+# ---------------------------------------------------------------------------
 # 查询历史
 # ---------------------------------------------------------------------------
 

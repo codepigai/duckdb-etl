@@ -9,12 +9,12 @@
 import json
 import threading
 import time
-from datetime import datetime
+from datetime import datetime, date
 from fastapi import APIRouter, HTTPException
 from pydantic import BaseModel
 import duckdb
 from backend.models import get_db
-from backend.engine import render_env, attach_ducklake, lake_data_path
+from backend.engine import render_env, attach_ducklake, lake_data_path, qid
 
 router = APIRouter(prefix="/api/lake", tags=["lake"])
 
@@ -136,6 +136,156 @@ def lake_expire(req: ExpireReq):
         if not req.dry_run:
             _record_run(req.conn_id, req.keep_days, "FAILED", str(e)[:500], [], time.time() - t0)
         raise HTTPException(status_code=500, detail=f"维护执行失败: {e}")
+
+
+# ---------------------------------------------------------------------------
+# 定时调度 + 执行记录
+# ---------------------------------------------------------------------------
+
+class DropTableReq(BaseModel):
+    conn_id: int
+    schema_name: str = "main"
+    table: str
+
+
+@router.post("/drop-table")
+def drop_lake_table(req: DropTableReq):
+    """受控删表（替代工作台任意 DDL；工作台保持严格只读）。
+
+    DuckLake 特性：DROP 后旧快照保留期内仍可时间旅行恢复（AT (VERSION => n)），
+    真正物理清除要等快照过期+清理，天然可回滚"""
+    import re as _re
+    table = (req.table or "").strip()
+    schema = (req.schema_name or "main").strip()
+    if not table or not _re.match(r"^[A-Za-z0-9_\u4e00-\u9fa5]+$", table):
+        raise HTTPException(status_code=400, detail="表名不合法")
+    if not _re.match(r"^[A-Za-z0-9_\u4e00-\u9fa5]+$", schema):
+        raise HTTPException(status_code=400, detail="schema 不合法")
+    conn_row = _lake_conn(req.conn_id)
+    con = duckdb.connect()
+    t0 = time.time()
+    try:
+        attach_ducklake(con, render_env(conn_row["dsn"]), lake_data_path(conn_row), "lakeq")
+        try:
+            n = con.execute(
+                f"SELECT COUNT(*) FROM lakeq.{qid(schema)}.{qid(table)}").fetchone()[0]
+        except Exception:
+            raise HTTPException(status_code=404, detail=f"表 {schema}.{table} 不存在")
+        # 删除前的快照号（恢复锚点）
+        v = con.execute("SELECT COALESCE(MAX(snapshot_id), 0) FROM ducklake_snapshots('lakeq')").fetchone()[0]
+        con.execute(f"DROP TABLE lakeq.{qid(schema)}.{qid(table)}")
+        msg = f"删除表 {schema}.{table}（{n} 行）"
+        recovery_sql = (f"CREATE TABLE db{req.conn_id}.{qid(schema)}.{qid(table)} AS "
+                        f"SELECT * FROM db{req.conn_id}.{qid(schema)}.{qid(table)} "
+                        f"AT (VERSION => {int(v)})   -- {msg}；此为删除前版本，粘到 SQL 工作台执行即可恢复")
+        _record_run(req.conn_id, 0, "DROP TABLE", msg,
+                    [{"step": "drop_table", "affected": 1, "recovery_sql": recovery_sql}], time.time() - t0)
+        return {"ok": True, "rows": n, "recovery_sql": recovery_sql,
+                "message": f"{msg}；旧快照保留期内仍可按版本恢复（时间旅行）"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {e}")
+    finally:
+        con.close()
+
+
+class DeleteRowsReq(BaseModel):
+    conn_id: int
+    schema_name: str = "main"
+    table: str
+    where: str = ""          # WHERE 条件（不含 WHERE 关键字）
+    confirm: bool = False    # false=仅预览影响；true=实际执行
+
+
+def _check_where(where: str):
+    """WHERE 条件安全扫描：禁多语句/注释/DDL·DML 关键字（防注入其他语句）"""
+    import re as _re
+    from backend.transform_engine import _strip_sql_literals
+    stripped = _strip_sql_literals(where or "")
+    bad = _re.search(r";|--|/\*|\b(union|insert|update|delete|drop|create|alter|attach|detach|"
+                     r"copy|export|import|pragma|call|set|reset|install|load)\b", stripped, _re.I)
+    if bad:
+        raise HTTPException(status_code=400,
+                            detail=f"条件含不允许的内容：`{bad.group(0)}`（只允许纯 WHERE 条件表达式）")
+
+
+@router.post("/delete-rows")
+def delete_rows(req: DeleteRowsReq):
+    """受控删行（预览 → 确认执行）：按 WHERE 条件删除湖仓表中的行。
+
+    安全设计：WHERE 必填且安全扫描（禁多语句/DDL）；先预览受影响行数+样本，
+    confirm=true 才执行；DuckLake 删除是快照事务——删错可按旧版本恢复（时间旅行）"""
+    import re as _re
+    table = (req.table or "").strip()
+    schema = (req.schema_name or "main").strip()
+    where = (req.where or "").strip()
+    if not table or not _re.match(r"^[A-Za-z0-9_\u4e00-\u9fa5]+$", table):
+        raise HTTPException(status_code=400, detail="表名不合法")
+    if not _re.match(r"^[A-Za-z0-9_\u4e00-\u9fa5]+$", schema):
+        raise HTTPException(status_code=400, detail="schema 不合法")
+    if not where:
+        raise HTTPException(status_code=400, detail="必须填写 WHERE 条件（清空整表可写 1=1）")
+    _check_where(where)
+    conn_row = _lake_conn(req.conn_id)
+    con = duckdb.connect()
+    t0 = time.time()
+    try:
+        attach_ducklake(con, render_env(conn_row["dsn"]), lake_data_path(conn_row), "lakeq")
+        rel = f"lakeq.{qid(schema)}.{qid(table)}"
+        try:
+            total = con.execute(f"SELECT COUNT(*) FROM {rel}").fetchone()[0]
+        except Exception:
+            raise HTTPException(status_code=404, detail=f"表 {schema}.{table} 不存在")
+        try:
+            affected = con.execute(
+                f"SELECT COUNT(*) FROM {rel} WHERE {where}").fetchone()[0]
+        except Exception as e:
+            raise HTTPException(status_code=400, detail=f"WHERE 条件无效: {e}")
+
+        if not req.confirm:
+            # 预览：受影响行数 + 样本
+            try:
+                cols = [{"name": r[0], "type": r[1]} for r in con.execute(
+                    f"DESCRIBE SELECT * FROM {rel}").fetchall()]
+                sample = [[(v.isoformat() if isinstance(v, (datetime, date)) else v)
+                           for v in r] for r in con.execute(
+                    f"SELECT * FROM {rel} WHERE {where} LIMIT 20").fetchall()]
+            except Exception:
+                cols, sample = [], []
+            return {"confirm_required": True, "table": f"{schema}.{table}",
+                    "total_rows": total, "affected": affected,
+                    "columns": cols, "sample": sample,
+                    "message": f"预览：将删除 {affected} 行（全表 {total} 行）；确认后再执行"}
+
+        # 执行删除（快照事务，删错可按旧版本恢复）
+        v = con.execute("SELECT COALESCE(MAX(snapshot_id), 0) FROM ducklake_snapshots('lakeq')").fetchone()[0]
+        con.execute("BEGIN TRANSACTION;")
+        try:
+            con.execute(f"DELETE FROM {rel} WHERE {where}")
+            con.execute("COMMIT;")
+        except Exception:
+            try:
+                con.execute("ROLLBACK;")
+            except Exception:
+                pass
+            raise
+        msg = f"删除 {schema}.{table} 中 {affected} 行（全表 {total} → {total - affected} 行）"
+        recovery_sql = (f"INSERT INTO db{req.conn_id}.{qid(schema)}.{qid(table)} "
+                        f"SELECT * FROM db{req.conn_id}.{qid(schema)}.{qid(table)} "
+                        f"AT (VERSION => {int(v)}) WHERE {where}   -- 删前版本取回被删的行（删除后未再写入同键数据时可直接执行）")
+        _record_run(req.conn_id, 0, "DELETE ROWS", msg,
+                    [{"step": "delete_rows", "affected": affected, "recovery_sql": recovery_sql}],
+                    time.time() - t0)
+        return {"ok": True, "affected": affected, "total_rows": total - affected,
+                "recovery_sql": recovery_sql,
+                "message": f"{msg}；如需找回，旧快照保留期内可按版本恢复（时间旅行）"}
+    except HTTPException:
+        raise
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"删除失败: {e}")
+    finally:
+        con.close()
 
 
 # ---------------------------------------------------------------------------
