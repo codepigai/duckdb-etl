@@ -16,6 +16,7 @@
   <script src="/static/vendor/codemirror/show-hint.min.js"></script>
   <script src="/static/vendor/codemirror/matchbrackets.min.js"></script>
   <script src="/static/vendor/codemirror/closebrackets.min.js"></script>
+  <script src="/static/vendor/codemirror/comment.min.js"></script>
   <script src="/static/vendor/codemirror/sql-formatter.min.js"></script>
   <script src="/static/vendor/force-graph.min.js"></script>
   <script src="/static/vendor/xlsx.full.min.js"></script>
@@ -1639,7 +1640,8 @@
 
       <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
       <!-- ==================== SQL 工作台（跨库只读查询） ==================== -->
-      <div v-if="activeMenu === 'workbench'" class="flex-1 flex min-h-0">
+      <!-- v-show 保活：切换模块不销毁 CodeMirror 会话（v-if 会毁掉编辑器 DOM 丢失 SQL） -->
+      <div v-show="activeMenu === 'workbench'" class="flex-1 flex min-h-0">
         <!-- 左：数据源树（可拖宽 / 可收起） -->
         <div class="shrink-0 border-r border-slate-200 dark:border-slate-800 flex flex-col min-h-0 bg-slate-50 dark:bg-slate-900/50 overflow-hidden"
           :style="{ width: (wbTreeCollapsed ? 0 : wbTreeW) + 'px' }">
@@ -1888,8 +1890,15 @@
                   <button @click="delWbHistory(h.id)"
                     class="ml-auto opacity-0 group-hover:opacity-100 text-slate-400 hover:text-rose-500 transition">删除</button>
                 </div>
-                <pre @click="useWbHistory(h)"
-                  class="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-pre-wrap max-h-16 overflow-hidden cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-300">{{ h.sql_text }}</pre>
+                <pre @click="openHistoryInNewTab(h)"
+                  class="mt-1 text-[11px] font-mono text-slate-600 dark:text-slate-300 whitespace-pre-wrap max-h-16 overflow-hidden cursor-pointer hover:text-indigo-600 dark:hover:text-indigo-300"
+                  title="点击在新查询标签中打开（沿用当时的挂载数据源）">{{ h.sql_text }}</pre>
+                <div class="flex items-center gap-2 mt-1">
+                  <button @click="openHistoryInNewTab(h)"
+                    class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-[10px] hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 在新标签打开</button>
+                  <button @click="useWbHistory(h)"
+                    class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 text-[10px] hover:bg-slate-100 dark:hover:bg-slate-800 transition">填入当前标签</button>
+                </div>
               </div>
             </div>
           </div>
@@ -2554,6 +2563,43 @@
                   </tr>
                 </tbody>
               </table>
+            </div>
+          </div>
+
+          <!-- SQL 编辑器（CodeMirror） -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm overflow-hidden mt-6">
+            <div class="px-5 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-2">
+              <span class="text-lg">📝</span>
+              <h3 class="font-semibold text-slate-900 dark:text-white text-sm">SQL 编辑器（CodeMirror）</h3>
+              <span class="text-xs text-slate-400">v{{ cmInfo.version }} · 本地化 vendor · 工作台 / 转换模型 / SQL 抽屉共用</span>
+            </div>
+            <table class="w-full text-left text-sm">
+              <thead>
+                <tr class="bg-slate-50 dark:bg-slate-800/60 border-b border-slate-100 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400 uppercase">
+                  <th class="py-2.5 px-5">插件</th>
+                  <th class="py-2.5 px-3">文件</th>
+                  <th class="py-2.5 px-3">用途</th>
+                  <th class="py-2.5 px-5 text-right">状态</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-slate-100 dark:divide-slate-800">
+                <tr v-for="a in cmInfo.addons" :key="a.name" class="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition">
+                  <td class="py-2.5 px-5 text-xs text-slate-800 dark:text-slate-200">{{ a.name }}</td>
+                  <td class="py-2.5 px-3 font-mono text-[11px] text-slate-500">{{ a.file }}</td>
+                  <td class="py-2.5 px-3 text-xs text-slate-500 dark:text-slate-400">{{ a.use }}</td>
+                  <td class="py-2.5 px-5 text-right">
+                    <span class="px-1.5 py-0.5 border rounded text-[10px] font-medium"
+                      :class="a.ok
+                        ? 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800'
+                        : 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300 border-rose-200 dark:border-rose-800'">
+                      {{ a.ok ? '已加载' : '未加载' }}
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+            <div class="px-5 py-3 text-[11px] text-slate-400">
+              快捷键：Ctrl+Enter 运行（选中即跑选中）· Ctrl+Space 补全 · Ctrl+/ 注释 · 括号配对高亮
             </div>
           </div>
 
@@ -4598,6 +4644,9 @@
                 extraKeys: {
                   'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
                   'Cmd-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+                  'Ctrl-/': 'toggleComment',
+                  'Cmd-/': 'toggleComment',
+                  'Shift-Tab': 'indentLess',
                 },
               });
               cm.setSize('100%', 150);
@@ -4759,6 +4808,9 @@
               extraKeys: {
                 'Ctrl-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
                 'Cmd-Space': (c) => c.showHint({ hint: tfSqlHint, completeSingle: false }),
+                'Ctrl-/': 'toggleComment',
+                'Cmd-/': 'toggleComment',
+                'Shift-Tab': 'indentLess',
               },
             });
             cm.setSize('100%', 'calc(100vh - 220px)');
@@ -5143,6 +5195,23 @@
           flushAll();
           return out.join('') || '<span class="text-slate-400 text-xs">（暂无文档内容，切回「编辑」开始编写）</span>';
         };
+
+        // --- 引擎管理：SQL 编辑器（CodeMirror）信息（运行时探测插件加载） ---
+        const cmInfo = computed(() => {
+          const CM = (typeof CodeMirror !== 'undefined') ? CodeMirror : null;
+          const ok = (fn) => { try { return !!fn(); } catch (e) { return false; } };
+          return {
+            version: CM ? (CM.version || '5.x') : '未加载',
+            addons: [
+              { name: 'SQL 高亮', file: 'sql.min.js', use: 'SQL 语法着色', ok: ok(() => CM.modes && CM.modes.sql) },
+              { name: '自动补全 show-hint', file: 'show-hint.min.js', use: 'Ctrl+Space 别名/表/字段提示', ok: ok(() => CM.commands.autocomplete) },
+              { name: '括号配对 matchbrackets', file: 'matchbrackets.min.js', use: '光标在括号上高亮关联括号', ok: ok(() => CM.defaults && ('matchBrackets' in CM.defaults)) },
+              { name: '自动闭合 closebrackets', file: 'closebrackets.min.js', use: "输入 ( [ ' 自动补右半", ok: ok(() => CM.defaults && ('autoCloseBrackets' in CM.defaults)) },
+              { name: '快捷注释 comment', file: 'comment.min.js', use: 'Ctrl+/ 切换 -- 注释', ok: ok(() => CM.commands.toggleComment) },
+              { name: 'SQL 格式化', file: 'sql-formatter.min.js', use: '工具栏「格式化」', ok: typeof sqlFormatter !== 'undefined' },
+            ],
+          };
+        });
 
         // --- 数据资产（共享表配置 + 字段字典 + 血缘） ---
         const assetList = ref([]);
@@ -6802,7 +6871,14 @@
             loadWbTree();
             loadWbHistory();
           }
-          // 不主动弹数据源选择：空状态引导「＋ 新建查询」，点击才弹
+          // 切回工作台：隐藏容器内的 CodeMirror 需 refresh 才能正确渲染；
+          // 兜底补挂丢失的编辑器实例（防 v-if 重渲染后变回纯文本框）
+          nextTick(() => {
+            for (const t of wbTabs.value) {
+              if (!wbCmRegistry.has(t.id)) initWbCm(t);
+            }
+            for (const [, cm] of wbCmRegistry) cm.refresh();
+          });
         };
 
         // --- 数据源树 ---
@@ -6907,6 +6983,22 @@
         const insertWbTable = (n) => insertWbText(`${wbAliasFor(n.conn.id)}.${n.schema}.${n.table}`);
 
         // --- 标签 / 会话 ---
+        const pendingHistorySql = ref('');   // 从历史打开时待填入新标签的 SQL
+        const _pushWbTab = (sessionId, attached, sql) => {
+          const tab = {
+            id: 'wbt' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+            name: '查询 ' + (wbTabs.value.length + 1),
+            sid: sessionId, attached,
+            sql: sql || '', result: null, running: false, maxRows: 200, page: 0, pageSize: 20,
+            fullFetched: false, dialectHints: [], editorH: 220,
+          };
+          wbTabs.value.push(tab);
+          wbActive.value = wbTabs.value.length - 1;
+          // 注意：必须用响应式代理（数组元素）驱动编辑器/运行，
+          // 原始对象的赋值不触发视图更新（Ctrl+Enter 无反应的根源）
+          initWbCm(wbTabs.value[wbTabs.value.length - 1]);
+          return tab;
+        };
         const newWbTab = () => openWbPicker(-1);
         const openWbPicker = (idx) => {
           wbPickerFor.value = idx;
@@ -6942,18 +7034,8 @@
               t.sid = d.session_id;
               t.attached = d.attached;
             } else {
-              const tab = {
-                id: 'wbt' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-                name: '查询 ' + (wbTabs.value.length + 1),
-                sid: d.session_id, attached: d.attached,
-                sql: '', result: null, running: false, maxRows: 200, page: 0, pageSize: 20,
-                fullFetched: false, dialectHints: [], editorH: 220,
-              };
-              wbTabs.value.push(tab);
-              wbActive.value = wbTabs.value.length - 1;
-              // 注意：必须用响应式代理（数组元素）驱动编辑器/运行，
-              // 原始对象的赋值不触发视图更新（Ctrl+Enter 无反应的根源）
-              initWbCm(wbTabs.value[wbTabs.value.length - 1]);
+              _pushWbTab(d.session_id, d.attached, pendingHistorySql.value || '');
+              pendingHistorySql.value = '';
             }
             wbPickerVisible.value = false;
           } finally {
@@ -6997,6 +7079,9 @@
                 'Cmd-Enter': () => runWb(tab),
                 'Ctrl-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
                 'Cmd-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
+                'Ctrl-/': 'toggleComment',
+                'Cmd-/': 'toggleComment',
+                'Shift-Tab': 'indentLess',
               },
             });
             cm.setSize('100%', '100%');
@@ -7180,6 +7265,38 @@
           const cm = wbCmRegistry.get(t.id);
           if (cm) { cm.setValue(h.sql_text); cm.focus(); } else t.sql = h.sql_text;
           wbHistoryOpen.value = false;
+        };
+        // 历史 → 新查询标签：沿用运行时的挂载数据源重建会话；失败则手动选源后自动填入
+        const openHistoryInNewTab = async (h) => {
+          const sql = h.sql_text || '';
+          await loadConnections();
+          let connIds = [];
+          try { connIds = JSON.parse(h.conn_ids || '[]'); } catch (e) { connIds = []; }
+          connIds = (connIds || []).filter(id => connections.value.some(c => c.id === id && c.enabled));
+          if (!connIds.length) {
+            // 历史的挂载源不可用时，回退用当前标签的挂载
+            const t = wbTabs.value[wbActive.value];
+            connIds = ((t && t.attached) || []).map(a => a.conn_id)
+              .filter(id => connections.value.some(c => c.id === id && c.enabled));
+          }
+          if (connIds.length) {
+            try {
+              const res = await fetch('/api/workbench/sessions', {
+                method: 'POST', headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ conn_ids: connIds }),
+              });
+              const d = await res.json().catch(() => ({}));
+              if (res.ok) {
+                _pushWbTab(d.session_id, d.attached, sql);
+                wbHistoryOpen.value = false;
+                return;
+              }
+            } catch (e) { /* 落入手动选择 */ }
+          }
+          // 手动选源：创建会话后自动填入该 SQL
+          pendingHistorySql.value = sql;
+          wbHistoryOpen.value = false;
+          openWbPicker(-1);
         };
         const delWbHistory = async (id) => {
           await fetch(`/api/workbench/history/${id}`, { method: 'DELETE' });
@@ -7623,7 +7740,7 @@
           onSourceChange, pickTable, syncDstFromPrefix,
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
-          engineInfo, loadEngineInfo,
+          engineInfo, loadEngineInfo, cmInfo,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,
           perfSeries, togglePerfSeries, perfBarTip, perfAxisTicks, perfXLabel,
@@ -7676,7 +7793,7 @@
           newWbTab, openWbPicker, applyWbPicker, closeWbTab, switchWbTab,
           formatWbSql, runWb, runWbFull, cancelWb, startWbResize, wbDialectVisible, WB_DIALECT_ROWS, WB_TIMETRAVEL_ROWS,
           wbPageRows, wbPageCount, wbPage, wbPageSize, exportWbCsv, exportWbExcel,
-          loadWbHistory, toggleWbHistory, useWbHistory, delWbHistory, clearWbHistory
+          loadWbHistory, toggleWbHistory, useWbHistory, delWbHistory, clearWbHistory, openHistoryInNewTab,
         };
       }
     }).mount('#app');
