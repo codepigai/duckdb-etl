@@ -187,6 +187,9 @@
           <span>{{ isDark ? '🌙 深色模式' : '☀️ 浅色模式' }}</span>
           <span class="text-slate-400">切换</span>
         </button>
+        <div v-if="appVersion" class="text-[10px] text-slate-500 text-center">
+          应用版本 <span class="font-mono text-slate-400">v{{ appVersion }}</span>
+        </div>
         <div class="text-xs text-slate-500">
           <div>调度方式: 外部 Rust API</div>
         </div>
@@ -2475,7 +2478,12 @@
 
         <template v-if="engineInfo">
           <!-- 顶部概览卡片 -->
-          <div class="grid grid-cols-3 gap-4 mb-6">
+          <div class="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="text-xs text-slate-400 mb-1">应用版本</div>
+              <div class="text-2xl font-bold text-slate-900 dark:text-white font-mono">v{{ appVersion || '—' }}</div>
+              <div class="text-xs text-slate-400 mt-1">VERSION 文件与 git tag 同源</div>
+            </div>
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
               <div class="text-xs text-slate-400 mb-1">DuckDB 内核</div>
               <div class="text-2xl font-bold text-slate-900 dark:text-white font-mono">v{{ engineInfo.duckdb_version }}</div>
@@ -4161,6 +4169,15 @@
         const authBusy = ref(false);
         const authError = ref('');
         const authForm = ref({ username: 'admin', password: '', passwordConfirm: '' });
+
+        // 应用版本号（VERSION 文件 → /api/version，与 git tag 同源；仅用户要求时升版）
+        const appVersion = ref('');
+        const loadAppVersion = async () => {
+          try {
+            const res = await fetch('/api/version');
+            if (res.ok) appVersion.value = (await res.json()).version || '';
+          } catch (e) { /* 忽略 */ }
+        };
 
         const checkAuth = async () => {
           try {
@@ -6825,6 +6842,7 @@
 
         onMounted(() => {
           applyTheme();
+          loadAppVersion();
           checkAuth();
         });
 
@@ -7740,7 +7758,7 @@
           onSourceChange, pickTable, syncDstFromPrefix,
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
-          engineInfo, loadEngineInfo, cmInfo,
+          engineInfo, loadEngineInfo, cmInfo, appVersion,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,
           perfSeries, togglePerfSeries, perfBarTip, perfAxisTicks, perfXLabel,

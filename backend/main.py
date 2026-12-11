@@ -903,6 +903,20 @@ def test_connection(conn_id: int):
 
 
 # --- 引擎管理 API（版本信息） ---
+def _app_version() -> str:
+    """应用版本号（VERSION 文件为单一来源，与 git tag 对应；仅用户要求时升版）"""
+    try:
+        with open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "VERSION")) as f:
+            return f.read().strip()
+    except Exception:
+        return ""
+
+
+@app.get("/api/version")
+def app_version():
+    return {"version": _app_version()}
+
+
 @app.get("/api/engine/info")
 def engine_info():
     """引擎运行环境信息：DuckDB / 数据库扩展 / Python 依赖包版本"""
@@ -926,6 +940,7 @@ def engine_info():
             packages.append({"name": p, "version": "未安装"})
 
     return {
+        "app_version": _app_version(),
         "duckdb_version": duckdb.__version__,
         "python_version": platform.python_version(),
         "os": f"{platform.system()} {platform.release()}",
