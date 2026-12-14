@@ -303,6 +303,13 @@ def init_db():
         created_at TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
+
+    -- 24. 系统参数（key/value，系统管理页可调：mssql_query_timeout / 抽取重试策略等）
+    CREATE TABLE IF NOT EXISTS app_settings (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
@@ -350,6 +357,43 @@ def init_db():
                 (tgt["task_id"], key, name, sql_text, tgt["datasource_id"], tgt["schema_name"],
                  tgt["table_name"], tgt["write_mode"], tgt["key_columns"], tgt["allow_empty"],
                  tgt["with_audit"]))
+    conn.commit()
+    conn.close()
+
+
+# --- 系统参数（app_settings）：系统管理页可调，运行时读取 ---
+
+# 参数默认值（秒）：
+# - mssql_query_timeout：mssql 扩展查询静默超时（0=不限）。扩展默认仅 30 秒，
+#   源库走 linked server 视图等慢查询会在此超时被断连（报 "Connection closed while waiting for COLMETADATA"）
+# - extract_retry_count / extract_retry_interval：源库抽取遇连接类瞬时错误的重抽次数 / 间隔
+SETTING_DEFAULTS = {
+    "mssql_query_timeout": "300",
+    "extract_retry_count": "2",
+    "extract_retry_interval": "30",
+}
+
+
+def get_setting(key: str, default: str = "") -> str:
+    """读取系统参数；未配置时用 SETTING_DEFAULTS，再兜底 default。"""
+    if key in SETTING_DEFAULTS:
+        default = SETTING_DEFAULTS[key]
+    try:
+        conn = get_db()
+        row = conn.execute("SELECT value FROM app_settings WHERE key = ?", (key,)).fetchone()
+        conn.close()
+        return row["value"] if row and row["value"] not in (None, "") else default
+    except Exception:
+        return default
+
+
+def set_setting(key: str, value):
+    """写入系统参数（upsert）。"""
+    conn = get_db()
+    conn.execute(
+        "INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, ?) "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+        (key, str(value), datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
     conn.commit()
     conn.close()
 

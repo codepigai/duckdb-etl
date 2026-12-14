@@ -5,7 +5,7 @@ import time
 import duckdb
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
-from backend.models import get_db, perf_record
+from backend.models import get_db, perf_record, get_setting
 from backend.mssql_ddl import (
     ddl_connect,
     ensure_indexes,
@@ -23,6 +23,76 @@ ENV_PATTERN = re.compile(r"\$\{([^}:]+)(?::-([^}]*))?\}")
 
 def _log(logs: list, msg: str, level: str = "INFO"):
     logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] {level}  {msg}")
+
+
+# --- 系统参数（系统管理页可调）：mssql 查询超时 / 抽取重试策略 ---
+
+def apply_mssql_settings(con: duckdb.DuckDBPyConnection):
+    """应用 mssql 扩展会话参数（LOAD mssql 之后调用）。
+    mssql_query_timeout：查询静默超时秒数（0=不限）。扩展默认仅 30 秒——
+    源库走 linked server 视图等慢查询，服务端 30 秒不回包即断连，
+    报 "IO Error: Connection closed while waiting for COLMETADATA"。"""
+    try:
+        timeout = int(get_setting("mssql_query_timeout", "300"))
+    except Exception:
+        timeout = 300
+    con.execute(f"SET mssql_query_timeout = {max(0, timeout)};")
+
+
+def conn_transient_error(e: Exception) -> bool:
+    """是否为连接类瞬时错误（可重抽）：断连 / 重置 / 超时等 IO 层问题。
+    SQL 语义错误（列不存在 / 语法等）不重试。"""
+    msg = str(e).lower()
+    return any(k in msg for k in (
+        "io error", "connection closed", "connection reset", "broken pipe",
+        "connection refused", "connection aborted", "connection timed out",
+        "login timeout", "timeout expired", "server closed", "failed to connect",
+    ))
+
+
+def extract_retry_settings() -> tuple:
+    """抽取重试策略（系统管理页可调）：(重试次数, 重试间隔秒)。"""
+    try:
+        cnt = max(0, int(get_setting("extract_retry_count", "2")))
+    except Exception:
+        cnt = 2
+    try:
+        gap = max(0, int(get_setting("extract_retry_interval", "30")))
+    except Exception:
+        gap = 30
+    return cnt, gap
+
+
+def extract_with_retry(fn, logs: list = None, step_desc: str = "源库抽取"):
+    """源库抽取遇连接类瞬时错误自动重抽（只重跑只读抽取动作，不碰已写入数据）。
+    fn: 零参可调用（内部执行抽取语句，可返回暂存表名等结果）；重试次数/间隔由系统管理参数配置。"""
+    retry_cnt, retry_gap = extract_retry_settings()
+    if retry_cnt <= 0:
+        return fn()
+    attempt = 0
+    while True:
+        try:
+            return fn()
+        except Exception as e:
+            if attempt >= retry_cnt or not conn_transient_error(e):
+                raise
+            attempt += 1
+            if logs is not None:
+                _log(logs, f"[RETRY] {step_desc} 连接类错误中断（{str(e)[:120]}），"
+                           f"{retry_gap}s 后第 {attempt}/{retry_cnt} 次重抽", "WARN")
+            time.sleep(retry_gap)
+
+
+def drop_stg_variants(con, dst_schema: str, base: str, max_n: int = 0):
+    """尽力清理暂存表残留（含历次重抽的独立表名变体）。残留表可能被服务端孤儿语句
+    占锁（DROP 会被 mssql 扩展静默跳过），故逐个 try/except 不阻塞主流程。"""
+    for n in range(0, max(0, max_n) + 1):
+        name = base if n == 0 else f"{base}_r{n}"
+        try:
+            con.execute(f"DROP TABLE IF EXISTS {qname('dst', dst_schema, name)};")
+        except Exception:
+            pass
+
 
 def render_env(text: str) -> str:
     load_dotenv(override=True)
@@ -341,15 +411,29 @@ def ducklake_native_casts(con, rel: str) -> dict:
 
 
 def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
-                      non_uni: list, src_rel: str, sync_ts: str, with_audit: bool):
+                      non_uni: list, src_rel: str, sync_ts: str, with_audit: bool,
+                      logs: list = None):
     """全量写入（乱码列通道）：duckdb 字节暂存 → 服务端 TRY 解码 INSERT → 清理暂存。
     返回（抽取耗时, 写入耗时）供阶段耗时统计"""
-    stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
+    stg_base = f"stg_bin_{dst_t}"
     blob_proj = ", ".join(
         f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
+    _attempt = {"n": 0}
+
+    def _extract():
+        # 每次重抽换独立暂存表名（stg_bin_x / stg_bin_x_r1 …）：目标库暂存表非事务性，
+        # 抽取中断会留空表壳，且被杀连接的服务端语句可能仍在写表（DROP 被静默跳过），
+        # 固定表名会与残留互相踩；独立表名彻底避让
+        n = _attempt["n"]
+        _attempt["n"] += 1
+        name = stg_base if n == 0 else f"{stg_base}_r{n}"
+        con.execute(f"DROP TABLE IF EXISTS {qname('dst', dst_schema, name)};")
+        con.execute(f"CREATE TABLE {qname('dst', dst_schema, name)} AS SELECT {blob_proj} FROM {src_rel};")
+        return name
+
+    drop_stg_variants(con, dst_schema, stg_base, extract_retry_settings()[0] + 1)
     t0 = time.time()
-    con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
-    con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_rel};")
+    stg_used = extract_with_retry(_extract, logs, f"抽取 {src_rel}")
     e_dur = time.time() - t0
     col_list = ", ".join(f"[{c}]" for c in cols)
     sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
@@ -361,12 +445,12 @@ def write_rows_staged(con, ddl_con, dst_schema: str, dst_t: str, cols: list,
         t0 = time.time()
         cur.execute(
             f"INSERT INTO [{dst_schema}].[{dst_t}] ({col_list}) "
-            f"SELECT {sel} FROM [{dst_schema}].[stg_bin_{dst_t}]"
+            f"SELECT {sel} FROM [{dst_schema}].[{stg_used}]"
         )
         w_dur = time.time() - t0
     finally:
         cur.close()
-    con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+    drop_stg_variants(con, dst_schema, stg_base, extract_retry_settings()[0] + 1)
     return e_dur, w_dur
 
 
@@ -421,6 +505,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
             con.execute(f"ATTACH '{src_dsn}' AS src (TYPE MYSQL, READ_ONLY);")
         elif src_conn["type"] == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
+            apply_mssql_settings(con)
             attach_mssql_db(con, src_dsn, "src", read_only=True)
         elif src_conn["type"] == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
@@ -435,6 +520,7 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
         dst_schema = render_env(dst_conn["schema_name"])
         if dst_conn["type"] == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
+            apply_mssql_settings(con)
             attach_mssql_db(con, dst_dsn, "dst")
             ddl_con = ddl_connect(dst_dsn)
         elif dst_conn["type"] == "postgres":
@@ -515,11 +601,14 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                                                     resolve_pk_cols(cols, pk_list), log=step_log)
                     if non_uni and ddl_con:
                         e_dur, w_dur = write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
-                                                         src_full, sync_ts, with_audit=True)
+                                                         src_full, sync_ts, with_audit=True, logs=logs)
                     else:
                         # 抽取/写入分相：源库 → 本地暂存 → 目标库（与增量/GBK 通道一致，阶段耗时可分别统计）
                         t0 = time.time()
-                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        extract_with_retry(
+                            lambda: con.execute(
+                                f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};"),
+                            logs, f"抽取 {src_t}")
                         e_dur = time.time() - t0
                         t0 = time.time()
                         con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
@@ -548,11 +637,14 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                                                         resolve_pk_cols(cols, pk_list), log=step_log)
                         if non_uni:
                             e_dur, w_dur = write_rows_staged(con, ddl_con, dst_schema, dst_t, cols, non_uni,
-                                                             src_full, sync_ts, with_audit=True)
+                                                             src_full, sync_ts, with_audit=True, logs=logs)
                         else:
                             # 抽取/写入分相：源库 → 本地暂存 → 目标库
                             t0 = time.time()
-                            con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                            extract_with_retry(
+                                lambda: con.execute(
+                                    f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};"),
+                                logs, f"抽取 {src_t}")
                             e_dur = time.time() - t0
                             t0 = time.time()
                             con.execute(f"INSERT INTO {dst_ref} ({dst_cols_with_audit}) SELECT * FROM __stg_load;")
@@ -569,7 +661,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     elif ducklake_dst:
                         # DuckLake：事务内 DELETE + INSERT 保留表对象（旧快照仍可时间旅行回查）
                         t0 = time.time()
-                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        extract_with_retry(
+                            lambda: con.execute(
+                                f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};"),
+                            logs, f"抽取 {src_t}")
                         e_dur = time.time() - t0
                         t0 = time.time()
                         con.execute("BEGIN TRANSACTION;")
@@ -585,7 +680,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     else:
                         # PG 目标库保持原有 TRUNCATE + INSERT 流程（抽取/写入分相统计）
                         t0 = time.time()
-                        con.execute(f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};")
+                        extract_with_retry(
+                            lambda: con.execute(
+                                f"CREATE OR REPLACE TEMP TABLE __stg_load AS SELECT {select_with_audit} FROM {src_full};"),
+                            logs, f"抽取 {src_t}")
                         e_dur = time.time() - t0
                         con.execute("BEGIN TRANSACTION;")
                         con.execute(f"TRUNCATE TABLE {dst_ref};")
@@ -635,27 +733,43 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     stg_txt = qname("dst", dst_schema, f"stg_txt_{dst_t}")
                     if non_uni and ddl_con:
                         # 乱码列通道（mssql 目标库）：字节暂存 → 服务端 TRY 解码 → duckdb 读取解码后的增量
-                        stg_bin = qname("dst", dst_schema, f"stg_bin_{dst_t}")
+                        stg_base = f"stg_bin_{dst_t}"
                         blob_proj = ", ".join(
                             f'{mojibake_blob_expr(c)} AS {qid(c)}' if c in non_uni else qid(c) for c in cols)
-                        con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
-                        con.execute(f"CREATE TABLE {stg_bin} AS SELECT {blob_proj} FROM {src_delta};")
+                        _attempt = {"n": 0}
+
+                        def _extract_incr():
+                            # 每次重抽换独立暂存表名（stg_bin_x / stg_bin_x_r1 …）：目标库暂存表
+                            # 非事务性，抽取中断会留空表壳，且被杀连接的服务端语句可能仍在写表
+                            # （DROP 被 mssql 扩展静默跳过），固定表名会与残留互相踩；独立表名彻底避让
+                            n = _attempt["n"]
+                            _attempt["n"] += 1
+                            name = stg_base if n == 0 else f"{stg_base}_r{n}"
+                            con.execute(f"DROP TABLE IF EXISTS {qname('dst', dst_schema, name)};")
+                            con.execute(
+                                f"CREATE TABLE {qname('dst', dst_schema, name)} AS SELECT {blob_proj} FROM {src_delta};")
+                            return name
+
+                        drop_stg_variants(con, dst_schema, stg_base, extract_retry_settings()[0] + 1)
+                        stg_used = extract_with_retry(_extract_incr, logs, f"抽取增量 {src_t}")
                         sel = ", ".join(decode_select_expr(c, c in non_uni) for c in cols)
                         cur = ddl_con.cursor()
                         try:
                             cur.execute(f"DROP TABLE IF EXISTS [{dst_schema}].[stg_txt_{dst_t}];"
                                         f"SELECT {sel} INTO [{dst_schema}].[stg_txt_{dst_t}] "
-                                        f"FROM [{dst_schema}].[stg_bin_{dst_t}];")
+                                        f"FROM [{dst_schema}].[{stg_used}];")
                         finally:
                             cur.close()
-                        con.execute(f"DROP TABLE IF EXISTS {stg_bin};")
+                        drop_stg_variants(con, dst_schema, stg_base, extract_retry_settings()[0] + 1)
                         con.execute(f"CREATE OR REPLACE TEMP TABLE delta_batch AS SELECT {cols_str} FROM {stg_txt};")
                     else:
                         # ducklake 目标的乱码列已在 cols_sel 投影处 gbk_decode 解码
-                        con.execute(f"""
-                            CREATE OR REPLACE TEMP TABLE delta_batch AS
-                            SELECT {cols_sel} FROM {src_delta};
-                        """)
+                        extract_with_retry(
+                            lambda: con.execute(f"""
+                                CREATE OR REPLACE TEMP TABLE delta_batch AS
+                                SELECT {cols_sel} FROM {src_delta};
+                            """),
+                            logs, f"抽取增量 {src_t}")
                     rows_cnt = con.execute("SELECT COUNT(*) FROM delta_batch").fetchone()[0]
                     e_dur = time.time() - t0
                     _perf("EXTRACT", "source_extract", src_t, rows_cnt, e_dur,
@@ -744,6 +858,9 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                 failed_cnt += 1
                 t_dur = round(time.time() - t_start, 2)
                 err = str(e)
+                if conn_transient_error(e):
+                    err += (" | 连接类错误（慢查询/瞬时断连）：可在 系统管理 → 参数配置 "
+                            "调整 mssql_query_timeout 与抽取重试次数/间隔")
                 logs.append(f"[{datetime.now().strftime('%H:%M:%S')}] ERROR {src_t} -> {full_dst} | {err}")
                 db.execute(
                     "INSERT INTO task_run_details (run_id, table_name, mode, watermark, rows_count, duration, status, error_msg) VALUES (?, ?, ?, ?, 0, ?, 'FAILED', ?)",

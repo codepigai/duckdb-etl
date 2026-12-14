@@ -4,8 +4,8 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
-from backend.models import init_db, get_db
-from backend.engine import run_task, run_reorg, attach_mssql_db
+from backend.models import init_db, get_db, get_setting, set_setting
+from backend.engine import run_task, run_reorg, attach_mssql_db, apply_mssql_settings
 import hashlib, hmac, os, secrets, threading, time, duckdb
 from datetime import datetime, timedelta
 from backend.engine import render_env, qts, tsql_literal, split_src_name, norm_ident
@@ -146,6 +146,7 @@ def attach_probe(con: duckdb.DuckDBPyConnection, row, alias: str = "srcdb"):
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE MYSQL, READ_ONLY);")
     elif t == "mssql":
         con.execute("INSTALL mssql FROM community; LOAD mssql;")
+        apply_mssql_settings(con)
         attach_mssql_db(con, dsn, alias)
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
@@ -882,6 +883,7 @@ def test_connection(conn_id: int):
             con.execute(f"ATTACH '{dsn}' AS test_db (TYPE MYSQL, READ_ONLY);")
         elif c_type == "mssql":
             con.execute("INSTALL mssql FROM community; LOAD mssql;")
+            apply_mssql_settings(con)
             attach_mssql_db(con, dsn, "test_db")
         elif c_type == "postgres":
             con.execute("INSTALL postgres; LOAD postgres;")
@@ -900,6 +902,41 @@ def test_connection(conn_id: int):
         return {"ok": False, "message": f"连接失败: {e}"}
     finally:
         con.close()
+
+
+# --- 系统参数配置 API（系统管理 → 参数配置，需登录） ---
+
+class SystemSettingsReq(BaseModel):
+    mssql_query_timeout: int = 300       # mssql 扩展查询静默超时（秒），0=不限
+    extract_retry_count: int = 2         # 源库抽取遇连接类错误的重抽次数，0=关闭
+    extract_retry_interval: int = 30     # 重抽间隔（秒）
+
+
+@app.get("/api/system/settings")
+def get_system_settings(session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    if not session_user(session):
+        raise HTTPException(status_code=401, detail="请先登录")
+    return {
+        "mssql_query_timeout": int(get_setting("mssql_query_timeout", "300")),
+        "extract_retry_count": int(get_setting("extract_retry_count", "2")),
+        "extract_retry_interval": int(get_setting("extract_retry_interval", "30")),
+    }
+
+
+@app.put("/api/system/settings")
+def set_system_settings(req: SystemSettingsReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    if not session_user(session):
+        raise HTTPException(status_code=401, detail="请先登录")
+    if not (0 <= req.mssql_query_timeout <= 86400):
+        raise HTTPException(status_code=400, detail="mssql 查询超时须在 0~86400 秒之间（0=不限）")
+    if not (0 <= req.extract_retry_count <= 10):
+        raise HTTPException(status_code=400, detail="抽取重试次数须在 0~10 之间（0=关闭重试）")
+    if not (0 <= req.extract_retry_interval <= 3600):
+        raise HTTPException(status_code=400, detail="抽取重试间隔须在 0~3600 秒之间")
+    set_setting("mssql_query_timeout", req.mssql_query_timeout)
+    set_setting("extract_retry_count", req.extract_retry_count)
+    set_setting("extract_retry_interval", req.extract_retry_interval)
+    return {"message": "系统参数已保存（下次任务运行生效）"}
 
 
 # --- 引擎管理 API（版本信息） ---

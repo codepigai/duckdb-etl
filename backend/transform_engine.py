@@ -28,6 +28,7 @@ from backend import assets as bassets
 from backend.engine import (
     render_env,
     attach_mssql_db,
+    apply_mssql_settings,
     attach_ducklake,
     attach_file_dataset,
     lake_data_path,
@@ -322,6 +323,7 @@ def _attach_source(con, conn_row, alias: str):
         con.execute(f"ATTACH '{dsn}' AS {alias} (TYPE MYSQL, READ_ONLY);")
     elif t == "mssql":
         con.execute("INSTALL mssql FROM community; LOAD mssql;")
+        apply_mssql_settings(con)
         attach_mssql_db(con, dsn, alias, read_only=True)
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")
@@ -339,6 +341,7 @@ def _attach_target(con, conn_row, alias: str):
     t = conn_row["type"]
     if t == "mssql":
         con.execute("INSTALL mssql FROM community; LOAD mssql;")
+        apply_mssql_settings(con)
         attach_mssql_db(con, dsn, alias)
     elif t == "postgres":
         con.execute("INSTALL postgres; LOAD postgres;")

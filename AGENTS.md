@@ -130,6 +130,8 @@
 - **SQL 工作台**：`workbench_history`（created_at、conn_ids JSON、sql_text、status、
   row_count、duration、error_msg）——查询执行历史；查询**会话本身是内存态**（空闲 30 分钟
   回收、进程重启失效），每个标签一个独立 DuckDB 会话
+- **系统参数**：`app_settings`（key/value）——系统管理「参数配置」页可调：`mssql_query_timeout`、
+  `extract_retry_count`、`extract_retry_interval`（默认 300/2/30，见 API 一览"系统参数"）
 - **文件数据集**：`file_datasets`（conn_id、table_name、original_name、stored_name 留存文件名、
   description、row_count、columns JSON、file_size、created_at）——type='file' 连接下的上传文件记录，
   一文件=一表；数据存 `data/filesets/{conn}/files/{id}.parquet`，原文件留存 `uploads/` 可下载
@@ -193,6 +195,8 @@ DELETE `/files/{id}`、GET `/files/{id}/download`（原文件）、GET `/files/{
 **Parquet 只读天然并发**，规避 DuckDB 同进程同库文件「句柄独占」限制（详见注意事项）
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
+**系统参数（需登录会话）**：GET/PUT `/api/system/settings`（mssql_query_timeout 查询静默超时秒数 0=不限、
+extract_retry_count 抽取重试次数、extract_retry_interval 重试间隔秒；保存后下次任务运行生效）
 **系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
 （JSON 附件下载，可选源库/目标库/同步任务（含表配置），运行日志不随备份；with_secrets 默认 true 附带 .env 凭据）；
 POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替换现有配置，先校验后执行、校验不通过整体拒绝，
@@ -242,6 +246,14 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
 - **系统管理（配置备份/恢复）**：导航新增"系统管理"页——导出可选源库/目标库/同步任务（含表配置）、
   可选携带 .env 凭据（默认带，容灾直连）；恢复为整体覆盖（先校验引用完整性后执行，不通过零修改），
   界面恢复前展示备份摘要与覆盖警告；备份/恢复接口需登录会话
+- **系统参数配置 + 抽取自动重抽（2026-12 新增）**：系统管理「参数配置」页可调三项引擎参数
+  （mssql_query_timeout / extract_retry_count / extract_retry_interval，存 app_settings，运行时生效）；
+  同步引擎源库抽取遇**连接类瞬时错误**自动重抽（重试次数/间隔可配，SQL 语义错误不重试）。
+  **关键背景**：mssql 扩展 `mssql_query_timeout` 默认仅 30 秒（查询静默超时即断连接，报
+  `IO Error: Connection closed while waiting for COLMETADATA` 有误导性）——linked server 慢视图
+  （如 CHG-ERP 的 DB_His_MORV_Static_View）夜间 ETL 窗口首行回包超 30s 必被误杀，调大后解决；
+  另：抽取中断会留暂存表空表壳，且**被杀连接的服务端语句成孤儿仍在写表**（DROP TABLE IF EXISTS
+  被 mssql 扩展静默跳过），故重抽每次换独立暂存表名（stg_bin_x_r1…）避让，事后 drop_stg_variants 清理
 - **运行看板**：导航顶部"运行看板"页——当日批次/成败/运行中 KPI、增量与全量处理行数·耗时·表次
   （迷你对比条）、**累计总览**（首次运行至今：批次成败、处理行数、耗时、运行天数）、
   **处理量趋势**（近 30 天每日 / 近 12 月每月柱状图，黄色柱=含失败批次，悬停看明细）、

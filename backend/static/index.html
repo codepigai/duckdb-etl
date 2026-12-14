@@ -2126,6 +2126,13 @@
               class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
               <span>🗂</span> Git 同步
             </button>
+            <button @click="setSysSection('params')"
+              :class="sysSection === 'params'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>⚙</span> 参数配置
+            </button>
             <button @click="setSysSection('lake'); openLakeMaint()"
               :class="sysSection === 'lake'
                 ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
@@ -2458,6 +2465,61 @@
           </div>
 
         </div>
+          </div>
+
+          <!-- ===== 参数配置（系统运行参数） ===== -->
+          <div v-if="sysSection === 'params'">
+            <!-- mssql 查询超时 / 抽取重试 -->
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <h2 class="font-semibold text-slate-900 dark:text-white">⚙ 参数配置</h2>
+              <p class="text-xs text-slate-500 dark:text-slate-400 mt-1 mb-4">
+                同步/转换引擎的运行参数，保存后<b>下次任务运行生效</b>（已在跑的批次不受影响）
+              </p>
+              <div class="space-y-4">
+                <div>
+                  <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    MSSQL 查询超时 <span class="text-slate-400">（秒，mssql_query_timeout）</span>
+                  </label>
+                  <input v-model.number="sysParams.mssql_query_timeout" type="number" min="0" max="86400"
+                    class="w-40 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <div class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    查询发出后服务端多久不回数据则中断连接（0 = 不限）。扩展默认仅 <b>30 秒</b>——
+                    源库走 linked server 视图等慢查询常被此超时误杀，报
+                    <code class="font-mono">IO Error: Connection closed while waiting for COLMETADATA</code>。
+                    建议 ≥ 300
+                  </div>
+                </div>
+                <div class="grid grid-cols-2 gap-4">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      抽取重试次数 <span class="text-slate-400">（extract_retry_count）</span>
+                    </label>
+                    <input v-model.number="sysParams.extract_retry_count" type="number" min="0" max="10"
+                      class="w-32 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                    <div class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                      源库抽取遇连接类瞬时错误（断连/超时）自动重抽的次数，0 = 关闭重试。SQL 语义错误不重试
+                    </div>
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                      重试间隔 <span class="text-slate-400">（秒，extract_retry_interval）</span>
+                    </label>
+                    <input v-model.number="sysParams.extract_retry_interval" type="number" min="0" max="3600"
+                      class="w-32 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                    <div class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                      两次重抽之间的等待秒数；只重跑读取抽取，不重复写入，重抽成功不影响幂等
+                    </div>
+                  </div>
+                </div>
+              </div>
+              <div class="mt-5 flex items-center gap-3">
+                <button @click="saveSysParams" :disabled="sysParamsSaving"
+                  class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition disabled:opacity-50">
+                  {{ sysParamsSaving ? '保存中…' : '保存参数' }}
+                </button>
+                <span class="text-xs" :class="sysParamsMsg.startsWith('✅') ? 'text-emerald-600' : 'text-rose-600'">{{ sysParamsMsg }}</span>
+              </div>
+            </div>
           </div>
           </div>
         </div>
@@ -6041,6 +6103,7 @@
         const setSysSection = (s) => {
           sysSection.value = s;
           if (s === 'git') loadGitConfig();
+          if (s === 'params') loadSysParams();
         };
 
         // --- Git 同步设置（系统管理页，写入 .env） ---
@@ -6080,6 +6143,53 @@
               : '❌ ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
             if (res.ok) await loadGitConfig();
           } finally { gitSaving.value = false; }
+        };
+
+        // --- 系统参数配置（mssql 查询超时 / 抽取重试策略） ---
+        const sysParams = ref({ mssql_query_timeout: 300, extract_retry_count: 2, extract_retry_interval: 30 });
+        const sysParamsSaving = ref(false);
+        const sysParamsMsg = ref('');
+        const loadSysParams = async () => {
+          sysParamsMsg.value = '';
+          try {
+            const res = await fetch('/api/system/settings');
+            const d = await res.json();
+            if (res.ok) {
+              sysParams.value = {
+                mssql_query_timeout: d.mssql_query_timeout,
+                extract_retry_count: d.extract_retry_count,
+                extract_retry_interval: d.extract_retry_interval,
+              };
+            } else {
+              sysParamsMsg.value = '❌ ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
+            }
+          } catch (e) { sysParamsMsg.value = '❌ ' + e.message; }
+        };
+        const saveSysParams = async () => {
+          const p = sysParams.value;
+          const nums = [p.mssql_query_timeout, p.extract_retry_count, p.extract_retry_interval].map(Number);
+          if (nums.some(n => !Number.isFinite(n))) {
+            sysParamsMsg.value = '❌ 请输入有效数字';
+            return;
+          }
+          sysParamsSaving.value = true;
+          try {
+            const res = await fetch('/api/system/settings', {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({
+                mssql_query_timeout: Math.trunc(nums[0]),
+                extract_retry_count: Math.trunc(nums[1]),
+                extract_retry_interval: Math.trunc(nums[2]),
+              }),
+            });
+            const d = await res.json();
+            if (res.ok) {
+              await loadSysParams();
+              sysParamsMsg.value = '✅ ' + d.message;   // 放在 reload 之后，避免被 loadSysParams 清空
+            } else {
+              sysParamsMsg.value = '❌ ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
+            }
+          } finally { sysParamsSaving.value = false; }
         };
 
         const tfStatusText = (s) => ({
@@ -7794,6 +7904,7 @@
           tfHistoryTab, tfVersions, loadTfVersions, toggleTfVersionDetail, restoreTfVersion,
           sysSection, setSysSection,
           gitSyncTask, gitForm, gitSaving, gitMsg, loadGitConfig, saveGitConfig,
+          sysParams, sysParamsSaving, sysParamsMsg, loadSysParams, saveSysParams,
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
           fileSetVisible, fileSetConn, fileSetFiles, fsUploading, fsMsg, fsForm, fsPreview,
           openFileSet, uploadFileSet, previewFileSet, deleteFileSet, fmtBytes, tfConnType,
