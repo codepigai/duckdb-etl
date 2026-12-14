@@ -2,6 +2,8 @@
 
 > 基于 DuckDB 联邦查询的轻量级 ETL / 数据同步服务
 
+**简体中文** | [English](README.en.md)
+
 ## 简介
 
 把 **MySQL / SQL Server / PostgreSQL** 源库的数据，通过 DuckDB 联邦查询（ATTACH 外部数据库）同步到
