@@ -117,9 +117,9 @@ def table_exists(con: duckdb.DuckDBPyConnection, full_dst: str) -> bool:
         raise
 
 def norm_ident(name: str) -> str:
-    """归一化标识符：剥掉历史配置里 MySQL 风格的反引号包裹（如 `position`）。
+    """归一化标识符：剥掉首尾空白与历史配置里 MySQL 风格的反引号包裹（如 `position`）。
     旧版引擎把反引号当引号解析（语义即 position），剥除后语义不变"""
-    s = str(name)
+    s = str(name).strip()
     if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
         s = s[1:-1].replace("``", "`")
     return s
@@ -311,6 +311,8 @@ def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
     # 三段名（库.schema.表）跨库取数：T-SQL 三段名 [库].[schema].[表]，同连接直读
     resolved_schema, ty_map = mssql_columns_meta(con, alias, src_t)
     schema = schema or resolved_schema
+    if cols is None:
+        cols = list(ty_map.keys())   # 未指定投影 = 全部列（比对等场景不配列清单）
     non_uni = [c for c in cols if _is_non_unicode(ty_map.get(c, ""))]
     proj = []
     for c in cols:

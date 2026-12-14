@@ -51,6 +51,10 @@ from backend.filesets import router as filesets_router  # noqa: E402
 app.include_router(filesets_router)
 from backend.lake import router as lake_router  # noqa: E402
 app.include_router(lake_router)
+from backend.diff_api import router as diff_router  # noqa: E402
+app.include_router(diff_router)
+from backend.lake_manager import router as lake_mgr_router  # noqa: E402
+app.include_router(lake_mgr_router)
 
 ENV_PATH = ".env"
 ENV_VAR_PATTERN = re.compile(r"\$\{([A-Za-z0-9_]+?)(?::-[^}]*)?\}")
@@ -266,6 +270,10 @@ def on_startup():
     # 湖仓维护定时清理（后台线程，按 lake_maint_schedule 每天 HH:MM 执行）
     from backend.lake import start_lake_scheduler
     start_lake_scheduler()
+    # 比对作业启动清扫：遗留 RUNNING 标 INTERRUPTED + 过期产物回收
+    from backend.diff_engine import mark_interrupted, purge_expired_artifacts
+    mark_interrupted()
+    purge_expired_artifacts()
 
 # 托管单文件前端页面
 @app.get("/")
@@ -987,6 +995,50 @@ def engine_info():
             for n, v, m in ext_rows
         ],
         "packages": packages,
+    }
+
+
+@app.get("/api/engine/capabilities")
+def engine_capabilities():
+    """运行时能力探测（P0 基线）：实际版本组合与 ducklake 函数可用性，
+    供 DuckLake Manager 按版本适配能力，禁止按官方最新文档硬编码 SQL"""
+    import platform
+    con = duckdb.connect()
+    caps = {"ducklake_functions": [], "ducklake_loaded": False}
+    try:
+        con.execute("LOAD ducklake;")
+        caps["ducklake_loaded"] = True
+        caps["ducklake_functions"] = [
+            r[0] for r in con.execute(
+                "SELECT DISTINCT function_name FROM duckdb_functions() "
+                "WHERE function_name LIKE 'ducklake%' ORDER BY 1").fetchall()]
+    except Exception as e:
+        caps["ducklake_error"] = str(e)[:200]
+    finally:
+        con.close()
+    fns = set(caps["ducklake_functions"])
+    try:
+        from backend.diff_dataset import DATASET_KINDS
+    except Exception:
+        DATASET_KINDS = ["table", "sql", "file", "snapshot"]
+    return {
+        "app_version": _app_version(),
+        "duckdb_version": duckdb.__version__,
+        "python_version": platform.python_version(),
+        "platform": "linux/amd64",
+        "dataset_kinds": DATASET_KINDS,
+        "ducklake": {
+            **caps,
+            "time_travel": "ducklake_scan" in fns,
+            "change_feed": "ducklake_table_changes" in fns,
+            "snapshots": "ducklake_snapshots" in fns,
+            "maintenance": sorted(fns & {
+                "ducklake_expire_snapshots", "ducklake_cleanup_old_files",
+                "ducklake_delete_orphaned_files", "ducklake_merge_adjacent_files",
+                "ducklake_rewrite_data_files", "ducklake_flush_inlined_data"}),
+            "capacity": sorted(fns & {"ducklake_table_info", "ducklake_list_files",
+                                      "ducklake_current_snapshot"}),
+        },
     }
 
 

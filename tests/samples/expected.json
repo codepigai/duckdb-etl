@@ -1,0 +1,55 @@
+{
+  "basic": {
+    "key": [
+      "id"
+    ],
+    "insert": 2,
+    "delete": 2,
+    "update": 2,
+    "same": 8,
+    "note": "A=left 为基准；仅 right 为 INSERT(id 11,12)，仅 left 为 DELETE(id 13,14)，id 2(amount)、id 9(flag) 为 UPDATE，其余 8 行相同"
+  },
+  "types": {
+    "key": [
+      "id"
+    ],
+    "rules": {
+      "float_abs_tol": 1e-06,
+      "float_rel_tol": 1e-06,
+      "time_precision": "second",
+      "decimal_exact": true,
+      "null_equals_empty": false
+    },
+    "update": [
+      2,
+      4,
+      5,
+      7
+    ],
+    "same": [
+      1,
+      3,
+      6
+    ],
+    "update_unicode_normalized": [
+      2,
+      4,
+      7
+    ],
+    "same_unicode_normalized": [
+      1,
+      3,
+      5,
+      6
+    ],
+    "note": "k2 NULL≠空串、k4 浮点超容差、k5 NFC 组合/分解字符、k7 时间差 2 秒 → UPDATE；k1 数值等值、k3 浮点容差内、k6 秒精度截断 → 相同；unicode_normalize=true 时 k5 归一后相同"
+  },
+  "bad_keys": {
+    "expect_error": "duplicate_key / null_key",
+    "sample_rows": true
+  },
+  "no_keys": {
+    "mode": "multiset",
+    "note": "仅多重集/汇总比较，不产出 UPDATE"
+  }
+}

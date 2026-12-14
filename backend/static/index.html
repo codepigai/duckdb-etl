@@ -140,6 +140,16 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>📚</span> 数据资产 (Assets)
         </button>
+        <button @click="activeMenu = 'diff'; loadDiffDefs(); loadDiffRuns()"
+          :class="activeMenu === 'diff' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>⚖️</span> 数据比对 (Diff)
+        </button>
+        <button @click="activeMenu = 'lakemgr'; loadLakeMgr()"
+          :class="activeMenu === 'lakemgr' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
+          class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
+          <span>🌊</span> 湖仓管理 (Lake)
+        </button>
         <button @click="activeMenu = 'sources'; loadConnections()"
           :class="activeMenu === 'sources' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
@@ -1641,6 +1651,692 @@
         </div>
       </div>
 
+      <!-- ==================== 视图 D：数据比对（公共 Data Diff） ==================== -->
+      <div v-if="activeMenu === 'diff'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6">
+          <h1 class="text-2xl font-bold text-slate-900 dark:text-white">数据比对（Data Diff）</h1>
+          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            任意两侧数据集（表 / SQL / 文件 / DuckLake 快照）按主键逐行比对：仅右=新增、仅左=删除、同键字段变化=修改；
+            A（左）为基准、B（右）为比较目标。摘要一致不证明明细一致
+          </p>
+        </div>
+
+        <!-- 定义编辑 -->
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 mb-6">
+          <div class="flex items-center gap-3 flex-wrap mb-4">
+            <h2 class="font-semibold text-slate-900 dark:text-white">比对定义</h2>
+            <select v-model="diffForm.defId" @change="loadDiffDefForm"
+              class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+              <option :value="null">（新建比对）</option>
+              <option v-for="d in diffDefs" :key="d.id" :value="d.id">{{ d.name }}（rev{{ d.revision }}）</option>
+            </select>
+            <input v-model="diffForm.name" placeholder="定义名称"
+              class="px-3 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200 w-48" />
+            <button v-if="diffForm.defId" @click="delDiffDef(diffForm.defId)"
+              class="ml-auto px-2.5 py-1.5 border border-rose-200 dark:border-rose-900 text-rose-500 text-xs rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除定义</button>
+          </div>
+
+          <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+            <div v-for="side in ['left', 'right']" :key="side" class="border border-slate-100 dark:border-slate-800 rounded-lg p-4">
+              <div class="text-xs font-semibold mb-2" :class="side === 'left' ? 'text-indigo-600 dark:text-indigo-300' : 'text-emerald-600 dark:text-emerald-300'">
+                {{ side === 'left' ? 'A · 基准（左）' : 'B · 比较目标（右）' }}
+              </div>
+              <div class="space-y-2">
+                <select v-model="diffForm[side].kind" @change="onDiffKind(side)"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option value="table">连接表</option>
+                  <option value="sql">只读 SQL</option>
+                  <option value="file">文件数据集</option>
+                  <option value="snapshot">DuckLake 快照</option>
+                </select>
+                <select v-if="diffForm[side].kind !== 'file'" v-model.number="diffForm[side].connection_id"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option :value="null" disabled>选择连接</option>
+                  <option v-for="c in diffConnsFor(side)" :key="c.id" :value="c.id">{{ c.name }}（{{ c.type }}）</option>
+                </select>
+                <select v-else v-model.number="diffForm[side].file_conn_id" @change="loadDiffFiles(side)"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option :value="null" disabled>选择文件数据源</option>
+                  <option v-for="c in diffFileConns" :key="c.id" :value="c.id">{{ c.name }}</option>
+                </select>
+                <select v-if="diffForm[side].kind === 'file'" v-model.number="diffForm[side].file_id"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option :value="null" disabled>选择文件表</option>
+                  <option v-for="f in diffFiles[side]" :key="f.id" :value="f.id">{{ f.table_name }}（{{ f.row_count }} 行）</option>
+                </select>
+                <input v-if="diffForm[side].kind === 'table' || diffForm[side].kind === 'snapshot'"
+                  v-model="diffForm[side].table" placeholder="表名（如 dbo.t 或 schema.table）"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+                <input v-if="diffForm[side].kind === 'snapshot'" v-model="diffForm[side].snapshot_version"
+                  placeholder="快照版本（留空取最新）" type="number"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+                <textarea v-if="diffForm[side].kind === 'sql'" v-model="diffForm[side].sql" rows="3"
+                  placeholder="只读 SELECT（仅最后结果集参与比对）"
+                  class="w-full px-2.5 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200"></textarea>
+                <input v-model="diffForm[side].filter" placeholder="过滤条件（可选，不含 WHERE）"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+                <input v-model="diffForm[side].projection" placeholder="投影列（可选，逗号分隔；默认全部）"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+              </div>
+            </div>
+          </div>
+
+          <!-- 规则 -->
+          <div class="mt-4 border border-slate-100 dark:border-slate-800 rounded-lg p-4">
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-2">比较规则（随运行固化保存）</div>
+            <div class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">主键列（逗号分隔；复合键直接按类型关联）</label>
+                <input v-model="diffForm.rules.key_columns" placeholder="id 或 year,month"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">分组汇总列（可选）</label>
+                <input v-model="diffForm.rules.group_by" placeholder="year,month"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">浮点绝对容差</label>
+                <input v-model.number="diffForm.rules.float_abs_tol" type="number" step="any"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">浮点相对容差</label>
+                <input v-model.number="diffForm.rules.float_rel_tol" type="number" step="any"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+              </div>
+              <div>
+                <label class="block text-[10px] text-slate-400 mb-1">时间精度</label>
+                <select v-model="diffForm.rules.time_precision"
+                  class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                  <option value="second">秒</option>
+                  <option value="millisecond">毫秒</option>
+                  <option value="exact">精确</option>
+                </select>
+              </div>
+              <div class="col-span-2 lg:col-span-3 flex items-center gap-4 flex-wrap pt-4">
+                <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" v-model="diffForm.rules.case_sensitive" class="accent-indigo-600" /> 大小写敏感</label>
+                <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" v-model="diffForm.rules.trim_whitespace" class="accent-indigo-600" /> 修剪空白</label>
+                <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" v-model="diffForm.rules.null_equals_empty" class="accent-indigo-600" /> NULL=空串</label>
+                <label class="flex items-center gap-1.5 text-xs text-slate-600 dark:text-slate-300">
+                  <input type="checkbox" v-model="diffForm.rules.unicode_normalize" class="accent-indigo-600" /> Unicode NFC 归一</label>
+              </div>
+            </div>
+            <div class="mt-2">
+              <label class="block text-[10px] text-slate-400 mb-1">字段映射（可选 JSON，左列名→右列名；留空按同名匹配）</label>
+              <input v-model="diffForm.rules.column_map" placeholder='{"left_col":"right_col"}'
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+            </div>
+          </div>
+
+          <div class="mt-4 flex items-center gap-3">
+            <button @click="diffValidate" :disabled="diffBusy"
+              class="px-4 py-2 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-sm font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">校验</button>
+            <button @click="saveDiffDef" :disabled="diffBusy"
+              class="px-4 py-2 border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 text-sm font-medium rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800 transition disabled:opacity-50">保存定义</button>
+            <button @click="runDiff" :disabled="diffBusy"
+              class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition disabled:opacity-50">
+              {{ diffBusy ? '提交中…' : '发起比对' }}</button>
+            <span class="text-xs" :class="diffMsg.startsWith('✅') ? 'text-emerald-600' : (diffMsg ? 'text-rose-600' : 'text-slate-400')">{{ diffMsg }}</span>
+          </div>
+        </div>
+
+        <!-- 运行结果 -->
+        <div v-if="diffResult" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 mb-6">
+          <div class="flex items-center gap-3 flex-wrap mb-3">
+            <h2 class="font-semibold text-slate-900 dark:text-white">运行 #{{ diffResult.id }} · {{ diffResult.name || '（未命名）' }}</h2>
+            <span class="px-2 py-0.5 rounded text-xs font-medium" :class="statusBadge(diffResult.status)">{{ statusText(diffResult.status) }}</span>
+            <span class="px-2 py-0.5 rounded text-xs"
+              :class="diffResult.consistency === 'exact' ? 'bg-emerald-100 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300' : 'bg-amber-100 dark:bg-amber-950/50 text-amber-700 dark:text-amber-300'">
+              {{ diffResult.consistency === 'exact' ? '一致性 exact（可复现）' : '一致性 best_effort（活表/SQL 抽取时间点不同）' }}</span>
+            <button v-if="diffResult.status === 'RUNNING'" @click="cancelDiffRun(diffResult.id)"
+              class="ml-auto px-2.5 py-1.5 border border-rose-200 text-rose-500 text-xs rounded-lg">取消</button>
+          </div>
+
+          <div v-if="diffResult.summary && diffResult.summary.counts" class="grid grid-cols-2 lg:grid-cols-4 gap-3 mb-3">
+            <div v-for="(v, k) in {insert: '新增 INSERT', delete: '删除 DELETE', update: '修改 UPDATE', same: '相同 SAME'}" :key="k"
+              class="p-3 rounded-lg border" :class="k === 'same' ? 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700'
+                : k === 'insert' ? 'bg-emerald-50 dark:bg-emerald-950/40 border-emerald-200 dark:border-emerald-900'
+                : k === 'delete' ? 'bg-rose-50 dark:bg-rose-950/40 border-rose-200 dark:border-rose-900'
+                : 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900'">
+              <div class="text-[10px] text-slate-500 dark:text-slate-400">{{ v }}</div>
+              <div class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ fmtRows(diffResult.summary.counts[k] || 0) }}</div>
+            </div>
+          </div>
+
+          <div v-if="diffResult.error" class="mb-3 p-3 rounded-lg bg-rose-50 dark:bg-rose-950/40 border border-rose-200 text-xs text-rose-700 dark:text-rose-300 whitespace-pre-wrap">
+            {{ diffResult.error }}
+            <div v-if="diffResult.summary && diffResult.summary.samples" class="mt-1 font-mono text-[10px] opacity-80">
+              样本：{{ JSON.stringify(diffResult.summary.samples).slice(0, 300) }}</div>
+          </div>
+
+          <div v-if="diffResult.summary" class="grid grid-cols-1 lg:grid-cols-2 gap-4 text-xs">
+            <div v-if="diffResult.summary.column_diffs && Object.keys(diffResult.summary.column_diffs).length">
+              <div class="font-semibold text-slate-500 dark:text-slate-400 mb-1">字段差异数（仅匹配行）</div>
+              <div class="flex flex-wrap gap-1.5">
+                <span v-for="(v, k) in diffResult.summary.column_diffs" :key="k"
+                  class="px-2 py-0.5 rounded border"
+                  :class="v ? 'bg-amber-50 dark:bg-amber-950/40 border-amber-200 text-amber-700 dark:text-amber-300' : 'bg-slate-50 dark:bg-slate-800/50 border-slate-200 dark:border-slate-700 text-slate-500'">
+                  {{ k }}: {{ v }}</span>
+              </div>
+            </div>
+            <div v-if="diffResult.summary.schema_diff">
+              <div class="font-semibold text-slate-500 dark:text-slate-400 mb-1">Schema 差异</div>
+              <div class="text-slate-600 dark:text-slate-300 space-y-0.5">
+                <div v-if="diffResult.summary.schema_diff.left_only && diffResult.summary.schema_diff.left_only.length">
+                  仅左列：{{ diffResult.summary.schema_diff.left_only.join('、') }}</div>
+                <div v-if="diffResult.summary.schema_diff.right_only && diffResult.summary.schema_diff.right_only.length">
+                  仅右列：{{ diffResult.summary.schema_diff.right_only.join('、') }}</div>
+                <div v-if="diffResult.summary.schema_diff.type_mismatches && diffResult.summary.schema_diff.type_mismatches.length">
+                  类型不一致：{{ diffResult.summary.schema_diff.type_mismatches.map(m => m.column + '(' + m.left + '≠' + m.right + ')').join('、') }}</div>
+                <div v-if="!diffResult.summary.schema_diff.left_only?.length && !diffResult.summary.schema_diff.right_only?.length && !diffResult.summary.schema_diff.type_mismatches?.length" class="text-slate-400">无结构差异</div>
+              </div>
+            </div>
+          </div>
+          <div v-if="diffResult.summary && diffResult.summary.warnings && diffResult.summary.warnings.length"
+            class="mt-3 text-[11px] text-amber-600 dark:text-amber-400 space-y-0.5">
+            <div v-for="w in diffResult.summary.warnings" :key="w">⚠ {{ w }}</div>
+          </div>
+
+          <!-- 明细行 -->
+          <div v-if="diffResult.artifact_rows" class="mt-4">
+            <div class="flex items-center gap-2 flex-wrap mb-2">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">明细行（{{ fmtRows(diffRows.total || 0) }}）</div>
+              <div class="flex gap-1">
+                <button v-for="ct in ['', 'INSERT', 'DELETE', 'UPDATE', 'SAME']" :key="ct"
+                  @click="diffRowFilter = ct; diffRowPage = 0; loadDiffRows()"
+                  class="px-2 py-0.5 rounded text-[10px] border transition"
+                  :class="diffRowFilter === ct ? 'bg-indigo-600 text-white border-indigo-600' : 'border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800'">
+                  {{ ct || '全部' }}</button>
+              </div>
+              <div class="ml-auto flex gap-2">
+                <button @click="exportDiff('csv')" class="px-2.5 py-1 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800">导出 CSV</button>
+                <button @click="exportDiff('json')" class="px-2.5 py-1 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-[11px] rounded-lg hover:bg-slate-50 dark:hover:bg-slate-800">导出 JSON</button>
+              </div>
+            </div>
+            <div class="overflow-x-auto border border-slate-100 dark:border-slate-800 rounded-lg">
+              <table class="w-full text-[10px] font-mono">
+                <thead>
+                  <tr class="bg-slate-50 dark:bg-slate-800/50 text-slate-500">
+                    <th v-for="c in diffRows.columns" :key="c" class="px-2 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(r, i) in diffRows.rows" :key="i" class="border-t border-slate-100 dark:border-slate-800/70"
+                    :class="r[0] === 'DELETE' ? 'bg-rose-50/40 dark:bg-rose-950/20' : r[0] === 'INSERT' ? 'bg-emerald-50/40 dark:bg-emerald-950/20' : r[0] === 'UPDATE' ? 'bg-amber-50/40 dark:bg-amber-950/20' : ''">
+                    <td v-for="c in diffRows.columns" :key="c" class="px-2 py-1 whitespace-nowrap text-slate-700 dark:text-slate-300">{{ r[diffRows.columns.indexOf(c)] }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div class="flex items-center gap-2 mt-2 text-[11px] text-slate-500">
+              <button @click="diffRowPage = Math.max(0, diffRowPage - 1); loadDiffRows()" class="px-2 py-1 border border-slate-200 dark:border-slate-700 rounded">上一页</button>
+              <span>第 {{ diffRowPage + 1 }} 页</span>
+              <button @click="diffRowPage++; loadDiffRows()" class="px-2 py-1 border border-slate-200 dark:border-slate-700 rounded">下一页</button>
+            </div>
+          </div>
+          <div v-if="diffResult.summary && diffResult.summary.group_summary" class="mt-4">
+            <div class="text-xs font-semibold text-slate-500 dark:text-slate-400 mb-1">分组汇总（{{ diffResult.summary.group_summary.note }}）</div>
+            <div class="overflow-x-auto border border-slate-100 dark:border-slate-800 rounded-lg max-h-64">
+              <table class="w-full text-[10px] font-mono">
+                <thead>
+                  <tr class="bg-slate-50 dark:bg-slate-800/50 text-slate-500">
+                    <th v-for="c in diffResult.summary.group_summary.columns" :key="c" class="px-2 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c }}</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="(r, i) in diffResult.summary.group_summary.rows" :key="i" class="border-t border-slate-100 dark:border-slate-800/70">
+                    <td v-for="c in diffResult.summary.group_summary.columns" :key="c" class="px-2 py-1 whitespace-nowrap text-slate-700 dark:text-slate-300">{{ r[c] }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <!-- 运行历史 -->
+        <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold text-slate-900 dark:text-white">运行历史</h2>
+            <button @click="loadDiffRuns" class="text-xs text-indigo-600 hover:underline">↻ 刷新</button>
+          </div>
+          <table class="w-full text-xs">
+            <thead>
+              <tr class="text-slate-400 text-left">
+                <th class="py-1.5 pr-3 font-medium">ID</th>
+                <th class="py-1.5 pr-3 font-medium">名称</th>
+                <th class="py-1.5 pr-3 font-medium">状态</th>
+                <th class="py-1.5 pr-3 font-medium">一致性</th>
+                <th class="py-1.5 pr-3 font-medium">明细行</th>
+                <th class="py-1.5 pr-3 font-medium">耗时</th>
+                <th class="py-1.5 pr-3 font-medium">开始时间</th>
+                <th class="py-1.5 font-medium">操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="r in diffRuns" :key="r.id" class="border-t border-slate-100 dark:border-slate-800/70">
+                <td class="py-1.5 pr-3 font-mono text-slate-600 dark:text-slate-300">#{{ r.id }}</td>
+                <td class="py-1.5 pr-3 text-slate-700 dark:text-slate-200">{{ r.name }}</td>
+                <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded text-[10px] font-medium" :class="statusBadge(r.status)">{{ r.status }}</span></td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ r.consistency || '—' }}</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ r.artifact_rows }}</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ r.duration }}s</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ r.started_at }}</td>
+                <td class="py-1.5 whitespace-nowrap">
+                  <button @click="openDiffRun(r.id)" class="text-indigo-600 hover:underline mr-2">查看</button>
+                  <button v-if="r.status === 'RUNNING'" @click="cancelDiffRun(r.id)" class="text-rose-500 hover:underline mr-2">取消</button>
+                  <button @click="delDiffRun(r.id)" class="text-slate-400 hover:underline">删除</button>
+                </td>
+              </tr>
+              <tr v-if="!diffRuns.length">
+                <td colspan="8" class="py-6 text-center text-slate-400">暂无比对运行记录</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- ==================== 视图 L：湖仓管理（DuckLake Manager） ==================== -->
+      <div v-if="activeMenu === 'lakemgr'" class="p-8 max-w-[1400px] w-full mx-auto">
+        <div class="mb-6 flex items-center justify-between flex-wrap gap-3">
+          <div>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">湖仓管理（DuckLake Manager）</h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">
+              快照 / 历史查询（时间旅行）/ 提交变更 / 容量 / 维护 / 备份恢复 · 能力按运行时探测适配
+            </p>
+          </div>
+          <select v-model.number="lakeMgrConnId" @change="loadLakeMgr"
+            class="px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-700 dark:text-slate-200">
+            <option v-for="c in lakeMgrConns" :key="c.id" :value="c.id">{{ c.name }}</option>
+          </select>
+        </div>
+
+        <!-- 子菜单 -->
+        <div class="flex gap-1.5 flex-wrap mb-4">
+          <button v-for="t in [['snaps','📜 快照'],['hist','⏪ 历史查询'],['changes','📋 变更 Feed'],['cap','📦 容量'],['maint','🛠 维护'],['cleanup','🧹 清理与受控删除'],['backup','💾 备份恢复'],['ops','🧾 操作审计']]" :key="t[0]"
+            @click="switchLakeTab(t[0])"
+            class="px-3.5 py-1.5 rounded-lg text-xs font-medium transition"
+            :class="lakeMgrTab === t[0] ? 'bg-indigo-600 text-white' : 'bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'">
+            {{ t[1] }}</button>
+        </div>
+
+        <!-- 快照 -->
+        <div v-if="lakeMgrTab === 'snaps'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold text-slate-900 dark:text-white">快照列表（目录级提交，可能涉及多表）</h2>
+            <div class="flex items-center gap-2">
+              <button @click="lakeSnapDiffFrom = lakeSnapDiffTo; lakeSnapDiffTo = null" class="px-2.5 py-1 border border-slate-200 dark:border-slate-700 text-xs rounded-lg text-slate-600 dark:text-slate-300">设为比对起点</button>
+              <button @click="runLakeSnapDiff" :disabled="!lakeSnapDiffFrom || !lakeSnapDiffTo"
+                class="px-2.5 py-1 bg-indigo-600 text-white text-xs rounded-lg disabled:opacity-40">比对选中两快照</button>
+            </div>
+          </div>
+          <div class="text-[11px] text-slate-400 mb-2">点击行选择：先选两行（起点/终点），再「比对选中两快照」（走公共 Diff，consistency=exact）。当前：{{ lakeSnapDiffFrom || '—' }} → {{ lakeSnapDiffTo || '—' }}</div>
+          <table class="w-full text-xs">
+            <thead><tr class="text-slate-400 text-left">
+              <th class="py-1.5 pr-3 font-medium">版本</th><th class="py-1.5 pr-3 font-medium">时间</th>
+              <th class="py-1.5 pr-3 font-medium">Schema</th><th class="py-1.5 pr-3 font-medium">变更摘要</th>
+              <th class="py-1.5 font-medium">任务关联</th></tr></thead>
+            <tbody>
+              <tr v-for="s in lakeMgrSnaps" :key="s.snapshot_id" class="border-t border-slate-100 dark:border-slate-800/70 cursor-pointer"
+                :class="(lakeSnapDiffFrom === s.snapshot_id || lakeSnapDiffTo === s.snapshot_id) ? 'bg-indigo-50 dark:bg-indigo-950/40' : ''"
+                @click="pickLakeSnap(s.snapshot_id)">
+                <td class="py-1.5 pr-3 font-mono text-slate-700 dark:text-slate-200">v{{ s.snapshot_id }}</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ s.snapshot_time }}</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ s.schema_version }}</td>
+                <td class="py-1.5 pr-3 text-slate-500 font-mono text-[10px]">{{ JSON.stringify(s.changes || {}).slice(0, 80) }}</td>
+                <td class="py-1.5 text-slate-500 text-[10px]">{{ (s.task_runs || []).map(t => '#' + t.run_id + ' ' + t.model_key).join('、') || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div class="text-[11px] text-slate-400 mt-2">{{ lakeMgrSnapNote }}</div>
+        </div>
+
+        <!-- 历史查询 -->
+        <div v-if="lakeMgrTab === 'hist'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <h2 class="font-semibold text-slate-900 dark:text-white mb-3">历史查询（固定版本，可复现）</h2>
+          <div class="flex items-end gap-3 flex-wrap">
+            <div><label class="block text-[10px] text-slate-400 mb-1">表</label>
+              <select v-model="lakeHistForm.table" class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option v-for="t in lakeMgrTables" :key="t.schema + t.table" :value="t.schema + '.' + t.table">{{ t.schema }}.{{ t.table }}</option>
+              </select></div>
+            <div><label class="block text-[10px] text-slate-400 mb-1">版本</label>
+              <select v-model="lakeHistForm.version"
+                class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option :value="null">最新版本</option>
+                <option v-for="s in lakeMgrSnaps" :key="s.snapshot_id" :value="s.snapshot_id">
+                  v{{ s.snapshot_id }} · {{ (s.snapshot_time || '').slice(0, 19) }}{{ (s.task_runs || []).length ? ' · 关联任务' : '' }}
+                </option>
+              </select></div>
+            <div class="relative"><label class="block text-[10px] text-slate-400 mb-1">或按时间取当时版本</label>
+              <input readonly :value="lakeHistForm.as_of || ''" @click="openLakeCal" placeholder="点击选择日期时间"
+                class="px-2.5 py-1.5 w-48 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200 cursor-pointer" />
+              <!-- 日历弹层 -->
+              <div v-if="lakeCal.open" class="fixed inset-0 z-20" @click="lakeCal.open = false"></div>
+              <div v-if="lakeCal.open" class="absolute z-30 mt-1 w-64 bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 rounded-xl shadow-xl p-3">
+                <div class="flex items-center justify-between mb-2">
+                  <button @click="lakeCalMove(-1)" class="px-1.5 py-0.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">«</button>
+                  <button @click="lakeCalStep(-1)" class="px-1.5 py-0.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">‹</button>
+                  <div class="text-xs font-semibold text-slate-700 dark:text-slate-200">{{ lakeCal.y }} 年 {{ lakeCal.m }} 月</div>
+                  <button @click="lakeCalStep(1)" class="px-1.5 py-0.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">›</button>
+                  <button @click="lakeCalMove(1)" class="px-1.5 py-0.5 rounded text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">»</button>
+                </div>
+                <div class="grid grid-cols-7 gap-0.5 text-center text-[10px] text-slate-400 mb-1">
+                  <div v-for="w in ['一','二','三','四','五','六','日']" :key="w">{{ w }}</div>
+                </div>
+                <div class="grid grid-cols-7 gap-0.5">
+                  <template v-for="(c, i) in lakeCalCells" :key="i">
+                    <div v-if="c === null"></div>
+                    <button v-else @click="lakeCal.d = c"
+                      class="h-7 rounded text-xs transition"
+                      :class="lakeCal.d === c ? 'bg-indigo-600 text-white font-semibold'
+                        : 'text-slate-700 dark:text-slate-200 hover:bg-indigo-50 dark:hover:bg-indigo-950/50'">{{ c }}</button>
+                  </template>
+                </div>
+                <div class="flex items-center gap-1.5 mt-2 pt-2 border-t border-slate-100 dark:border-slate-800">
+                  <select v-model.number="lakeCal.hh" class="px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-xs text-slate-700 dark:text-slate-200">
+                    <option v-for="h in 24" :key="h-1" :value="h-1">{{ String(h-1).padStart(2, '0') }} 时</option>
+                  </select>
+                  <select v-model.number="lakeCal.mm" class="px-1.5 py-1 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded text-xs text-slate-700 dark:text-slate-200">
+                    <option v-for="m in [0,15,30,45]" :key="m" :value="m">{{ String(m).padStart(2, '0') }} 分</option>
+                  </select>
+                  <button @click="lakeCalToday" class="ml-auto px-2 py-1 text-[11px] text-indigo-600 hover:underline">今天</button>
+                  <button @click="lakeCalConfirm" class="px-2.5 py-1 bg-indigo-600 text-white text-[11px] rounded-lg">确定</button>
+                </div>
+              </div>
+            </div>
+            <div><label class="block text-[10px] text-slate-400 mb-1">行数上限</label>
+              <input v-model.number="lakeHistForm.limit" type="number" class="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" /></div>
+            <button @click="runLakeHist" class="px-4 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded-lg">查询</button>
+          </div>
+          <div v-if="lakeHistResult" class="mt-4">
+            <div class="text-xs text-slate-500 mb-2">{{ lakeHistResult.note }}（返回 {{ lakeHistResult.rows.length }} 行）</div>
+            <div class="overflow-x-auto border border-slate-100 dark:border-slate-800 rounded-lg max-h-96">
+              <table class="w-full text-[10px] font-mono">
+                <thead><tr class="bg-slate-50 dark:bg-slate-800/50 text-slate-500">
+                  <th v-for="c in lakeHistResult.columns" :key="c" class="px-2 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(r, i) in lakeHistResult.rows" :key="i" class="border-t border-slate-100 dark:border-slate-800/70">
+                    <td v-for="(c, j) in lakeHistResult.columns" :key="c" class="px-2 py-1 whitespace-nowrap text-slate-700 dark:text-slate-300">{{ r[j] }}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div v-if="lakeMgrMsg" class="mt-3 text-xs text-rose-600">{{ lakeMgrMsg }}</div>
+        </div>
+
+        <!-- 变更 Feed -->
+        <div v-if="lakeMgrTab === 'changes'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <h2 class="font-semibold text-slate-900 dark:text-white mb-3">提交变更（原生 Feed，原始事件）</h2>
+          <div class="flex items-end gap-3 flex-wrap">
+            <div><label class="block text-[10px] text-slate-400 mb-1">表</label>
+              <select v-model="lakeChgForm.table" class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option v-for="t in lakeMgrTables" :key="t.schema + t.table" :value="t.schema + '.' + t.table">{{ t.schema }}.{{ t.table }}</option>
+              </select></div>
+            <div><label class="block text-[10px] text-slate-400 mb-1">起始版本（含）</label>
+              <select v-model="lakeChgForm.from_version"
+                class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option :value="null" disabled>选择版本</option>
+                <option v-for="s in lakeMgrSnaps.slice().reverse()" :key="s.snapshot_id" :value="s.snapshot_id">
+                  v{{ s.snapshot_id }} · {{ (s.snapshot_time || '').slice(0, 19) }}
+                </option>
+              </select></div>
+            <div><label class="block text-[10px] text-slate-400 mb-1">结束版本（含）</label>
+              <select v-model="lakeChgForm.to_version"
+                class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option :value="null" disabled>选择版本</option>
+                <option v-for="s in lakeMgrSnaps" :key="s.snapshot_id" :value="s.snapshot_id">
+                  v{{ s.snapshot_id }} · {{ (s.snapshot_time || '').slice(0, 19) }}
+                </option>
+              </select></div>
+            <button @click="runLakeChanges" class="px-4 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded-lg">查询变更</button>
+          </div>
+          <div v-if="lakeChgResult" class="mt-4">
+            <div class="flex items-center gap-2 text-xs text-slate-500 mb-2">
+              <span>共 {{ lakeChgResult.row_count }} 事件</span>
+              <span v-for="(v, k) in lakeChgResult.operation_counts" :key="k" class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800">{{ k }}: {{ v }}</span>
+              <span v-if="!lakeChgResult.complete" class="text-amber-600">已截断（提升 limit 查全）</span>
+            </div>
+            <div class="p-2.5 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800 text-[10px] text-amber-700 dark:text-amber-300 space-y-0.5 mb-2">
+              <div v-for="n in lakeChgResult.notes" :key="n">⚠ {{ n }}</div>
+            </div>
+            <div class="overflow-x-auto border border-slate-100 dark:border-slate-800 rounded-lg max-h-96">
+              <table class="w-full text-[10px] font-mono">
+                <thead><tr class="bg-slate-50 dark:bg-slate-800/50 text-slate-500">
+                  <th v-for="c in lakeChgResult.columns" :key="c" class="px-2 py-1.5 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(r, i) in lakeChgResult.rows" :key="i" class="border-t border-slate-100 dark:border-slate-800/70">
+                    <td v-for="(c, j) in lakeChgResult.columns" :key="c" class="px-2 py-1 whitespace-nowrap text-slate-700 dark:text-slate-300">{{ r[j] }}</td></tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div v-if="lakeMgrMsg" class="mt-3 text-xs text-rose-600">{{ lakeMgrMsg }}</div>
+        </div>
+
+        <!-- 容量 -->
+        <div v-if="lakeMgrTab === 'cap' && lakeStorage" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+          <div v-for="c in [['快照数', lakeStorage.snapshot_count], ['活跃文件', lakeStorage.active_files + ' 个'],
+                            ['活跃字节', fmtBytes(lakeStorage.active_bytes)], ['磁盘占用', fmtBytes(lakeStorage.disk_bytes) + '（' + lakeStorage.disk_files + ' 文件）'],
+                            ['删除向量', lakeStorage.delete_files + ' 个 / ' + fmtBytes(lakeStorage.delete_bytes)],
+                            ['最早快照', lakeStorage.first_snapshot_time], ['最新快照', lakeStorage.last_snapshot_time],
+                            ['数据目录', lakeStorage.data_path]]" :key="c[0]"
+            class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-4">
+            <div class="text-[10px] text-slate-400">{{ c[0] }}</div>
+            <div class="text-sm font-semibold text-slate-800 dark:text-slate-100 mt-1 break-all">{{ c[1] }}</div>
+          </div>
+          <div class="col-span-2 lg:col-span-4 text-[11px] text-slate-400">{{ lakeStorage.note }}</div>
+        </div>
+
+        <!-- 维护 -->
+        <div v-if="lakeMgrTab === 'maint'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <h2 class="font-semibold text-slate-900 dark:text-white mb-1">维护（手动触发，默认不自动破坏性清理）</h2>
+          <div class="text-[11px] text-slate-400 mb-3">过期快照（元数据）与物理删除是两个阶段；CHECKPOINT 不是无害操作，均按实际版本审查后执行</div>
+          <div class="flex items-end gap-3 flex-wrap">
+            <div><label class="block text-[10px] text-slate-400 mb-1">操作</label>
+              <select v-model="lakeMaintForm.op" class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option value="expire">快照保留期清理（expire+cleanup+orphan）</option>
+                <option value="cleanup">清理旧文件（cleanup_old_files）</option>
+                <option value="orphan">清理孤儿文件（delete_orphaned_files）</option>
+                <option value="merge">小文件合并（merge_adjacent_files）</option>
+                <option value="rewrite">重写数据文件（rewrite_data_files）</option>
+                <option value="flush_inlined">内联数据落盘（flush_inlined_data）</option>
+              </select></div>
+            <div v-if="['merge','rewrite'].includes(lakeMaintForm.op)"><label class="block text-[10px] text-slate-400 mb-1">表</label>
+              <select v-model="lakeMaintForm.table" class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+                <option v-for="t in lakeMgrTables" :key="t.schema + t.table" :value="t.table">{{ t.table }}</option>
+              </select></div>
+            <div v-if="lakeMaintForm.op === 'expire'"><label class="block text-[10px] text-slate-400 mb-1">保留天数</label>
+              <input v-model.number="lakeMaintForm.keep_days" type="number" class="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" /></div>
+            <button @click="previewLakeMaint" class="px-4 py-1.5 border border-indigo-200 text-indigo-600 text-xs font-medium rounded-lg">预览影响</button>
+            <button @click="runLakeMaint" class="px-4 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg">执行</button>
+          </div>
+          <div v-if="lakeMaintResult" class="mt-3 p-3 rounded-lg text-xs"
+            :class="lakeMaintResult.error ? 'bg-rose-50 dark:bg-rose-950/40 text-rose-700' : 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700'">
+            <div>{{ lakeMaintResult.message || lakeMaintResult.impact_note }}</div>
+            <div v-for="st in (lakeMaintResult.steps || [])" :key="st.sql" class="font-mono text-[10px] opacity-80 mt-0.5">
+              {{ st.sql }}: {{ st.error || ('影响 ' + st.affected + ' 项') }}</div>
+          </div>
+
+          <!-- 定时清理（调度配置）：快照保留期到点自动清理 -->
+          <div class="mt-4 border border-slate-100 dark:border-slate-800 rounded-lg p-4">
+            <div class="flex items-center gap-2 mb-3">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">🕘 定时清理（调度配置）</div>
+              <label class="ml-auto flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
+                <input type="checkbox" v-model="lakeSched.enabled" class="accent-indigo-600" />
+                启用（每天自动清理快照保留期外数据）
+              </label>
+            </div>
+            <div class="flex items-center gap-3 flex-wrap">
+              <div class="flex items-center gap-2">
+                <span class="text-xs text-slate-500">每天</span>
+                <input v-model="lakeSched.run_at" type="time"
+                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
+                <span class="text-xs text-slate-500">执行清理，保留</span>
+                <input v-model.number="lakeSched.keep_days" type="number" min="1" max="3650"
+                  class="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" />
+                <span class="text-xs text-slate-500">天</span>
+              </div>
+              <button @click="saveLakeSched"
+                class="ml-auto px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">保存定时设置</button>
+            </div>
+            <div class="text-[10px] text-slate-400 mt-2">引擎内调度：到点自动执行（当天只跑一次，服务重启自动恢复）；执行记录见「清理与受控删除」页签</div>
+          </div>
+
+          <div v-if="lakeMgrMsg" class="mt-3 text-xs text-rose-600">{{ lakeMgrMsg }}</div>
+        </div>
+
+        <!-- 清理与受控删除（原系统管理-湖仓维护并入，以本页为准） -->
+        <div v-if="lakeMgrTab === 'cleanup'" class="space-y-4">
+          <!-- 执行记录 -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+            <div class="flex items-center mb-2">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">执行记录（定时与手动清理）</div>
+              <button @click="clearLakeRuns" class="ml-auto text-[11px] text-slate-400 hover:text-rose-500 transition">清空记录</button>
+            </div>
+            <div v-if="!lakeRuns.length" class="text-xs text-slate-400 py-2">暂无执行记录</div>
+            <table v-else class="w-full text-[11px]">
+              <thead>
+                <tr class="text-slate-400 text-left">
+                  <th class="py-1 pr-2 font-medium">时间</th><th class="py-1 pr-2 font-medium">保留天</th>
+                  <th class="py-1 pr-2 font-medium">状态</th><th class="py-1 pr-2 font-medium">结果</th>
+                  <th class="py-1 font-medium">耗时</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="r in lakeRuns" :key="r.id" class="border-t border-slate-100 dark:border-slate-800/70">
+                  <td class="py-1 pr-2 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">{{ r.started_at }}</td>
+                  <td class="py-1 pr-2 text-slate-500">{{ r.keep_days }}</td>
+                  <td class="py-1 pr-2"><span class="font-medium" :class="r.status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">{{ r.status }}</span></td>
+                  <td class="py-1 pr-2 text-slate-500 truncate max-w-[300px]" :title="r.message">{{ (r.steps || []).map(s => s.step + ':' + s.affected).join('、') || r.message }}</td>
+                  <td class="py-1 text-slate-400">{{ r.duration }}s</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+
+          <!-- 受控删表 -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+            <div class="flex items-center gap-2 mb-2">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">受控删表</div>
+              <span class="text-[10px] text-slate-400">删除为快照事务，旧快照保留期内可按恢复 SQL 找回（恢复 SQL 在执行确认弹窗中给出）</span>
+            </div>
+            <div class="flex flex-wrap gap-1.5">
+              <div v-for="t in lakeMgrTables" :key="t.schema + t.table"
+                class="flex items-center gap-1.5 px-2 py-1 rounded-lg border border-slate-200 dark:border-slate-800 text-xs">
+                <span class="text-slate-700 dark:text-slate-200">{{ t.schema }}.{{ t.table }}</span>
+                <span class="text-slate-400">{{ t.file_count }} 文件</span>
+                <button @click="dropLakeTable(t)" title="删除该湖仓表（旧快照保留期内可恢复）"
+                  class="px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-900 text-rose-500 text-[10px] hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
+              </div>
+              <div v-if="!lakeMgrTables.length" class="text-xs text-slate-400">暂无湖仓表</div>
+            </div>
+          </div>
+
+          <!-- 受控删行 -->
+          <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5 space-y-3">
+            <div class="flex items-center gap-2">
+              <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">按条件删除行</div>
+              <span class="text-[10px] text-slate-400">先预览影响行数，确认后执行；删除是快照事务，删错可按旧版本恢复</span>
+            </div>
+            <select v-model="lakeDel.table"
+              class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
+              <option value="" disabled>选择要删行的表</option>
+              <option v-for="t in lakeMgrTables" :key="t.schema + t.table" :value="t.schema + '.' + t.table">
+                {{ t.schema }}.{{ t.table }}
+              </option>
+            </select>
+            <textarea v-model="lakeDel.where" rows="2"
+              placeholder="WHERE 条件（不含 WHERE 关键字），如：&quot;year&quot; = '2023' AND &quot;month&quot; = '01' ；清空整表写 1=1"
+              class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+            <div class="flex items-center gap-2">
+              <button @click="previewLakeDelete" :disabled="lakeDel.busy"
+                class="px-3.5 py-1.5 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览影响</button>
+              <button v-if="lakeDel.preview" @click="confirmLakeDelete" :disabled="lakeDel.busy"
+                class="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition disabled:opacity-50">
+                删除 {{ fmtRows(lakeDel.preview.affected) }} 行
+              </button>
+            </div>
+            <div v-if="lakeDel.preview" class="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/30 p-3 space-y-2">
+              <div class="text-xs text-amber-700 dark:text-amber-300">
+                将删除 <b>{{ fmtRows(lakeDel.preview.affected) }}</b> 行（全表 {{ fmtRows(lakeDel.preview.total_rows) }} 行）
+              </div>
+              <div v-if="lakeDel.preview.sample && lakeDel.preview.sample.length" class="overflow-x-auto">
+                <table class="w-full text-[10px] font-mono">
+                  <thead>
+                    <tr class="text-slate-500">
+                      <th v-for="c in lakeDel.preview.columns" :key="c.name" class="px-2 py-1 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c.name }}</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    <tr v-for="(row, ri) in lakeDel.preview.sample" :key="ri" class="border-b border-slate-100 dark:border-slate-800/60">
+                      <td v-for="(v, ci) in row" :key="ci" class="px-2 py-0.5 whitespace-nowrap max-w-[160px] truncate"
+                        :class="v === null ? 'text-slate-400 italic' : ''">{{ v === null ? 'NULL' : v }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+            <div v-if="lakeDel.result" class="text-xs rounded-lg px-3 py-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">{{ lakeDel.result }}</div>
+          </div>
+        </div>
+
+        <!-- 备份恢复 -->
+        <div v-if="lakeMgrTab === 'backup'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <div class="flex items-center justify-between mb-3">
+            <h2 class="font-semibold text-slate-900 dark:text-white">备份与恢复演练（隔离校验，不覆盖生产）</h2>
+            <button @click="createLakeBackup" class="px-4 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded-lg">创建备份</button>
+          </div>
+          <div class="text-[11px] text-slate-400 mb-3">备份 = 目录库导出（pg_dump）+ 数据文件逐个 SHA256 清单；恢复演练校验摘要与 Parquet 可读性。备份前请暂停写入任务</div>
+          <table class="w-full text-xs">
+            <thead><tr class="text-slate-400 text-left">
+              <th class="py-1.5 pr-3 font-medium">ID</th><th class="py-1.5 pr-3 font-medium">快照版本</th>
+              <th class="py-1.5 pr-3 font-medium">文件</th><th class="py-1.5 pr-3 font-medium">字节</th>
+              <th class="py-1.5 pr-3 font-medium">演练状态</th><th class="py-1.5 pr-3 font-medium">RPO</th>
+              <th class="py-1.5 pr-3 font-medium">时间</th><th class="py-1.5 font-medium">操作</th></tr></thead>
+            <tbody>
+              <tr v-for="b in lakeBackups" :key="b.id" class="border-t border-slate-100 dark:border-slate-800/70">
+                <td class="py-1.5 pr-3 font-mono">#{{ b.id }}</td>
+                <td class="py-1.5 pr-3">v{{ b.catalog_version }}</td>
+                <td class="py-1.5 pr-3">{{ b.file_count }}</td>
+                <td class="py-1.5 pr-3">{{ fmtBytes(b.total_bytes) }}</td>
+                <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded text-[10px]"
+                  :class="b.restore_test_status === 'FILES_VERIFIED' ? 'bg-emerald-100 text-emerald-700' : b.restore_test_status === 'FAILED' ? 'bg-rose-100 text-rose-700' : 'bg-slate-100 text-slate-500'">{{ b.restore_test_status }}</span>
+                  <div v-if="b.restore_test_note" class="text-[10px] text-slate-400 mt-0.5 max-w-[280px]">{{ b.restore_test_note }}</div></td>
+                <td class="py-1.5 pr-3 text-slate-500 text-[10px]">{{ b.rpo_note }}</td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ b.created_at }}</td>
+                <td class="py-1.5"><button @click="restoreTestLake(b.id)" class="text-indigo-600 hover:underline">恢复演练</button></td>
+              </tr>
+              <tr v-if="!lakeBackups.length"><td colspan="8" class="py-6 text-center text-slate-400">暂无备份</td></tr>
+            </tbody>
+          </table>
+          <div v-if="lakeMgrMsg" class="mt-3 text-xs" :class="lakeMgrMsg.startsWith('✅') ? 'text-emerald-600' : 'text-rose-600'">{{ lakeMgrMsg }}</div>
+        </div>
+
+        <!-- 操作审计 -->
+        <div v-if="lakeMgrTab === 'ops'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+          <h2 class="font-semibold text-slate-900 dark:text-white mb-3">操作审计（维护 / 备份 / 恢复演练）</h2>
+          <table class="w-full text-xs">
+            <thead><tr class="text-slate-400 text-left">
+              <th class="py-1.5 pr-3 font-medium">时间</th><th class="py-1.5 pr-3 font-medium">操作</th>
+              <th class="py-1.5 pr-3 font-medium">状态</th><th class="py-1.5 pr-3 font-medium">耗时</th>
+              <th class="py-1.5 font-medium">摘要</th></tr></thead>
+            <tbody>
+              <tr v-for="o in lakeOps" :key="o.id" class="border-t border-slate-100 dark:border-slate-800/70">
+                <td class="py-1.5 pr-3 text-slate-500">{{ o.created_at }}</td>
+                <td class="py-1.5 pr-3 font-mono">{{ o.operation }}</td>
+                <td class="py-1.5 pr-3"><span class="px-1.5 py-0.5 rounded text-[10px]" :class="o.status === 'SUCCESS' ? 'bg-emerald-100 text-emerald-700' : 'bg-rose-100 text-rose-700'">{{ o.status }}</span></td>
+                <td class="py-1.5 pr-3 text-slate-500">{{ o.duration }}s</td>
+                <td class="py-1.5 text-slate-500 text-[10px] truncate max-w-[420px]" :title="o.audit">{{ o.audit }}</td>
+              </tr>
+              <tr v-if="!lakeOps.length"><td colspan="5" class="py-6 text-center text-slate-400">暂无操作记录</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
       <!-- ==================== 视图 3/4：源库管理 / 目标库管理 ==================== -->
       <!-- ==================== SQL 工作台（跨库只读查询） ==================== -->
       <!-- v-show 保活：切换模块不销毁 CodeMirror 会话（v-if 会毁掉编辑器 DOM 丢失 SQL） -->
@@ -2133,13 +2829,6 @@
               class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
               <span>⚙</span> 参数配置
             </button>
-            <button @click="setSysSection('lake'); openLakeMaint()"
-              :class="sysSection === 'lake'
-                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
-                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
-              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
-              <span>🕘</span> 湖仓维护
-            </button>
             <div class="hidden lg:block px-3 pt-3 pb-1 text-[10px] font-semibold text-slate-400 uppercase tracking-wide">更多功能位</div>
             <div class="hidden lg:block px-3 pb-2 text-[11px] text-slate-400 leading-relaxed">后续系统级功能（调度接入 / 日志清理 / 安全等）在此追加</div>
           </aside>
@@ -2243,186 +2932,6 @@
           </div>
 
           <!-- ===== Git 同步 ===== -->
-          <!-- 湖仓维护（DuckLake 快照保留期 / 数据文件清理） -->
-          <div v-if="sysSection === 'lake'">
-            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm">
-              <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center gap-3">
-                <h2 class="text-sm font-semibold text-slate-900 dark:text-white">🕘 湖仓维护（DuckLake）</h2>
-                <select v-model="lakeConnId" @change="loadLakeOverview"
-                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
-                  <option v-for="c in lakeConns" :key="c.id" :value="c.id">{{ c.name }}</option>
-                </select>
-              </div>
-              <div class="p-6 space-y-5">
-                <div v-if="lakeOverview" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
-                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
-                    <div class="text-[10px] text-slate-400">快照数</div>
-                    <div class="text-xl font-bold text-slate-800 dark:text-slate-100">{{ lakeOverview.snapshot_count }}</div>
-                  </div>
-                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
-                    <div class="text-[10px] text-slate-400">最早快照</div>
-                    <div class="text-xs font-mono text-slate-700 dark:text-slate-200 mt-1">{{ lakeOverview.first_snapshot || '—' }}</div>
-                  </div>
-                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
-                    <div class="text-[10px] text-slate-400">最新快照</div>
-                    <div class="text-xs font-mono text-slate-700 dark:text-slate-200 mt-1">{{ lakeOverview.last_snapshot || '—' }}</div>
-                  </div>
-                  <div class="p-3 rounded-lg bg-slate-50 dark:bg-slate-800/50">
-                    <div class="text-[10px] text-slate-400">表</div>
-                    <div class="text-xs text-slate-700 dark:text-slate-200 mt-1">
-                      <div v-for="t in lakeOverview.tables" :key="t.schema + t.table"
-                        class="flex items-center gap-1 py-0.5">
-                        <span class="truncate">{{ t.schema }}.{{ t.table }}</span>
-                        <span class="text-slate-400 shrink-0">{{ t.rows === null ? '' : fmtRows(t.rows) + ' 行' }}</span>
-                        <button @click="dropLakeTable(t)" title="删除该湖仓表（旧快照保留期内可恢复）"
-                          class="ml-auto shrink-0 px-1.5 py-0.5 rounded border border-rose-200 dark:border-rose-900 text-rose-500 text-[10px] hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
-                  <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">快照保留期清理</div>
-                  <div class="flex items-center gap-3 flex-wrap">
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-slate-500">保留</span>
-                      <input v-model.number="lakeKeepDays" type="number" min="1" max="3650"
-                        class="w-24 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" />
-                      <span class="text-xs text-slate-500">天（更早的快照过期，其数据文件被清理）</span>
-                    </div>
-                    <div class="ml-auto flex items-center gap-2">
-                      <button @click="runLakeExpire(true)" :disabled="lakeBusy"
-                        class="px-3.5 py-1.5 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览影响</button>
-                      <button @click="confirmLakeExpire" :disabled="lakeBusy"
-                        class="px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition disabled:opacity-50">
-                        {{ lakeBusy ? '执行中…' : '执行清理' }}
-                      </button>
-                    </div>
-                  </div>
-                  <div v-if="lakeResult" class="text-xs rounded-lg px-3 py-2"
-                    :class="lakeResult.error ? 'bg-rose-50 dark:bg-rose-950/50 text-rose-700 dark:text-rose-300' : 'bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300'">
-                    <div>{{ lakeResult.error || lakeResult.message }}</div>
-                    <div v-for="st in (lakeResult.steps || [])" :key="st.step" class="mt-1 font-mono text-[11px] opacity-80">
-                      {{ st.step }}: 影响 {{ st.affected }} 项
-                    </div>
-                    <div v-if="lakeResult.snapshot_count_now !== undefined" class="mt-1 opacity-80">
-                      剩余快照：{{ lakeResult.snapshot_count_now }}
-                    </div>
-                  </div>
-                </div>
-
-                <!-- 按条件删除行（受控删行） -->
-                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
-                  <div class="flex items-center gap-2">
-                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">按条件删除行</div>
-                    <span class="text-[10px] text-slate-400">先预览影响行数，确认后执行；删除是快照事务，删错可按旧版本恢复</span>
-                  </div>
-                  <select v-model="lakeDel.table"
-                    class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200">
-                    <option value="" disabled>选择要删行的表</option>
-                    <option v-for="t in (lakeOverview?.tables || [])" :key="t.schema + t.table" :value="t.schema + '.' + t.table">
-                      {{ t.schema }}.{{ t.table }}（{{ t.rows === null ? '?' : fmtRows(t.rows) }} 行）
-                    </option>
-                  </select>
-                  <textarea v-model="lakeDel.where" rows="2"
-                    placeholder="WHERE 条件（不含 WHERE 关键字），如：&quot;year&quot; = '2023' AND &quot;month&quot; = '01' ；清空整表写 1=1"
-                    class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
-                  <div class="flex items-center gap-2">
-                    <button @click="previewLakeDelete" :disabled="lakeDel.busy"
-                      class="px-3.5 py-1.5 border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs font-medium rounded-lg hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition disabled:opacity-50">预览影响</button>
-                    <button v-if="lakeDel.preview" @click="confirmLakeDelete" :disabled="lakeDel.busy"
-                      class="px-3.5 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition disabled:opacity-50">
-                      删除 {{ fmtRows(lakeDel.preview.affected) }} 行
-                    </button>
-                  </div>
-                  <div v-if="lakeDel.preview" class="rounded-lg border border-amber-200 dark:border-amber-900 bg-amber-50/60 dark:bg-amber-950/30 p-3 space-y-2">
-                    <div class="text-xs text-amber-700 dark:text-amber-300">
-                      将删除 <b>{{ fmtRows(lakeDel.preview.affected) }}</b> 行（全表 {{ fmtRows(lakeDel.preview.total_rows) }} 行）
-                    </div>
-                    <div v-if="lakeDel.preview.sample && lakeDel.preview.sample.length" class="overflow-x-auto">
-                      <table class="w-full text-[10px] font-mono">
-                        <thead>
-                          <tr class="text-slate-500">
-                            <th v-for="c in lakeDel.preview.columns" :key="c.name" class="px-2 py-1 text-left whitespace-nowrap border-b border-slate-200 dark:border-slate-700">{{ c.name }}</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          <tr v-for="(row, ri) in lakeDel.preview.sample" :key="ri" class="border-b border-slate-100 dark:border-slate-800/60">
-                            <td v-for="(v, ci) in row" :key="ci" class="px-2 py-0.5 whitespace-nowrap max-w-[160px] truncate"
-                              :class="v === null ? 'text-slate-400 italic' : ''">{{ v === null ? 'NULL' : v }}</td>
-                          </tr>
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-                  <div v-if="lakeDel.result" class="text-xs rounded-lg px-3 py-2 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-700 dark:text-emerald-300">{{ lakeDel.result }}</div>
-                </div>
-
-                <!-- 定时清理 -->
-                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-3">
-                  <div class="flex items-center gap-2">
-                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">定时清理</div>
-                    <label class="ml-auto flex items-center gap-1.5 text-xs text-slate-500 dark:text-slate-400 cursor-pointer">
-                      <input type="checkbox" v-model="lakeSched.enabled" class="accent-indigo-600" />
-                      启用（每天自动清理）
-                    </label>
-                  </div>
-                  <div class="flex items-center gap-3 flex-wrap">
-                    <div class="flex items-center gap-2">
-                      <span class="text-xs text-slate-500">每天</span>
-                      <input v-model="lakeSched.run_at" type="time"
-                        class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-200" />
-                      <span class="text-xs text-slate-500">执行清理，保留</span>
-                      <input v-model.number="lakeSched.keep_days" type="number" min="1" max="3650"
-                        class="w-20 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200" />
-                      <span class="text-xs text-slate-500">天</span>
-                    </div>
-                    <button @click="saveLakeSched"
-                      class="ml-auto px-3.5 py-1.5 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg transition">保存定时设置</button>
-                  </div>
-                  <div class="text-[10px] text-slate-400">引擎内调度：到点自动执行（当天只跑一次，服务重启后自动恢复），每次执行留存记录。</div>
-                </div>
-
-                <!-- 执行记录 -->
-                <div class="border border-slate-100 dark:border-slate-800 rounded-lg p-4 space-y-2">
-                  <div class="flex items-center">
-                    <div class="text-xs font-semibold text-slate-500 dark:text-slate-400">执行记录（定时与手动）</div>
-                    <button @click="clearLakeRuns" class="ml-auto text-[11px] text-slate-400 hover:text-rose-500 transition">清空记录</button>
-                  </div>
-                  <div v-if="!lakeRuns.length" class="text-xs text-slate-400 py-2">暂无执行记录</div>
-                  <table v-else class="w-full text-[11px]">
-                    <thead>
-                      <tr class="text-slate-400 text-left">
-                        <th class="py-1 pr-2 font-medium">时间</th>
-                        <th class="py-1 pr-2 font-medium">保留天</th>
-                        <th class="py-1 pr-2 font-medium">状态</th>
-                        <th class="py-1 pr-2 font-medium">结果</th>
-                        <th class="py-1 font-medium">耗时</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <tr v-for="r in lakeRuns" :key="r.id" class="border-t border-slate-100 dark:border-slate-800/70">
-                        <td class="py-1 pr-2 font-mono text-slate-600 dark:text-slate-300 whitespace-nowrap">{{ r.started_at }}</td>
-                        <td class="py-1 pr-2 text-slate-500">{{ r.keep_days }}</td>
-                        <td class="py-1 pr-2">
-                          <span class="font-medium" :class="r.status === 'SUCCESS' ? 'text-emerald-600' : 'text-rose-600'">{{ r.status }}</span>
-                        </td>
-                        <td class="py-1 pr-2 text-slate-500 truncate max-w-[300px]"
-                          :title="r.message">{{ (r.steps || []).map(s => s.step + ':' + s.affected).join('、') || r.message }}</td>
-                        <td class="py-1 text-slate-400">{{ r.duration }}s</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-
-                <div class="text-[11px] text-slate-400 leading-relaxed">
-                  💡 快照在每次写入事务（同步/转换发布）时产生；保留期外的快照不可再时间旅行。
-                  建议先「预览影响」确认数量后再执行清理；清理会同时处理孤儿文件（写入中断遗留）。
-                </div>
-              </div>
-            </div>
-          </div>
-
           <div v-if="sysSection === 'git'">
         <!-- Git 同步（转换任务 SQL 资产 → 内网 Gitea） -->
         <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -6192,6 +6701,374 @@
           } finally { sysParamsSaving.value = false; }
         };
 
+        // --- 数据比对（公共 Data Diff） ---
+        const diffDefs = ref([]);
+        const diffRuns = ref([]);
+        const diffConns = ref([]);
+        const diffFileConns = ref([]);
+        const diffFiles = ref({ left: [], right: [] });
+        const mkDiffSide = () => ({ kind: 'table', connection_id: null, file_conn_id: null, file_id: null, table: '', sql: '', snapshot_version: '', filter: '', projection: '' });
+        const diffForm = ref({
+          defId: null, name: '',
+          left: mkDiffSide(), right: mkDiffSide(),
+          rules: { key_columns: 'id', group_by: '', float_abs_tol: 1e-9, float_rel_tol: 1e-6, time_precision: 'second', case_sensitive: true, trim_whitespace: false, null_equals_empty: false, unicode_normalize: false, column_map: '' },
+        });
+        const diffResult = ref(null);
+        const diffRows = ref({ rows: [], columns: [], total: 0 });
+        const diffRowFilter = ref('');
+        const diffRowPage = ref(0);
+        const diffMsg = ref('');
+        const diffBusy = ref(false);
+        let diffPollTimer = null;
+
+        const loadDiffDefs = async () => {
+          const [d, c] = await Promise.all([
+            fetch('/api/diff/definitions').then(r => r.json()),
+            fetch('/api/connections').then(r => r.json()),
+          ]);
+          diffDefs.value = Array.isArray(d) ? d : [];
+          const all = Array.isArray(c) ? c : (c.connections || []);
+          diffConns.value = all.filter(x => x.type !== 'file' && x.role === 'source');
+          diffFileConns.value = all.filter(x => x.type === 'file');
+        };
+        const diffConnsFor = () => diffConns.value;
+        const onDiffKind = (side) => {
+          const s = diffForm.value[side];
+          if (s.kind === 'file' && s.file_conn_id) loadDiffFiles(side);
+        };
+        const loadDiffFiles = async (side) => {
+          const s = diffForm.value[side];
+          if (!s.file_conn_id) return;
+          diffFiles.value[side] = await fetch(`/api/filesets/${s.file_conn_id}/files`).then(r => r.json());
+        };
+        const buildDiffRef = (side) => {
+          const s = diffForm.value[side];
+          const ref = { kind: s.kind };
+          if (s.kind === 'file') {
+            if (!s.file_id) throw new Error('请选择文件表');
+            ref.file_id = s.file_id;
+          } else {
+            if (!s.connection_id) throw new Error('请选择连接');
+            ref.connection_id = s.connection_id;
+            if (s.kind === 'table' || s.kind === 'snapshot') ref.table = s.table;
+            if (s.kind === 'sql') ref.sql = s.sql;
+            if (s.kind === 'snapshot' && s.snapshot_version !== '' && s.snapshot_version !== null) ref.snapshot_version = Number(s.snapshot_version);
+          }
+          if (s.filter) ref.filter = s.filter;
+          if (s.projection) ref.projection = s.projection.split(',').map(x => x.trim()).filter(Boolean);
+          return ref;
+        };
+        const buildDiffPayload = () => {
+          const f = diffForm.value;
+          const rules = {
+            float_abs_tol: Number(f.rules.float_abs_tol), float_rel_tol: Number(f.rules.float_rel_tol),
+            time_precision: f.rules.time_precision, case_sensitive: !!f.rules.case_sensitive,
+            trim_whitespace: !!f.rules.trim_whitespace, null_equals_empty: !!f.rules.null_equals_empty,
+            unicode_normalize: !!f.rules.unicode_normalize,
+          };
+          if ((f.rules.column_map || '').trim()) {
+            try { rules.column_map = JSON.parse(f.rules.column_map); }
+            catch (e) { throw new Error('字段映射 JSON 无法解析'); }
+          }
+          return {
+            name: f.name,
+            left_ref: buildDiffRef('left'), right_ref: buildDiffRef('right'),
+            rules,
+            key_columns: f.rules.key_columns.split(',').map(x => x.trim()).filter(Boolean),
+            group_by: f.rules.group_by.split(',').map(x => x.trim()).filter(Boolean),
+          };
+        };
+        const diffValidate = async () => {
+          diffBusy.value = true; diffMsg.value = '';
+          try {
+            const res = await fetch('/api/diff/validate', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(buildDiffPayload()),
+            });
+            const d = await res.json();
+            if (res.ok) {
+              diffMsg.value = `✅ 校验通过（模式 ${d.mode}，左 ${d.left.columns.length} 列 / 右 ${d.right.columns.length} 列，一致性 ${d.consistency}）`;
+            } else {
+              diffMsg.value = '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+            }
+          } catch (e) { diffMsg.value = '❌ ' + e.message; }
+          finally { diffBusy.value = false; }
+        };
+        const saveDiffDef = async () => {
+          diffBusy.value = true; diffMsg.value = '';
+          try {
+            const p = buildDiffPayload();
+            const body = { name: p.name || '未命名比对', left_ref: p.left_ref, right_ref: p.right_ref, rules: { ...p.rules, key_columns: p.key_columns }, group_by: p.group_by };
+            const id = diffForm.value.defId;
+            const res = await fetch(id ? `/api/diff/definitions/${id}` : '/api/diff/definitions', {
+              method: id ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(body),
+            });
+            const d = await res.json();
+            diffMsg.value = res.ok ? '✅ ' + d.message : '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+            if (res.ok) await loadDiffDefs();
+          } catch (e) { diffMsg.value = '❌ ' + e.message; }
+          finally { diffBusy.value = false; }
+        };
+        const loadDiffDefForm = async () => {
+          const id = diffForm.value.defId;
+          if (!id) { diffForm.value.name = ''; return; }
+          const d = diffDefs.value.find(x => x.id === id);
+          if (!d) return;
+          const f = diffForm.value;
+          f.name = d.name;
+          for (const side of ['left', 'right']) {
+            const r = d[side + '_ref'] || {};
+            f[side] = { ...mkDiffSide(), ...r, file_conn_id: null, snapshot_version: r.snapshot_version ?? '' };
+            if (r.projection) f[side].projection = r.projection.join(',');
+            if (r.kind === 'file' && r.file_id) {
+              // 反查该文件属于哪个文件数据源（回显下拉）
+              for (const c of diffFileConns.value) {
+                const files = await fetch(`/api/filesets/${c.id}/files`).then(x => x.json()).catch(() => []);
+                if (files.some(x => x.id === r.file_id)) {
+                  f[side].file_conn_id = c.id;
+                  diffFiles.value[side] = files;
+                  break;
+                }
+              }
+            }
+          }
+          const rules = d.rules || {};
+          f.rules = {
+            key_columns: (rules.key_columns || []).join(','), group_by: (d.group_by || []).join(','),
+            float_abs_tol: rules.float_abs_tol ?? 1e-9, float_rel_tol: rules.float_rel_tol ?? 1e-6,
+            time_precision: rules.time_precision || 'second',
+            case_sensitive: rules.case_sensitive ?? true, trim_whitespace: !!rules.trim_whitespace,
+            null_equals_empty: !!rules.null_equals_empty, unicode_normalize: !!rules.unicode_normalize,
+            column_map: rules.column_map ? JSON.stringify(rules.column_map) : '',
+          };
+        };
+        const runDiff = async () => {
+          diffBusy.value = true; diffMsg.value = '';
+          try {
+            const p = buildDiffPayload();
+            const body = { ...p, rules: { ...p.rules, key_columns: p.key_columns }, definition_id: diffForm.value.defId };
+            const res = await fetch('/api/diff/runs', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+            });
+            const d = await res.json();
+            if (!res.ok) { diffMsg.value = '❌ ' + (d.detail?.message || JSON.stringify(d.detail)); return; }
+            diffMsg.value = `✅ 作业已提交（run #${d.run_id}）`;
+            await loadDiffRuns();
+            await openDiffRun(d.run_id, true);
+          } catch (e) { diffMsg.value = '❌ ' + e.message; }
+          finally { diffBusy.value = false; }
+        };
+        const openDiffRun = async (id, poll = false) => {
+          const d = await fetch(`/api/diff/runs/${id}`).then(r => r.json());
+          diffResult.value = d;
+          diffRowFilter.value = ''; diffRowPage.value = 0;
+          if (d.artifact_rows) await loadDiffRows();
+          if (poll && d.status === 'RUNNING') {
+            if (diffPollTimer) clearTimeout(diffPollTimer);
+            diffPollTimer = setTimeout(() => openDiffRun(id, true), 2500);
+          }
+        };
+        const loadDiffRows = async () => {
+          if (!diffResult.value) return;
+          const q = new URLSearchParams({ change_type: diffRowFilter.value, offset: diffRowPage.value * 50, limit: 50 });
+          diffRows.value = await fetch(`/api/diff/runs/${diffResult.value.id}/rows?${q}`).then(r => r.json());
+        };
+        const exportDiff = (fmt) => {
+          if (!diffResult.value) return;
+          window.open(`/api/diff/runs/${diffResult.value.id}/export?format=${fmt}&change_type=${diffRowFilter.value}`, '_blank');
+        };
+        const cancelDiffRun = async (id) => {
+          await fetch(`/api/diff/runs/${id}/cancel`, { method: 'POST' });
+          await openDiffRun(id);
+          await loadDiffRuns();
+        };
+        const delDiffRun = async (id) => {
+          if (!confirm('删除该运行及其明细产物？')) return;
+          await fetch(`/api/diff/runs/${id}`, { method: 'DELETE' });
+          if (diffResult.value && diffResult.value.id === id) diffResult.value = null;
+          await loadDiffRuns();
+        };
+        const delDiffDef = async (id) => {
+          if (!confirm('删除该比对定义（运行历史保留）？')) return;
+          await fetch(`/api/diff/definitions/${id}`, { method: 'DELETE' });
+          diffForm.value.defId = null;
+          await loadDiffDefs();
+        };
+        const loadDiffRuns = async () => {
+          const d = await fetch('/api/diff/runs?limit=50').then(r => r.json());
+          diffRuns.value = d.runs || [];
+        };
+
+        // --- 湖仓管理（DuckLake Manager） ---
+        const lakeMgrTab = ref('snaps');
+        const lakeMgrConns = ref([]);
+        const lakeMgrConnId = ref(null);
+        const lakeMgrSnaps = ref([]);
+        const lakeMgrSnapNote = ref('');
+        const lakeMgrTables = ref([]);
+        const lakeStorage = ref(null);
+        const lakeHistForm = ref({ table: '', version: null, as_of: '', limit: 200 });
+        const lakeHistResult = ref(null);
+        const lakeChgForm = ref({ table: '', from_version: null, to_version: null });
+        const lakeChgResult = ref(null);
+        const lakeMaintForm = ref({ op: 'expire', keep_days: 30, table: '' });
+        const lakeMaintResult = ref(null);
+        const lakeBackups = ref([]);
+        const lakeOps = ref([]);
+        const lakeMgrMsg = ref('');
+        const lakeSnapDiffFrom = ref(null);
+        const lakeSnapDiffTo = ref(null);
+
+        const loadLakeMgr = async () => {
+          lakeMgrMsg.value = '';
+          const c = await fetch('/api/connections').then(r => r.json());
+          const all = Array.isArray(c) ? c : (c.connections || []);
+          lakeMgrConns.value = all.filter(x => x.type === 'ducklake');
+          if (!lakeMgrConnId.value && lakeMgrConns.value.length) lakeMgrConnId.value = lakeMgrConns.value[0].id;
+          if (!lakeMgrConnId.value) return;
+          lakeConnId.value = lakeMgrConnId.value;   // 旧湖仓维护函数共用同一连接选择
+          const id = lakeMgrConnId.value;
+          const [snaps, tabs, stor, backs, ops] = await Promise.all([
+            fetch(`/api/lakes/${id}/snapshots?limit=100`).then(r => r.json()).catch(() => ({})),
+            fetch(`/api/lakes/${id}/tables`).then(r => r.json()).catch(() => ({})),
+            fetch(`/api/lakes/${id}/storage`).then(r => r.json()).catch(() => null),
+            fetch(`/api/lakes/backups?conn_id=${id}`).then(r => r.json()).catch(() => []),
+            fetch(`/api/lakes/operations?conn_id=${id}`).then(r => r.json()).catch(() => []),
+          ]);
+          lakeMgrSnaps.value = snaps.snapshots || [];
+          lakeMgrSnapNote.value = snaps.note || '';
+          lakeMgrTables.value = tabs.tables || [];
+          lakeStorage.value = stor;
+          lakeBackups.value = backs;
+          lakeOps.value = ops;
+          await loadLakeSched();   // 维护页签的定时清理（调度）配置
+          if (!lakeHistForm.value.table && lakeMgrTables.value.length) {
+            lakeHistForm.value.table = lakeMgrTables.value[0].schema + '.' + lakeMgrTables.value[0].table;
+            lakeChgForm.value.table = lakeHistForm.value.table;
+            lakeMaintForm.value.table = lakeMgrTables.value[0].table;
+          }
+        };
+        const pickLakeSnap = (v) => {
+          if (lakeSnapDiffFrom.value === null) lakeSnapDiffFrom.value = v;
+          else if (lakeSnapDiffTo.value === null && v !== lakeSnapDiffFrom.value) lakeSnapDiffTo.value = v;
+          else { lakeSnapDiffFrom.value = v; lakeSnapDiffTo.value = null; }
+        };
+        const runLakeSnapDiff = async () => {
+          const [sch, tbl] = lakeHistForm.value.table.split('.');
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/snapshot-diff`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ schema_name: sch, table: tbl, from_version: lakeSnapDiffFrom.value, to_version: lakeSnapDiffTo.value }),
+          });
+          const d = await res.json();
+          if (res.ok) {
+            activeMenu.value = 'diff';
+            await loadDiffDefs(); await loadDiffRuns();
+            await openDiffRun(d.run_id, true);
+          } else {
+            lakeMgrMsg.value = '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+          }
+        };
+        const runLakeHist = async () => {
+          lakeMgrMsg.value = ''; lakeHistResult.value = null;
+          const [sch, tbl] = lakeHistForm.value.table.split('.');
+          const f = lakeHistForm.value;
+          // datetime-local 值 "YYYY-MM-DDTHH:mm" → "YYYY-MM-DD HH:mm:00"
+          const asOf = f.as_of ? f.as_of.replace('T', ' ') + (f.as_of.length <= 16 ? ':00' : '') : null;
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/history-query`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ schema_name: sch, table: tbl, version: f.version || null, as_of: asOf, limit: f.limit || 200 }),
+          });
+          const d = await res.json();
+          if (res.ok) lakeHistResult.value = d;
+          else lakeMgrMsg.value = '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+        };
+        // --- 湖仓管理：历史查询的日历日期选择弹层 ---
+        const now = new Date();
+        const lakeCal = ref({ open: false, y: now.getFullYear(), m: now.getMonth() + 1, d: now.getDate(), hh: 0, mm: 0 });
+        const lakeCalCells = computed(() => {
+          const { y, m } = lakeCal.value;
+          const first = new Date(y, m - 1, 1).getDay();       // 0=周日
+          const offset = (first + 6) % 7;                     // 周一起始
+          const days = new Date(y, m, 0).getDate();
+          return [...Array(offset).fill(null), ...Array.from({ length: days }, (_, i) => i + 1)];
+        });
+        const openLakeCal = () => {
+          const f = lakeHistForm.value.as_of;
+          if (f) {
+            const mm = f.match(/(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2})/);
+            if (mm) Object.assign(lakeCal.value, { y: +mm[1], m: +mm[2], d: +mm[3], hh: +mm[4], mm: +mm[5] });
+          }
+          lakeCal.value.open = true;
+        };
+        const lakeCalStep = (n) => {
+          let { y, m } = lakeCal.value;
+          m += n;
+          if (m < 1) { m = 12; y--; } else if (m > 12) { m = 1; y++; }
+          Object.assign(lakeCal.value, { y, m });
+        };
+        const lakeCalMove = (n) => { lakeCal.value.y += n; };
+        const lakeCalToday = () => {
+          const t = new Date();
+          Object.assign(lakeCal.value, { y: t.getFullYear(), m: t.getMonth() + 1, d: t.getDate() });
+        };
+        const lakeCalConfirm = () => {
+          const c = lakeCal.value;
+          lakeHistForm.value.as_of = `${c.y}-${String(c.m).padStart(2, '0')}-${String(c.d).padStart(2, '0')} `
+            + `${String(c.hh).padStart(2, '0')}:${String(c.mm).padStart(2, '0')}`;
+          c.open = false;
+        };
+
+        const runLakeChanges = async () => {
+          lakeMgrMsg.value = ''; lakeChgResult.value = null;
+          const [sch, tbl] = lakeChgForm.value.table.split('.');
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/changes`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ schema_name: sch, table: tbl, from_version: lakeChgForm.value.from_version, to_version: lakeChgForm.value.to_version }),
+          });
+          const d = await res.json();
+          if (res.ok) lakeChgResult.value = d;
+          else lakeMgrMsg.value = '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+        };
+        const previewLakeMaint = async () => {
+          lakeMgrMsg.value = '';
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/maintenance/preview`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(lakeMaintForm.value),
+          });
+          lakeMaintResult.value = await res.json();
+        };
+        const runLakeMaint = async () => {
+          if (!confirm(`确认执行「${lakeMaintForm.value.op}」？维护操作不可撤销，请确保已了解影响`)) return;
+          lakeMgrMsg.value = '';
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/maintenance/runs`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(lakeMaintForm.value),
+          });
+          const d = await res.json();
+          lakeMaintResult.value = res.ok ? d : { error: true, message: d.detail?.message || JSON.stringify(d.detail) };
+          await loadLakeMgr();
+          lakeMgrTab.value = 'maint';
+        };
+        const createLakeBackup = async () => {
+          lakeMgrMsg.value = '';
+          const res = await fetch(`/api/lakes/${lakeMgrConnId.value}/backups`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ force: true }),
+          });
+          const d = await res.json();
+          lakeMgrMsg.value = res.ok ? '✅ ' + d.message : '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+          await loadLakeMgr();
+          lakeMgrTab.value = 'backup';
+        };
+        const restoreTestLake = async (id) => {
+          lakeMgrMsg.value = '';
+          const res = await fetch(`/api/lakes/backups/${id}/restore-test`, { method: 'POST' });
+          const d = await res.json();
+          lakeMgrMsg.value = res.ok ? `✅ 演练完成：${d.note}` : '❌ ' + (d.detail?.message || JSON.stringify(d.detail));
+          await loadLakeMgr();
+          lakeMgrTab.value = 'backup';
+        };
+
         const tfStatusText = (s) => ({
           SUCCESS: '成功', RUNNING: '运行中', FAILED: '失败', CANCELLED: '已取消', TIMEOUT: '超时', IDLE: '待运行'
         }[s] || s);
@@ -7469,7 +8346,7 @@
           ['两个版本对账', 'SELECT * FROM db19.main.表名 AT (VERSION => 20) EXCEPT SELECT * FROM db19.main.表名 AT (VERSION => 23)'],
           ['恢复删除的表', 'CREATE TABLE db19.main.表名 AS SELECT * FROM db19.main.表名 AT (VERSION => 删除前版本)'],
           ['恢复删除的行', 'INSERT INTO db19.main.表名 SELECT * FROM db19.main.表名 AT (VERSION => 删除前版本) WHERE 条件'],
-          ['清理旧快照（维护）', "系统管理 → 湖仓维护 → 快照保留期清理（或 ducklake_expire_snapshots）"],
+          ['清理旧快照（维护）', "湖仓管理 → 维护（expire 操作，两段式）或 清理与受控删除（定时清理）"],
         ];
 
         // --- SQL 文件（备查 / 复用） ---
@@ -7709,13 +8586,21 @@
         };
         const tfConnType = (id) => (connections.value.find(c => c.id === id) || {}).type || '';
 
-        // --- 湖仓维护（DuckLake 快照保留期清理） ---
+        // --- 湖仓维护（DuckLake 快照保留期清理；UI 已并入「湖仓管理 → 清理与受控删除」） ---
         const lakeConnId = ref(null);
         const lakeOverview = ref(null);
         const lakeKeepDays = ref(90);
         const lakeResult = ref(null);
         const lakeBusy = ref(false);
         const lakeConns = computed(() => connections.value.filter(c => c.enabled && c.type === 'ducklake'));
+        // 湖仓管理页签切换：进入「清理与受控删除」时同步连接并加载定时配置/记录
+        const switchLakeTab = async (t) => {
+          lakeMgrTab.value = t;
+          if (t === 'cleanup') {
+            lakeConnId.value = lakeMgrConnId.value;
+            await loadLakeSched();
+          }
+        };
         const openLakeMaint = async () => {
           await loadConnections();
           if (!lakeConnId.value && lakeConns.value.length) lakeConnId.value = lakeConns.value[0].id;
@@ -7905,6 +8790,16 @@
           sysSection, setSysSection,
           gitSyncTask, gitForm, gitSaving, gitMsg, loadGitConfig, saveGitConfig,
           sysParams, sysParamsSaving, sysParamsMsg, loadSysParams, saveSysParams,
+          diffDefs, diffRuns, diffConns, diffFileConns, diffFiles, diffForm, diffResult, diffRows,
+          diffRowFilter, diffRowPage, diffMsg, diffBusy, diffConnsFor, onDiffKind, loadDiffFiles,
+          loadDiffDefs, loadDiffDefForm, diffValidate, saveDiffDef, runDiff, openDiffRun,
+          loadDiffRows, exportDiff, cancelDiffRun, delDiffRun, delDiffDef, loadDiffRuns,
+          lakeMgrTab, lakeMgrConns, lakeMgrConnId, lakeMgrSnaps, lakeMgrSnapNote, lakeMgrTables,
+          lakeStorage, lakeHistForm, lakeHistResult, lakeChgForm, lakeChgResult, lakeMaintForm,
+          lakeMaintResult, lakeBackups, lakeOps, lakeMgrMsg, lakeSnapDiffFrom, lakeSnapDiffTo,
+          loadLakeMgr, pickLakeSnap, runLakeSnapDiff, runLakeHist, runLakeChanges,
+          previewLakeMaint, runLakeMaint, createLakeBackup, restoreTestLake, switchLakeTab,
+          lakeCal, lakeCalCells, openLakeCal, lakeCalStep, lakeCalMove, lakeCalToday, lakeCalConfirm,
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,
           fileSetVisible, fileSetConn, fileSetFiles, fsUploading, fsMsg, fsForm, fsPreview,
           openFileSet, uploadFileSet, previewFileSet, deleteFileSet, fmtBytes, tfConnType,

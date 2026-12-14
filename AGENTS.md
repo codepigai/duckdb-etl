@@ -27,6 +27,10 @@
 | `backend/transform_engine.py` | **转换引擎**（DuckDB SQL Transform：输入注册/步骤执行/结果校验/事务发布/深度校验） |
 | `backend/transform_api.py` | 转换任务 REST API（`/api/transform/*`，APIRouter） |
 | `backend/transform_git.py` | 转换任务 SQL 资产 Git 导出（dulwich，对接内网 Gitea） |
+| `backend/diff_dataset.py` | **数据比对**：DatasetRef 解析（表/SQL/文件/快照 → 会话内临时视图，一致性标记） |
+| `backend/diff_engine.py` | **数据比对**：比较引擎（键预检/行级分类/字段差异/分组汇总）+ 异步作业/产物管理 |
+| `backend/diff_api.py` | 数据比对 REST API（`/api/diff/*`） |
+| `backend/lake_manager.py` | **湖仓管理**（快照/历史查询/变更 Feed/容量/维护/备份恢复，`/api/lakes/*`） |
 | `backend/workbench.py` | **SQL 工作台**（跨库只读查询：会话管理 / 查询执行 / 查询历史） |
 | `backend/filesets.py` | **文件数据集**（Excel/CSV 上传解析 → Parquet，文件记录 / 下载 / 预览） |
 | `backend/models.py` | SQLite 元数据模型（含轻量 ALTER 迁移，启动自动执行） |
@@ -135,6 +139,12 @@
 - **文件数据集**：`file_datasets`（conn_id、table_name、original_name、stored_name 留存文件名、
   description、row_count、columns JSON、file_size、created_at）——type='file' 连接下的上传文件记录，
   一文件=一表；数据存 `data/filesets/{conn}/files/{id}.parquet`，原文件留存 `uploads/` 可下载
+- **数据比对（公共 Data Diff）**：`diff_definitions`（name、left/right_ref_json、rules_json、
+  group_by_json、revision）、`diff_runs`（status、resolved_versions、consistency、summary_json、
+  artifact_rows）、`diff_artifacts`（产物 Parquet 路径/checksum/rows/expires_at）；
+  明细大结果存 `data/diff/runs/{run_id}/rows.parquet` 不进 SQLite，保留 30 天启动清扫回收
+- **湖仓管理**：`lake_operations`（维护/备份/恢复操作审计 actor/audit）、
+  `lake_backup_manifests`（catalog_version、backup_path、checksums、restore_test_status、rpo_note）
 
 ## 7. API 一览
 
@@ -197,6 +207,19 @@ DELETE `/files/{id}`、GET `/files/{id}/download`（原文件）、GET `/files/{
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **系统参数（需登录会话）**：GET/PUT `/api/system/settings`（mssql_query_timeout 查询静默超时秒数 0=不限、
 extract_retry_count 抽取重试次数、extract_retry_interval 重试间隔秒；保存后下次任务运行生效）
+**能力探测**：GET `/api/engine/capabilities`（DuckDB/扩展/ducklake 函数运行时探测，湖仓能力按实际版本适配）
+**数据比对（公共 Data Diff，`/api/diff/*`）**：POST `/validate`（结构+键预检，重复/空键带样本拒绝）、
+POST `/runs`（202 异步作业，可挂 definition_id）、GET `/runs`、GET `/runs/{id}`、
+GET `/runs/{id}/rows`（稳定排序分页）、GET `/runs/{id}/export?format=csv|json`（流式、CSV 防公式注入）、
+POST `/runs/{id}/cancel`、DELETE `/runs/{id}`、GET/POST/PUT/DELETE `/definitions`（可复用定义，revision 递增）；
+错误码：invalid_ref / invalid_rules / duplicate_key / null_key / unsupported_capability / not_found
+**湖仓管理（DuckLake Manager，`/api/lakes/*`）**：GET `/{conn_id}/capabilities`、`/snapshots`（含任务关联）、
+`/tables`、`/storage`（活跃 vs 磁盘口径注明）；POST `/{conn_id}/history-query`（version/as_of → 固定版本
+AT (VERSION => n)，过期版本报 expired_snapshot 不回退）、`/{conn_id}/changes`（原生 Feed 原始事件 +
+区间/rowid/preimage 语义标注）、`/{conn_id}/snapshot-diff`（两个快照状态调公共 Diff，consistency=exact）、
+`/{conn_id}/maintenance/preview|runs`（expire/cleanup/orphan/merge/rewrite/flush_inlined 两段式）、
+`/{conn_id}/backups`（pg_dump 目录库 + 数据文件 SHA256 清单，无运行中任务才允许，force 可越过）、
+GET `/backups`、POST `/backups/{id}/restore-test`（隔离演练：摘要+Parquet 可读性）、GET `/operations`（审计）
 **系统管理（备份/恢复，需登录会话）**：GET `/api/backup/export?sources=&targets=&tasks=&with_secrets=`
 （JSON 附件下载，可选源库/目标库/同步任务（含表配置），运行日志不随备份；with_secrets 默认 true 附带 .env 凭据）；
 POST `/api/backup/restore`（整体覆盖恢复：备份里含的类别整体替换现有配置，先校验后执行、校验不通过整体拒绝，
@@ -344,8 +367,33 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
   DOM 查找回收不到，旧实现每次开关泄漏实例→越用越慢）；② 远程元数据（/tables /columns 打源库）
   改**缓存 + 懒加载**（展开输入卡片才拉，同连接去重、结果按会话缓存）——修复"点编辑没响应"：
   旧实现每次开编辑器发 22 个远程元数据请求，塞满浏览器每域名 6 并发连接池，后续点击排队 8 秒+
+- **数据比对 Data Diff（2026-12 新增，P1）**：侧栏「数据比对」页——左右 DatasetRef（连接表/只读 SQL/
+  文件/快照）+ 比较规则（复合键/字段映射/浮点双容差/时间精度/NULL≠空串/NFC/大小写/空白）+
+  键预检（重复/空键拒绝带样本）→ 异步作业（202、取消、看门狗超时、资源限额、temp 受控落盘）→
+  结果（增删改相同计数、字段差异、Schema 差异、分组汇总、明细 Parquet 分页、CSV/JSON 导出防注入）；
+  一致性语义 exact/best_effort 随运行固化；验收样本 tests/samples + 自测 scripts/run_diff_selftest.py
+  （13 项断言全绿）。无键只做多重集/汇总不伪造 UPDATE；明细行产物保留 30 天自动回收
+- **湖仓管理 DuckLake Manager（2026-12 新增，P2）**：侧栏「湖仓管理」页——快照（目录级提交+任务关联+
+  选两快照走公共 Diff）、历史查询（时间/版本→固定 AT (VERSION => n)，过期版本 expired_snapshot 不回退）、
+  变更 Feed（ducklake_table_changes 原始事件+语义标注：区间两端包含/rowid 非业务键/preimage 不猜）、
+  容量（active vs 磁盘口径注明）、维护两段式（预览→执行，6 种操作，lake_operations 审计）、
+  备份恢复（暂停写入检查→pg_dump 目录库→数据文件 SHA256 清单→隔离恢复演练，如实标注未演练项）；
+  能力按 /api/engine/capabilities 运行时探测适配（ducklake_table_info 单参、list_files 双参等以实测为准）
+- **发布基线与合规文档（2026-12 新增，P3 文档部分）**：docs/baseline（scripts/gen_baseline.py 生成：
+  pip freeze 依赖锁 + extensions 逐文件 SHA256 + 版本组合）；docs/THIRD_PARTY_LICENSES.md（证据制审计表，
+  13 项「未核实」发布前须确认，不推定扩展沿用 DuckDB 许可）；CHANGELOG.md（Keep a Changelog）；
+  README.en.md；SECURITY.md / CONTRIBUTING.md。LICENSE 待作者决策，CI/Release/镜像发布本期未做
 
 ## 9. 已知技术债 / 待办
+
+0. **Data Diff / Lake Manager 后续（2026-12 P0-P2 已交付）**：
+   ① P1.5 安全基线**未做**——新 API（/api/diff、/api/lakes）暂与业务 API 一样无鉴权，
+   角色分权/服务令牌/旧 API 迁移按需求文档 P1.5 另期实施；② 大表按主键区间分块比较未做
+   （当前单趟 FULL OUTER JOIN + temp 落盘，需求文档把大规模优化列 P3）；
+   ③ 恢复演练目前为文件摘要+Parquet 可读性校验，目录库 pg_restore 到隔离库的完整切换演练
+   待发布镜像带 postgresql-client 后补（Dockerfile 已加，重建生效）；④ 无键多重集比较仅计数/汇总，
+   未实现多重集逐值配对；⑤ Change-driven Transform 未启动（按需求文档仅预留契约）；
+   ⑥ CI/Release/GHCR、LICENSE 决策未做（LICENSE 待作者确认）
 
 1. ~~`sync.py` 与 `engine.py` 双实现并存~~ 已清理（2026-12 删除 sync.py / init_from_yaml.py / config.yaml，
    配置统一走 Web 控制台；三者在 git 历史中可找回）

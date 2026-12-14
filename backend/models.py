@@ -310,6 +310,84 @@ def init_db():
         value TEXT NOT NULL,
         updated_at TEXT NOT NULL
     );
+
+    -- 25. 数据比对定义（公共 Data Diff，可复用的比对配置）
+    CREATE TABLE IF NOT EXISTS diff_definitions (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        left_ref_json TEXT NOT NULL,
+        right_ref_json TEXT NOT NULL,
+        rules_json TEXT NOT NULL DEFAULT '{}',
+        group_by_json TEXT NOT NULL DEFAULT '[]',
+        owner TEXT DEFAULT '',
+        revision INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+    );
+
+    -- 26. 数据比对运行（异步作业；大结果存 diff_artifacts 指向的 Parquet 文件）
+    CREATE TABLE IF NOT EXISTS diff_runs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        definition_id INTEGER,
+        definition_revision INTEGER DEFAULT 0,
+        name TEXT DEFAULT '',
+        left_ref_json TEXT NOT NULL,
+        right_ref_json TEXT NOT NULL,
+        rules_json TEXT NOT NULL DEFAULT '{}',
+        group_by_json TEXT NOT NULL DEFAULT '[]',
+        status TEXT DEFAULT 'RUNNING',
+        resolved_versions TEXT DEFAULT '{}',
+        consistency TEXT DEFAULT '',
+        summary_json TEXT DEFAULT '{}',
+        error TEXT DEFAULT '',
+        artifact_rows INTEGER DEFAULT 0,
+        duration REAL DEFAULT 0,
+        started_at TEXT NOT NULL,
+        finished_at TEXT
+    );
+
+    -- 27. 比对产物（明细行 Parquet / 导出文件；大结果不进 SQLite）
+    CREATE TABLE IF NOT EXISTS diff_artifacts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        run_id INTEGER NOT NULL,
+        kind TEXT NOT NULL,
+        path TEXT NOT NULL,
+        checksum TEXT DEFAULT '',
+        rows INTEGER DEFAULT 0,
+        size INTEGER DEFAULT 0,
+        created_at TEXT NOT NULL,
+        expires_at TEXT
+    );
+
+    -- 28. 湖仓操作审计（维护/备份/恢复，actor + 参数 + 结果）
+    CREATE TABLE IF NOT EXISTS lake_operations (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        catalog_connection_id INTEGER NOT NULL,
+        operation TEXT NOT NULL,
+        parameters TEXT DEFAULT '{}',
+        dry_run INTEGER DEFAULT 0,
+        actor TEXT DEFAULT '',
+        status TEXT DEFAULT 'SUCCESS',
+        audit TEXT DEFAULT '',
+        duration REAL DEFAULT 0,
+        created_at TEXT NOT NULL
+    );
+
+    -- 29. 湖仓备份清单（目录库快照版本 + 数据文件摘要 + 恢复演练状态）
+    CREATE TABLE IF NOT EXISTS lake_backup_manifests (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        catalog_connection_id INTEGER NOT NULL,
+        catalog_version INTEGER,
+        backup_path TEXT NOT NULL,
+        manifest_path TEXT NOT NULL,
+        checksums TEXT DEFAULT '{}',
+        file_count INTEGER DEFAULT 0,
+        total_bytes INTEGER DEFAULT 0,
+        restore_test_status TEXT DEFAULT 'UNTESTED',
+        restore_test_note TEXT DEFAULT '',
+        rpo_note TEXT DEFAULT '',
+        created_at TEXT NOT NULL
+    );
     """)
     for ddl in (
         "ALTER TABLE connections ADD COLUMN enabled INTEGER DEFAULT 1",
