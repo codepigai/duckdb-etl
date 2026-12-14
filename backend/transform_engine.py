@@ -645,7 +645,9 @@ def execute_model(con, model: dict, out_table: str, logs: list,
         _exec_stmt(
             con,
             f"CREATE OR REPLACE TEMP TABLE {out_table} AS "
-            f"SELECT * FROM ({last.query.rstrip().rstrip(';')}) AS __model_wrap;",
+            # 收尾括号单独一行：若模型 SQL 以 -- 行注释结尾，直接拼接会被注释吞掉
+            # （外层子查询括号不闭合 → Parser Error），换行后任何尾注释都不影响
+            f"SELECT * FROM (\n{last.query.rstrip().rstrip(';')}\n) AS __model_wrap;",
             state, key, logs)
         last_dur = time.time() - t0
     except TransformCancelled:
