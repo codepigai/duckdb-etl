@@ -98,6 +98,12 @@
 - **全新部署**（meta.db 无需手工初始化）：`git clone → cp .env.example .env → docker compose up -d → 浏览器访问配置`；
   meta.db 由启动时 `init_db()` 自动建表+迁移（`data/` 目录已由 .gitkeep 保证存在），
   首次打开页面引导设置管理员，连接/任务在 Web 控制台配置（连接保存自动回写 .env）
+  （compose 不再使用 env_file（兼容旧版 Compose）：连接凭据由应用直接读 /app/.env（engine.render_env
+  显式定位仓库根 .env），缺 .env 不阻断启动，TRIGGER_RATE_LIMIT_SECONDS 经 compose 插值透传；
+  构建网络排障见 README「构建网络排障」：Dockerfile 支持
+  `--build-arg BASE_IMAGE / APT_MIRROR / PIP_INDEX_URL` 换可达镜像源）
+- **duckdb 版本锁定（重要）**：requirements.txt 中 `duckdb==2.0.1` 与预置扩展 `extensions/v2.0.1`
+  目录严格对齐——升级 DuckDB 必须同步替换预置扩展（路径含版本号），否则扩展加载失败/运行时联网下载
 - **DuckDB 同进程库文件「句柄独占」（重要）**：同一 duckdb 库文件在同一进程内只能有一个
   可写句柄（attach 或直连），或任意多个只读句柄；混用报 `Unique file handle conflict`。
   文件数据集因此弃用单 duckdb 文件方案、改 **Parquet-per-file + 内存视图**（filesets.py /

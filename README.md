@@ -138,7 +138,36 @@ docker compose up -d --build
 > **说明**
 > - `data/meta.db` 由应用启动时自动初始化，无需手工建库；`data/` 目录已含 `.gitkeep`
 > - `.env` 与 `data/` 均已 gitignore，不会进入版本库
+> - `.env` 由应用直接读取（缺失不阻断启动，首次保存连接时自动创建回写）；
+>   `TRIGGER_RATE_LIMIT_SECONDS` 等调参可在 `.env` 中设置
 > - `extensions/` 预置 DuckDB 扩展，避免容器重建时重复下载
+> - `requirements.txt` 中 `duckdb` 精确锁版本（与预置扩展目录 `extensions/v2.0.1` 对齐），
+>   升级 DuckDB 须同步替换预置扩展；完全复现构建可用 `docs/baseline/requirements.lock.txt`
+
+### 构建网络排障（拉不到基础镜像 / apt / pip 超时）
+
+构建需要三处网络：**基础镜像**（Docker Hub）、**apt**（Debian 源）、**pip**（PyPI）。
+若报类似错误（`failed to resolve source metadata for docker.io/library/python:3.11-slim`
+或 `connection reset by peer`），说明构建环境到镜像仓库的链路不通，常见于
+镜像加速器失效或本机代理（fake-IP 段如 `198.18.x.x`）拦截了 Docker 守护进程流量。解法任选其一：
+
+```bash
+# ① 用可达的镜像源构建（无需改 Dockerfile）
+docker compose build \
+  --build-arg BASE_IMAGE=<可达registry>/python:3.11-slim \
+  --build-arg APT_MIRROR=mirrors.aliyun.com \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+# ② 修复 Docker 守护进程网络：检查 /etc/docker/daemon.json 的 registry-mirrors，
+#    或为 docker 服务配置代理（systemd drop-in 设置 HTTP_PROXY/HTTPS_PROXY）后重启 docker
+
+# ③ 离线传递基础镜像（在有网机器上）
+docker pull python:3.11-slim && docker save python:3.11-slim -o python311-slim.tar
+#    拷到目标机器后：docker load -i python311-slim.tar
+
+# ④ 本地已有可用镜像时，可先尝试不重建启动（注意：新功能依赖重建镜像）
+docker compose up -d
+```
 
 ### 不用 Docker 手动运行
 
@@ -147,6 +176,12 @@ pip install -r requirements.txt
 cp .env.example .env
 uvicorn backend.main:app --host 0.0.0.0 --port 8111
 ```
+
+> 完全复现线上依赖版本可改用 `pip install -r docs/baseline/requirements.lock.txt`。
+>
+> **DuckDB 扩展**：Docker 部署由 `./extensions` 挂载预置扩展（免联网）；手动运行时首次用到
+> mysql/mssql/postgres/ducklake 会自动联网下载一次到 `~/.duckdb/extensions`，离线环境可将
+> 仓库 `extensions/` 整目录拷贝到 `~/.duckdb/extensions`（目录含版本号，与 `duckdb==2.0.1` 对齐）。
 
 ## 调度接入（API 示例）
 

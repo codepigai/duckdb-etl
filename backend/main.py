@@ -1006,7 +1006,7 @@ def engine_capabilities():
     con = duckdb.connect()
     caps = {"ducklake_functions": [], "ducklake_loaded": False}
     try:
-        con.execute("LOAD ducklake;")
+        con.execute("INSTALL ducklake; LOAD ducklake;")
         caps["ducklake_loaded"] = True
         caps["ducklake_functions"] = [
             r[0] for r in con.execute(

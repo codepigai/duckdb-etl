@@ -1,6 +1,6 @@
 fastapi>=0.115.0
 uvicorn[standard]>=0.30.0
-duckdb>=1.1.0
+duckdb==2.0.1           # 精确锁定：与预置扩展 extensions/v2.0.1 目录严格对齐，升版本须同步重建扩展
 python-dotenv>=1.0.0
 pymssql>=2.2.0
 numpy>=1.26.0            # duckdb Python UDF（transform 模块 GBK 解码）依赖

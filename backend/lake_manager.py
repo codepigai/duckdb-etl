@@ -49,7 +49,7 @@ def _conn_row(conn_id: int):
 
 def _attach(conn_row, read_only: bool = True):
     con = duckdb.connect()
-    con.execute("LOAD ducklake;")
+    con.execute("INSTALL ducklake; LOAD ducklake;")
     attach_ducklake(con, render_env(conn_row["dsn"]), lake_data_path(conn_row), "lakeq",
                     read_only=read_only)
     return con

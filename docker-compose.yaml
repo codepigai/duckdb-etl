@@ -7,8 +7,9 @@ services:
       - "8111:8111"
     environment:
       - TZ=Asia/Shanghai
-    env_file:
-      - .env
+      # 冷却秒数等参数经 compose 插值透传（可在 .env 里设置）；连接凭据由应用直接读 /app/.env，
+      # 故不使用 env_file（兼容旧版 Compose，且缺 .env 不阻断启动）
+      - TRIGGER_RATE_LIMIT_SECONDS=${TRIGGER_RATE_LIMIT_SECONDS:-600}
     volumes:
       - .:/app                                  # 挂载整个项目代码与 data/ 目录，方便随时修改
       - ./extensions:/root/.duckdb/extensions   # 持久化 DuckDB 扩展，避免重建容器重复下载

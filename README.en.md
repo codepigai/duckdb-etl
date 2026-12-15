@@ -155,7 +155,41 @@ On first visit, follow the guide to **set up the administrator account**, then u
 > - `data/meta.db` is initialized automatically at application startup; no manual database setup is needed.
 >   The `data/` directory already contains `.gitkeep`
 > - `.env` and `data/` are both gitignored and will not enter the repository
+> - `.env` is read directly by the application (its absence does not block startup; it is created and
+>   written back when a connection is first saved). Tunables such as `TRIGGER_RATE_LIMIT_SECONDS`
+>   can be set in `.env`
 > - `extensions/` ships pre-built DuckDB extensions to avoid repeated downloads on container rebuild
+> - `duckdb` is version-pinned in `requirements.txt` to match the pre-built extension directory
+>   (`extensions/v2.0.1`); upgrading DuckDB requires replacing the bundled extensions accordingly.
+>   For fully reproducible installs, use `docs/baseline/requirements.lock.txt`
+
+### Build network troubleshooting (base image / apt / pip failures)
+
+The build needs network access in three places: **base image** (Docker Hub), **apt** (Debian repos),
+and **pip** (PyPI). If you see errors like `failed to resolve source metadata for
+docker.io/library/python:3.11-slim` or `connection reset by peer`, the build environment cannot
+reach the registry — typically a broken registry mirror or a local proxy (fake-IP range such as
+`198.18.x.x`) intercepting Docker daemon traffic. Any one of these fixes works:
+
+```bash
+# ① Build against reachable mirrors (no Dockerfile changes needed)
+docker compose build \
+  --build-arg BASE_IMAGE=<reachable-registry>/python:3.11-slim \
+  --build-arg APT_MIRROR=mirrors.aliyun.com \
+  --build-arg PIP_INDEX_URL=https://pypi.tuna.tsinghua.edu.cn/simple
+
+# ② Fix Docker daemon networking: check registry-mirrors in /etc/docker/daemon.json,
+#    or configure a proxy for the docker service (systemd drop-in with HTTP_PROXY/HTTPS_PROXY),
+#    then restart docker
+
+# ③ Transfer the base image offline (on a machine with internet access)
+docker pull python:3.11-slim && docker save python:3.11-slim -o python311-slim.tar
+#    copy to the target machine, then: docker load -i python311-slim.tar
+
+# ④ If a usable image already exists locally, try starting without rebuilding
+#    (note: new features require a rebuilt image)
+docker compose up -d
+```
 
 ### Running manually without Docker
 
@@ -164,6 +198,13 @@ pip install -r requirements.txt
 cp .env.example .env
 uvicorn backend.main:app --host 0.0.0.0 --port 8111
 ```
+
+> To reproduce the exact dependency versions, use `pip install -r docs/baseline/requirements.lock.txt` instead.
+>
+> **DuckDB extensions**: the Docker deployment mounts pre-built extensions from `./extensions`
+> (no internet needed); when running manually, the first use of mysql/mssql/postgres/ducklake
+> downloads them once to `~/.duckdb/extensions`. For offline environments, copy the repository's
+> `extensions/` directory to `~/.duckdb/extensions` (the path is version-scoped and matches `duckdb==2.0.1`).
 
 ## Scheduling Integration (API examples)
 

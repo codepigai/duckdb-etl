@@ -95,7 +95,8 @@ def drop_stg_variants(con, dst_schema: str, base: str, max_n: int = 0):
 
 
 def render_env(text: str) -> str:
-    load_dotenv(override=True)
+    load_dotenv(dotenv_path=os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), ".env"),
+                override=True)
     def replace_match(match):
         var_name, default_val = match.group(1), match.group(2)
         val = os.getenv(var_name)
