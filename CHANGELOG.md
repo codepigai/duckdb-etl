@@ -1,27 +1,41 @@
 # 更新日志（Changelog）
 
 本文件格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 1.1.0 风格，
-版本号以 git tag 标记（当前 **v1.0**）。项目遵循「不自行升版、不自行打标签，仅在明确要求时升版」的版本纪律。
+版本号以 git tag 标记（当前 **v1.1**）。项目遵循「不自行升版、不自行打标签，仅在明确要求时升版」的版本纪律。
 
 > 所有条目均来自 `git log` 真实提交历史，不列未发生的变更。
 
 ## [未发布]
 
+### 进行中（尚未落地，不构成已发布变更）
+
+- 计划中（P1 规划项）：转换任务依赖 / 同步后触发、Git 导出回流导入、跨库类型映射体系梳理
+
+## [1.1] - 2026-12-15
+
 ### 新增（Added）
 
-- 应用版本管理与版本号显示（v1.0）（`b45e2ab`）
+- 公共 Data Diff 与 DuckLake Manager（需求 P0-P2）+ 开源合规文档（`5b363a3`）——数据比对：
+  DatasetRef 解析（表 / SQL / 文件 / 快照）、键预检、异步作业、明细 Parquet 产物与导出；
+  湖仓管理：快照（含两快照 Diff）/ 历史查询 / 变更 Feed / 容量 / 维护两段式 / 备份恢复；
+  docs/baseline 发布基线、第三方许可审计表、CHANGELOG / README.en / SECURITY / CONTRIBUTING
 - 系统参数配置（`mssql_query_timeout` / `extract_retry_count` / `extract_retry_interval`）与
   源库抽取自动重抽：连接类瞬时错误自动换独立暂存表重抽（`aaf2fea`）
+- 应用版本管理与版本号显示（`b45e2ab`）
+- DuckLake 接入引导与镜像 Release 发布（免构建离线安装）（`e443d70`）——湖仓管理未接入时
+  整页引导卡（扩展 / 连接实时检测 + 三步指引）+「接入说明」弹窗 + 侧栏「未接入」徽标；
+  `scripts/release.sh` 镜像随 Release 版本号发布（Gitea Release 附件），compose 固定镜像名，
+  离线机器 `docker load` 后免构建安装
+
+### 变更（Changed）
+
+- README 中英文互链（`d44211f`）；gitignore 排除全部 `__pycache__`（`2a2edaf`）
 
 ### 修复（Fixed）
 
 - 模型输出包装收尾括号换行，修复尾行注释吞括号导致的解析错误（`eb62b01`）
-
-### 进行中（尚未落地，不构成已发布变更）
-
-- Data Diff（进行中）
-- DuckLake Manager（进行中）
-- 计划中（P1 规划项）：转换任务依赖 / 同步后触发、Git 导出回流导入、跨库类型映射体系梳理
+- 从零部署可复现性：Dockerfile 构建源可配（BASE_IMAGE / APT_MIRROR / PIP_INDEX_URL）、
+  duckdb 锁版本 ==2.0.1 与预置扩展对齐、compose 移除 env_file 兼容旧版、扩展加载修正（`00722e9`）
 
 ## [1.0] - 2026-12-11
 
@@ -77,5 +91,6 @@
 
 - 清理遗留脚本与配置文件（开源整理，`cc6f0e6`）；`meta.db` 移出版本控制（开源准备，`6ddbe7d`）
 
-[未发布]: http://192.168.152.171:3000/BigData/Duckdb-ETL/compare/v1.0...HEAD
+[未发布]: http://192.168.152.171:3000/BigData/Duckdb-ETL/compare/v1.1...HEAD
+[1.1]: http://192.168.152.171:3000/BigData/Duckdb-ETL/compare/v1.0...v1.1
 [1.0]: http://192.168.152.171:3000/BigData/Duckdb-ETL/releases/tag/v1.0
