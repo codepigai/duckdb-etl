@@ -126,11 +126,16 @@
   columns/decode_columns JSON、**column_descriptions JSON 人工字段说明**、**filter_note 过滤条件业务说明**、filter_sql）、
   `transform_models`（**多模型**：seq、model_key 下游引用名、name/description、sql_text 多语句末句 SELECT 为输出、
   每模型独立输出 datasource_id/schema/table、write_mode APPEND|OVERWRITE|UPSERT、key_columns、
-  allow_empty、with_audit）、
+  allow_empty、with_audit、**extra_targets JSON 附加发布目标**（主目标成功后逐个发布，如最终库））、
   `transform_runs`（config_snapshot 配置快照、status、publication_state COMMITTED|ABORTED|COMMIT_UNKNOWN、
-  rows_written、logs）、`transform_step_runs`（按模型记录状态/行数/耗时/错误）、
+  rows_written、logs）、`transform_step_runs`（按模型记录状态/行数/耗时/错误，
+  **phase PREREQ|MODEL|PUBLISH + target_ref 发布目标标识**）、
   `transform_task_versions`（version、summary、change_note 业务变更说明、snapshot）
-  （旧 `transform_steps`/`transform_targets` 保留兼容，启动时一次性迁移到 transform_models）
+  （旧 `transform_steps`/`transform_targets` 保留兼容，启动时一次性迁移到 transform_models）；
+  **任务编排**：`transform_tasks.prerequisites JSON`（前置任务 [{kind:sync|transform,task_id,table_id?}]，
+  运行时先按序执行、转换前置递归（防环+深度≤5）、fail-fast）；
+  `transform_sources.upstream_kind/upstream_ref`（输入上游关联：sync{task_id,table_id} |
+  transform{task_id,model_key}，血缘声明不自动执行）
 - **数据资产（跨任务共享）**：`data_assets`（asset_type SOURCE 源头表/视图 | MODEL 模型产出表、
   name、datasource_id、schema_name、source_ref、description、producer_task_id/producer_model_key）、
   `data_asset_columns`（字段字典：column_name、data_type、description）；
@@ -174,8 +179,8 @@ POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/
 （冷却秒数可用环境变量 `TRIGGER_RATE_LIMIT_SECONDS` 调整，默认 600）；上次运行**失败**允许立即重试；
 `?force=true` 绕过冷却（Web 手动触发默认携带；调度平台 curl 模板**不带**，保持严格限流）。限流状态存内存，进程重启清零
 **表配置**：POST `/api/tasks/{id}/tables`、PUT `/api/task-tables/{id}`、PATCH `/api/task-tables/{id}`（启用开关）
-**转换任务（DuckDB SQL Transform，`/api/transform/*`）**：GET/POST `/tasks`（列表/创建，整体保存 sources+**models**，
-含 change_note 业务变更说明）、GET/PUT/DELETE `/tasks/{id}`、POST `/tasks/{id}/validate`（**深度校验**：结构+SQL 安全+
+**转换任务（DuckDB SQL Transform，`/api/transform/*`）**：GET/POST `/tasks`（列表/创建，整体保存 sources+**models**+**prerequisites**，
+含 change_note 业务变更说明）、GET/PUT/DELETE `/tasks/{id}`（删除有前置/上游引用时 409 拦截）、POST `/tasks/{id}/validate`（**深度校验**：结构+SQL 安全+
 空数据预执行——输入注册为 LIMIT 0 空视图真实跑全部模型，语法/列/函数/类型错误在校验阶段全部暴露，返回各模型输出列清单；
 不拉源数据、不碰目标库）、
 POST `/tasks/{id}/preview`（只读预览 LIMIT 样例，**model_key 指定模型**（缺省最后一个，上游模型计算但不发布），
@@ -302,6 +307,15 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
   同步任务可写 DuckLake（full=事务覆盖、增量=事务 Upsert 临时表键中转、mssql GBK 列 UDF 引擎内解码），
   转换任务可读写 DuckLake（输入自动本地物化、输出走发布器），审计字段保留、每事务留快照可时间旅行；
   已实测：mssql 源 14.5 万行跨库全量 + 增量 Upsert + 转换 UPSERT 发布；连接测试/表字段发现复用现有探针
+- **任务编排：前置任务 · 多目标发布 · 输入血缘（2026-12 新增）**：转换任务「基本信息 → 前置任务」
+  配置执行前先跑的关联任务（同步任务可指定表 / 转换任务**递归执行其前置**，环检测+深度上限 5，
+  fail-fast：任一失败本次模型计算不开始，PREREQ 明细入运行记录）；模型卡片「附加发布目标」
+  ——主目标（湖仓）成功后逐个发布（如再写 CHG-BIGDATA 最终库），每目标独立 write_mode/key_columns，
+  复用发布器 staging→校验→事务，失败即停并注明「主目标已写入 N 行（跨库无法回滚）」；
+  输入卡片「上游关联」血缘声明（同步任务[+表] / 转换任务[+模型]）+「＋ 加入前置执行」一键联动，
+  被前置/上游引用的任务删除 409 保护；附加目标同样进发布互斥锁；Git 导出 task.json/sources.yml/
+  models 头注释带 prerequisites/upstream/extra_targets。实测：递归前置、双目标发布、fail-fast、
+  环检测（400）全链路通过（ducklake 测试表验证后清理）
 - **明细版本化链路（2026-12）**：开票明细 源→DuckLake（任务21 full）→分发数仓（任务22 full，
   BI 表名 ods_invdb_invdata_view_for_iiim 不变；旧任务8的表已禁用防双写）；物料分类→湖仓（任务23）；
   转换任务 #10 输入 invdata/fit 改读湖仓（marketqty 保持 PG）——指标可回溯"当时明细"：

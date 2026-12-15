@@ -45,6 +45,7 @@ from backend.engine import (
     ducklake_native_casts,
     table_exists,
     _is_non_unicode,
+    run_task as run_sync_task,
 )
 
 # ---------------------------------------------------------------------------
@@ -206,7 +207,8 @@ def load_task_config(task_id: int) -> dict:
             "SELECT * FROM transform_models WHERE task_id = ? ORDER BY seq, id", (task_id,)).fetchall()]
         return {
             "task": {**dict(task),
-                     "resources": json.loads(task["resources"] or "{}")},
+                     "resources": json.loads(task["resources"] or "{}"),
+                     "prerequisites": json.loads(task["prerequisites"] or "[]") if task["prerequisites"] else []},
             "sources": sources,
             "models": models,
         }
@@ -305,6 +307,54 @@ def validate_config(cfg: dict):
                 raise ValueError(f"模型 `{key}` 的 key_columns 必须是 JSON 数组")
             if not key_cols:
                 raise ValueError(f"模型 `{key}` 是 UPSERT 模式，必须配置唯一键 key_columns")
+        # 附加发布目标（主目标之后发布，如最终库）：校验规则与主目标一致
+        try:
+            extra_targets = json.loads(m.get("extra_targets") or "[]")
+        except json.JSONDecodeError:
+            raise ValueError(f"模型 `{key}` 的 extra_targets 必须是 JSON 数组")
+        if not isinstance(extra_targets, list):
+            raise ValueError(f"模型 `{key}` 的 extra_targets 必须是数组")
+        for ti, tgt in enumerate(extra_targets):
+            tname = f"模型 `{key}` 附加目标#{ti + 1}"
+            if not isinstance(tgt, dict) or not int(tgt.get("datasource_id") or 0):
+                raise ValueError(f"{tname} 缺少目标连接 datasource_id")
+            if not str(tgt.get("table_name", "")).strip():
+                raise ValueError(f"{tname} 的目标表名不能为空")
+            tmode = tgt.get("write_mode", "OVERWRITE")
+            if tmode not in ("APPEND", "OVERWRITE", "UPSERT"):
+                raise ValueError(f"{tname} 的 write_mode 只支持 APPEND / OVERWRITE / UPSERT")
+            if tmode == "UPSERT":
+                try:
+                    tk = json.loads(tgt.get("key_columns") or "[]") if isinstance(tgt.get("key_columns"), str) else (tgt.get("key_columns") or [])
+                except json.JSONDecodeError:
+                    raise ValueError(f"{tname} 的 key_columns 必须是 JSON 数组")
+                if not tk:
+                    raise ValueError(f"{tname} 是 UPSERT 模式，必须配置唯一键 key_columns")
+
+    # 前置任务（执行时先跑的关联同步/转换任务）
+    prereqs = task.get("prerequisites") or []
+    if not isinstance(prereqs, list):
+        raise ValueError("prerequisites 必须是数组")
+    for p in prereqs:
+        if not isinstance(p, dict) or p.get("kind") not in ("sync", "transform"):
+            raise ValueError("前置任务条目必须是 {kind: 'sync'|'transform', ...}")
+        if not int(p.get("task_id") or 0):
+            raise ValueError("前置任务条目缺少 task_id")
+        if p["kind"] == "transform" and int(p["task_id"]) == int(task.get("id") or 0):
+            raise ValueError("前置任务不能包含自身")
+
+    # 输入上游关联（血缘声明，不参与执行）
+    for s in sources:
+        uk = str(s.get("upstream_kind") or "")
+        if uk not in ("", "sync", "transform"):
+            raise ValueError(f"输入 `{s.get('alias')}` 的 upstream_kind 只支持 '' / sync / transform")
+        if uk:
+            try:
+                uref = json.loads(s.get("upstream_ref") or "{}")
+            except json.JSONDecodeError:
+                raise ValueError(f"输入 `{s.get('alias')}` 的 upstream_ref 必须是 JSON")
+            if not int(uref.get("task_id") or 0):
+                raise ValueError(f"输入 `{s.get('alias')}` 的上游关联缺少 task_id")
 
     _validate_resources(task.get("resources") or {})
 
@@ -563,6 +613,81 @@ class TransformCancelled(Exception):
     pass
 
 
+# ---------------------------------------------------------------------------
+# 前置任务编排（执行转换前先跑关联的同步 / 转换任务）
+# ---------------------------------------------------------------------------
+
+def _extra_targets(m: dict) -> list:
+    """模型附加发布目标（cfg 里 extra_targets 为 JSON 字符串，容错已解析的列表）"""
+    v = m.get("extra_targets")
+    if not v:
+        return []
+    if isinstance(v, str):
+        try:
+            return json.loads(v) or []
+        except json.JSONDecodeError:
+            return []
+    return list(v)
+
+
+def _target_ref(t: dict) -> str:
+    """发布目标标识（步骤明细区分主/附加目标）"""
+    return f"{t.get('schema_name') or ''}.{t.get('table_name') or ''}".strip(".")
+
+
+def _run_prerequisites(task_id: int, prereqs: list, logs: list, model_runs: list, stack: list):
+    """前置任务编排：按配置顺序执行关联的同步/转换任务，fail-fast（任一失败本次转换不开始）。
+    转换前置递归执行其自身前置（环检测 + 深度上限 5）；同步前置可指定表（table_id）。
+    stack = 调用链上的祖先任务 ID（含自身），用于防环。"""
+    chain = list(stack) + [task_id]
+    if len(chain) > 5:
+        raise ValueError(f"前置任务依赖层级过深（上限 5 层）: {' → '.join('#%d' % t for t in chain)}")
+    for i, p in enumerate(prereqs):
+        kind, pid = str(p.get("kind") or ""), int(p.get("task_id") or 0)
+        if pid in chain:
+            raise ValueError(f"前置任务存在循环依赖: {' → '.join('#%d' % t for t in chain + [pid])}")
+        # 显示名带真实任务名（运行明细可识别）
+        _db = get_db()
+        try:
+            if kind == "sync":
+                r = _db.execute("SELECT name FROM tasks WHERE id = ?", (pid,)).fetchone()
+                nm = (r["name"] if r else "") or f"同步任务#{pid}"
+                label = (f"前置#{i + 1} {nm}（同步#{pid}"
+                         + (f"·表#{p['table_id']}" if p.get("table_id") else "") + "）")
+            else:
+                r = _db.execute("SELECT name FROM transform_tasks WHERE id = ?", (pid,)).fetchone()
+                nm = (r["name"] if r else "") or f"转换任务#{pid}"
+                label = f"前置#{i + 1} {nm}（转换#{pid}）"
+        finally:
+            _db.close()
+        _log(logs, f"开始执行 {label}")
+        t0 = time.time()
+        try:
+            if kind == "sync":
+                res = run_sync_task(pid, trigger_by="PREREQ", table_id=p.get("table_id") or None)
+                st = res.get("status", "FAILED")
+                rows = res.get("total_rows", 0)
+                err = "" if st == "SUCCESS" else f"同步结果 {st}（详见同步任务 #{pid} 运行历史）"
+            else:
+                res = run_transform(pid, trigger_by="PREREQ", _stack=chain)
+                st = res.get("status", "FAILED")
+                rows = res.get("rows_written", 0)
+                err = "" if st == "SUCCESS" else (res.get("error") or f"转换结果 {st}")
+            if st != "SUCCESS":
+                raise RuntimeError(err or st)
+            dur = round(time.time() - t0, 2)
+            model_runs.append({"step_key": f"__prereq_{i + 1}", "name": label, "status": "SUCCESS",
+                               "row_count": rows, "duration": dur, "error_msg": "",
+                               "phase": "PREREQ", "seq": 0})
+            _log(logs, f"{label} 执行成功：{rows} 行 / {dur}s")
+        except Exception as e:
+            dur = round(time.time() - t0, 2)
+            model_runs.append({"step_key": f"__prereq_{i + 1}", "name": label, "status": "FAILED",
+                               "row_count": 0, "duration": dur, "error_msg": str(e),
+                               "phase": "PREREQ", "seq": 0})
+            raise ValueError(f"{label} 执行失败（fail-fast，本次模型计算未开始）: {e}") from e
+
+
 def classify_sql_error(e: Exception, key: str) -> ValueError:
     """把 SQL 执行错误归类成可读信息（语法 / 引用 / 类型 / 执行），
     保留引擎原始错误（含 LINE 行号）"""
@@ -756,6 +881,28 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
     else:
         stg_ref = qname(dst_alias, dst_schema, stg_name)
 
+    exists = table_exists(con, dst_ref)
+    # 目标表已存在时对齐既有结构：旧表无审计列则降级为不带审计写入（不改旧表结构）；
+    # 输出列必须都存在于目标表（结构不符提前报清晰错误，不碰目标库）
+    do_ct, do_ut = with_audit, with_audit
+    if exists:
+        try:
+            existing_cols = [c for c, _ in _desc_types(con, dst_ref)]
+        except Exception:
+            existing_cols = []
+        if existing_cols:
+            lows = {c.lower() for c in existing_cols}
+            missing = [c for c in col_names if c.lower() not in lows]
+            if missing:
+                raise ValueError(
+                    f"模型 `{key}` 输出列 {missing} 在目标表 {full_dst} 中不存在"
+                    f"（目标表现有列: {existing_cols}），请在模型 SQL 中别名对齐或调整目标表")
+            do_ct = do_ct and "duckengine_createtime" in lows
+            do_ut = do_ut and "duckengine_updatetime" in lows
+            if with_audit and not (do_ct and do_ut):
+                _log(logs, f"[PUBLISH] 目标表 {full_dst} 无审计列（duckengine_createtime/updatetime），"
+                           f"按原表结构写入、不修改旧表（仅新建表带审计列）", "WARN")
+
     ct_col, ut_col = qid("duckengine_createtime"), qid("duckengine_updatetime")
     # ducklake 目标：MSSQL_ 包装类型列 CAST 归一（包装类型 ducklake 不识别）
     cast_map = ducklake_native_casts(con, result_table) if is_lake else {}
@@ -764,11 +911,12 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
         return f"CAST({qid(c)} AS {cast_map[c]}) AS {qid(c)}" if c in cast_map else qid(c)
 
     cols_str = ", ".join(_qcol(c) for c in col_names)
-    cols_with_audit = f"{cols_str}, {ct_col}, {ut_col}" if with_audit else cols_str
-    select_with_audit = (f"{cols_str}, TIMESTAMP '{sync_ts}' AS {ct_col}, "
-                         f"TIMESTAMP '{sync_ts}' AS {ut_col}") if with_audit else cols_str
+    audit_cols = ([ct_col] if do_ct else []) + ([ut_col] if do_ut else [])
+    cols_with_audit = f"{cols_str}, {', '.join(audit_cols)}" if audit_cols else cols_str
+    audit_sel = ([f"TIMESTAMP '{sync_ts}' AS {ct_col}"] if do_ct else []) + \
+                ([f"TIMESTAMP '{sync_ts}' AS {ut_col}"] if do_ut else [])
+    select_with_audit = f"{cols_str}, {', '.join(audit_sel)}" if audit_sel else cols_str
 
-    exists = table_exists(con, dst_ref)
     publication = pub_state
     publication["state"] = "ABORTED"
     try:
@@ -810,8 +958,8 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
             else:  # UPSERT：仅更新输入中出现的键，不自动清除源端已消失的分组
                 pk_str = ", ".join(qid(k) for k in key_columns)
                 join_cond = " AND ".join(f"t.{qid(k)} = s.{qid(k)}" for k in key_columns)
-                if with_audit:
-                    # 老记录保留原 createtime（与同步引擎 Upsert 语义一致）
+                if do_ct:
+                    # 老记录保留原 createtime（与同步引擎 Upsert 语义一致；目标表有该列才走）
                     join_be = " AND ".join(f"b.{qid(k)} = e.{qid(k)}" for k in key_columns)
                     b_cols = ", ".join(
                         (f"CAST(b.{qid(c)} AS {cast_map[c]}) AS {qid(c)}" if c in cast_map
@@ -820,16 +968,18 @@ def publish(con, result_table: str, model: dict, conn_row: dict, dst_alias: str,
                         f"CREATE OR REPLACE TEMP TABLE __existing_ct AS "
                         f"SELECT {pk_str}, {ct_col} FROM {dst_ref} AS t "
                         f"WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});")
+                    extra_sel = f"COALESCE(e.{ct_col}, TIMESTAMP '{sync_ts}') AS {ct_col}" + \
+                                (f", TIMESTAMP '{sync_ts}' AS {ut_col}" if do_ut else "")
                     con.execute(
                         f"CREATE OR REPLACE TEMP TABLE __delta_final AS "
-                        f"SELECT {b_cols}, COALESCE(e.{ct_col}, TIMESTAMP '{sync_ts}') AS {ct_col}, "
-                        f"TIMESTAMP '{sync_ts}' AS {ut_col} "
+                        f"SELECT {b_cols}, {extra_sel} "
                         f"FROM {result_table} AS b LEFT JOIN __existing_ct AS e ON {join_be};")
                     insert_from = "__delta_final"
                     insert_sel = cols_with_audit
                 else:
+                    # 无 createtime 列（旧表降级）：staging 列已与目标结构对齐，直接合并
                     insert_from = stg_ref
-                    insert_sel = cols_str
+                    insert_sel = cols_with_audit
                 con.execute("BEGIN TRANSACTION;")
                 con.execute(f"DELETE FROM {dst_ref} AS t WHERE EXISTS (SELECT 1 FROM {stg_ref} AS s WHERE {join_cond});")
                 con.execute(f"INSERT INTO {dst_ref} ({cols_with_audit}) SELECT {insert_sel} FROM {insert_from};")
@@ -900,8 +1050,9 @@ def _start_watchdog(con_getter, state: dict, seconds: int):
 # 主入口：运行（多模型）
 # ---------------------------------------------------------------------------
 
-def run_transform(task_id: int, trigger_by: str = "API") -> dict:
-    """执行转换任务：冻结配置 → 注册输入 → 逐模型（计算 → 校验 → 发布）→ 记录"""
+def run_transform(task_id: int, trigger_by: str = "API", _stack: list | None = None) -> dict:
+    """执行转换任务：前置任务编排 → 冻结配置 → 注册输入 → 逐模型（计算 → 校验 → 主目标+附加目标发布）→ 记录。
+    _stack = 前置递归调用链（防环），API 直接调用传 None。"""
     cfg = load_task_config(task_id)
     validate_config(cfg)
     task = cfg["task"]
@@ -937,24 +1088,30 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
 
     ok_cnt, fail_info = 0, ""
     try:
+        # ---- 前置任务编排（fail-fast：任一前置失败，本次模型计算不开始）----
+        prereqs = task.get("prerequisites") or []
+        if prereqs:
+            _log(logs, f"配置了 {len(prereqs)} 个前置任务，开始按序执行…")
+            _run_prerequisites(task_id, prereqs, logs, model_runs, _stack or [])
+            _log(logs, "全部前置任务执行完成，开始模型计算")
         con = new_session(resources, temp_dir)
         con_holder["con"] = con
         with _active_lock:
             _active_runs[run_id]["con"] = con
 
         register_inputs(con, cfg, logs, perf_ctx={"run_id": run_id, "task_id": task_id})
-        # 挂载全部模型目标库（发布用）后关闭外部访问：模型 SQL 无法再触达外部世界
+        # 挂载全部模型目标库（含附加发布目标，发布用）后关闭外部访问：模型 SQL 无法再触达外部世界
         target_conns = {}
         for m in cfg["models"]:
-            did = m["datasource_id"]
-            if did not in target_conns:
-                conn_row = resolve_conn(did)
-                if conn_row["type"] not in ("mssql", "postgres", "ducklake"):
-                    raise ValueError(f"模型输出目标类型 {conn_row['type']} 不支持（仅 mssql / postgres / ducklake）")
-                alias = f"dst{did}"
-                _attach_target(con, conn_row, alias)
-                _log(logs, f"目标库挂载成功: {conn_row['name']} -> {alias}（发布模式）")
-                target_conns[did] = (conn_row, alias)
+            for did in [m["datasource_id"]] + [int(t["datasource_id"]) for t in _extra_targets(m)]:
+                if did not in target_conns:
+                    conn_row = resolve_conn(did)
+                    if conn_row["type"] not in ("mssql", "postgres", "ducklake"):
+                        raise ValueError(f"模型输出目标类型 {conn_row['type']} 不支持（仅 mssql / postgres / ducklake）")
+                    alias = f"dst{did}"
+                    _attach_target(con, conn_row, alias)
+                    _log(logs, f"目标库挂载成功: {conn_row['name']} -> {alias}（发布模式）")
+                    target_conns[did] = (conn_row, alias)
         lake_publish = any(row["type"] == "ducklake" for row, _ in target_conns.values())
         if lake_publish:
             # ducklake 发布需写 Parquet 文件，而 enable_external_access 是 DuckDB 单向开关
@@ -995,17 +1152,41 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
                 perf_record(run_id, "TRANSFORM", task_id, "WRITE", "publish",
                             db_type=conn_row["type"], conn_id=m["datasource_id"],
                             object_name=key, rows_count=written, duration=time.time() - t_pub,
-                            detail=m["write_mode"])
+                            detail=f"主目标 {m['write_mode']}")
+                model_runs.append({"step_key": key, "name": f"发布主目标 {_target_ref(m)}",
+                                   "status": "SUCCESS", "row_count": written,
+                                   "duration": round(time.time() - t_pub, 2), "error_msg": "",
+                                   "phase": "PUBLISH", "target_ref": _target_ref(m)})
                 total_rows += written
+                # ---- 附加发布目标（主目标成功后逐个发布，如最终库；fail-fast 即止）----
+                for tgt in _extra_targets(m):
+                    tref = _target_ref(tgt)
+                    e_conn, e_alias = target_conns[int(tgt["datasource_id"])]
+                    t_model = {**m, **tgt}   # publish() 消费的字段形状
+                    if not isinstance(t_model.get("key_columns"), str):
+                        t_model["key_columns"] = json.dumps(t_model.get("key_columns") or [], ensure_ascii=False)
+                    t0 = time.time()
+                    try:
+                        w2 = publish(con, out_table, t_model, e_conn, e_alias, logs, sync_ts, pub_state)
+                    except Exception as e:
+                        raise ValueError(f"附加目标 `{tref}` 发布失败（主目标已写入 {written} 行，"
+                                         f"跨库无法回滚，修正后可 force 重跑）: {e}") from e
+                    perf_record(run_id, "TRANSFORM", task_id, "WRITE", "publish",
+                                db_type=e_conn["type"], conn_id=int(tgt["datasource_id"]),
+                                object_name=f"{key}@{tref}", rows_count=w2,
+                                duration=time.time() - t0,
+                                detail=f"附加目标 {tgt.get('write_mode', 'OVERWRITE')}")
+                    model_runs.append({"step_key": key, "name": f"发布附加目标 {tref}",
+                                       "status": "SUCCESS", "row_count": w2,
+                                       "duration": round(time.time() - t0, 2), "error_msg": "",
+                                       "phase": "PUBLISH", "target_ref": tref})
+                    total_rows += w2
                 register_model_view(con, key, out_table)
                 ok_cnt += 1
             except TransformCancelled:
                 raise
             except Exception as e:
                 fail_info = str(e)
-                model_runs.append({"step_key": "_", "name": f"后续模型 {key} 之后", "status": "SKIPPED",
-                                   "row_count": 0, "duration": 0,
-                                   "error_msg": f"模型 `{key}` 失败，后续模型未执行"})
                 for nxt in cfg["models"][i + 1:]:
                     model_runs.append({"step_key": nxt["model_key"], "name": nxt.get("name") or "",
                                        "status": "SKIPPED", "row_count": 0, "duration": 0,
@@ -1054,10 +1235,11 @@ def run_transform(task_id: int, trigger_by: str = "API") -> dict:
     seq_map = {m["model_key"]: m["seq"] for m in cfg["models"]}
     for sr in model_runs:
         db.execute(
-            "INSERT INTO transform_step_runs (run_id, step_key, seq, name, status, row_count, duration, error_msg) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (run_id, sr["step_key"], seq_map.get(sr["step_key"], 0), sr["name"], sr["status"],
-             sr["row_count"], sr["duration"], sr["error_msg"]))
+            "INSERT INTO transform_step_runs (run_id, step_key, seq, name, status, row_count, duration, error_msg, phase, target_ref) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (run_id, sr["step_key"], sr.get("seq", seq_map.get(sr["step_key"], 0)), sr["name"], sr["status"],
+             sr["row_count"], sr["duration"], sr["error_msg"],
+             sr.get("phase", "MODEL"), sr.get("target_ref", "")))
     db.execute("UPDATE transform_tasks SET last_status=?, last_run_at=? WHERE id=?",
                (status, fin_str, task_id))
     db.commit()

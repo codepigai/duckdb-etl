@@ -72,6 +72,15 @@ All development was carried out with opencode + mimo-2.5; parts of the solution 
   decoding (mssql sources); column selection / filter builder / field descriptions (linked to shared assets) /
   large SQL editor / auto-completion and dialect hints; configuration version history with rollback,
   one-click sync of SQL assets to internal Gitea (change management via git)
+- **Task orchestration (prerequisites · multi-target publishing · input lineage)**: transform tasks can
+  declare **prerequisites** (sync tasks optionally scoped to a table / transform tasks recursively running
+  their own prerequisites, cycle detection + depth limit 5, fail-fast), so each run first refreshes
+  upstream data in order before computing; besides the primary output (usually the lakehouse), each model
+  can define **extra publish targets** — published sequentially after the primary succeeds (e.g. also
+  syncing into the final CHG-BIGDATA database, each target with its own write mode / key columns; cross-db
+  rollback is impossible so failures stop immediately with a note that the primary already wrote);
+  inputs can **link to upstream sync / transform tasks** (lineage declaration + one-click
+  "add to prerequisites"), and tasks referenced as prerequisite / upstream are protected from deletion
 - **External triggering**: POST / GET dual entry points (`wait` blocking mode for scheduling platforms);
   the GET entry supports dashboards such as Superset triggering updates directly via markdown
   `<a href>` buttons and displaying a visual result page

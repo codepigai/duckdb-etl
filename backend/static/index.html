@@ -1341,14 +1341,19 @@
                             <td colspan="8" class="py-3 pl-6 pr-2">
                               <!-- 逐步骤 -->
                               <div class="grid grid-cols-2 lg:grid-cols-4 gap-2 mb-3" v-if="r.detail && r.detail.steps">
-                                <div v-for="s in r.detail.steps" :key="s.step_key"
+                                <div v-for="(s, si) in r.detail.steps" :key="si"
                                   class="bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800 rounded-lg p-2.5">
                                   <div class="flex items-center justify-between">
-                                    <span class="font-mono text-[11px] text-slate-700 dark:text-slate-200">{{ s.step_key }}</span>
+                                    <span class="font-mono text-[11px] text-slate-700 dark:text-slate-200">
+                                      <span v-if="s.phase === 'PREREQ'" class="text-[9px] px-1 py-0.5 rounded bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-300 mr-1">前置</span>
+                                      <span v-else-if="s.phase === 'PUBLISH'" class="text-[9px] px-1 py-0.5 rounded bg-indigo-50 text-indigo-600 dark:bg-indigo-950/60 dark:text-indigo-300 mr-1">发布</span>
+                                      <template v-if="s.phase === 'PREREQ'">{{ s.name || s.step_key }}</template>
+                                      <template v-else>{{ s.step_key }}<template v-if="s.target_ref && s.phase === 'PUBLISH'"> → {{ s.target_ref }}</template></template>
+                                    </span>
                                     <span class="text-[10px] px-1.5 py-0.5 rounded-full"
-                                      :class="s.status === 'SUCCESS' ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300' : 'bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300'">{{ s.status }}</span>
+                                      :class="s.status === 'SUCCESS' ? 'bg-emerald-50 text-emerald-600 dark:bg-emerald-950/60 dark:text-emerald-300' : (s.status === 'SKIPPED' ? 'bg-slate-100 text-slate-500 dark:bg-slate-800 dark:text-slate-400' : 'bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-300')">{{ s.status }}</span>
                                   </div>
-                                  <div class="text-[10px] text-slate-400 mt-1">{{ s.name || '—' }} · {{ s.duration }}s<span v-if="s.row_count"> · {{ s.row_count }} 行</span></div>
+                                  <div class="text-[10px] text-slate-400 mt-1"><template v-if="s.phase !== 'PREREQ'">{{ s.name || '—' }} · </template>{{ s.duration }}s<span v-if="s.row_count"> · {{ s.row_count }} 行</span></div>
                                   <div v-if="s.error_msg" class="text-[10px] text-rose-500 mt-1 break-all">{{ s.error_msg }}</div>
                                 </div>
                               </div>
@@ -3652,6 +3657,49 @@
                   class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
               </div>
             </div>
+
+            <!-- 前置任务（执行本任务前先按序执行，fail-fast） -->
+            <div>
+              <div class="flex items-center gap-2 mb-1">
+                <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">
+                  前置任务 <span class="text-[10px] text-slate-400 font-normal">运行时先按序执行（同步任务可指定表；任一失败本次不开始，转换前置递归执行其前置）</span>
+                </label>
+                <button @click="addTfPrereq" type="button"
+                  class="ml-auto px-2 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加前置</button>
+              </div>
+              <div v-if="!(tfForm.prerequisites || []).length"
+                class="text-[11px] text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2">
+                无前置任务：触发后直接执行模型计算。可把关联的「同步任务 / 转换任务」加入前置，每次运行先刷新上游数据再计算。
+              </div>
+              <div v-for="(p, pi) in tfForm.prerequisites" :key="pi"
+                class="flex items-center gap-2 border border-slate-200 dark:border-slate-800 rounded-lg px-3 py-2 mb-1.5">
+                <span class="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 text-sky-600 dark:bg-sky-950/60 dark:text-sky-300 shrink-0 font-mono">{{ pi + 1 }}</span>
+                <select v-model="p.kind" @change="p.task_id = null; p.table_id = null"
+                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                  <option value="sync">同步任务</option>
+                  <option value="transform">转换任务</option>
+                </select>
+                <select v-model.number="p.task_id" @change="p.table_id = null"
+                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 min-w-[180px]">
+                  <option :value="null" disabled>选择任务</option>
+                  <template v-if="p.kind === 'sync'">
+                    <option v-for="t in tasks" :key="t.id" :value="t.id">#{{ t.id }} {{ t.name }}</option>
+                  </template>
+                  <template v-else>
+                    <option v-for="t in tfTasks.filter(x => x.id !== tfEditId)" :key="t.id" :value="t.id">#{{ t.id }} {{ t.name }}</option>
+                  </template>
+                </select>
+                <select v-if="p.kind === 'sync'" v-model.number="p.table_id"
+                  class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                  <option :value="null">全部启用表</option>
+                  <option v-for="tt in tfPrereqSyncTables(p)" :key="tt.id" :value="tt.id">{{ tt.dst_table || tt.src_table }}</option>
+                </select>
+                <span class="ml-auto text-[10px] text-slate-400 hidden lg:block">{{ p.kind === 'sync' ? '先刷新源表数据' : '先跑上游计算' }}</span>
+                <button @click="removeTfPrereq(pi)" type="button"
+                  class="px-2 py-0.5 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 shrink-0">移除</button>
+              </div>
+            </div>
+
             <div>
               <div class="flex items-center gap-2 mb-1">
                 <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -3700,6 +3748,8 @@
                   :class="tfDescMissing(s) ? 'bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300' : 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300'">
                   说明 {{ tfDescCount(s) }}{{ tfDescMissing(s) ? ' · 缺 ' + tfDescMissing(s) : '' }}
                 </span>
+                <span v-if="tfUpstreamPrereqIdx(s) >= 0" class="text-[10px] px-1.5 py-0.5 rounded bg-sky-50 dark:bg-sky-950/60 text-sky-600 dark:text-sky-300"
+                  title="上游关联任务已加入前置执行（运行时先执行上游再计算）">前置任务</span>
                 <span v-if="tfFilterSummary(s)" class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300 truncate max-w-[180px]"
                   :title="s.filter_note || '未填过滤说明'">{{ tfFilterSummary(s) }}{{ (s.filter_note || '').trim() ? '' : '（缺说明）' }}</span>
                 <span class="ml-auto text-[10px] text-slate-400">{{ s._open ? '▲ 收起' : '▼ 展开' }}</span>
@@ -3755,6 +3805,52 @@
                   </div>
                   <textarea v-model="s.source_ref" rows="2"
                     class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+                </div>
+
+                <!-- 上游关联（血缘声明：这张输入来自哪个同步/转换任务的产出） -->
+                <div class="flex items-center gap-2">
+                  <span class="text-[10px] text-slate-400 w-10 shrink-0">上游</span>
+                  <select v-model="s.upstream_kind" @change="s.upstream_task_id = null; s.upstream_table_id = null; s.upstream_model_key = ''"
+                    class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                    <option value="">未关联（手工表/外部数据）</option>
+                    <option value="sync">同步任务产出</option>
+                    <option value="transform">转换任务产出</option>
+                  </select>
+                  <template v-if="s.upstream_kind === 'sync'">
+                    <select v-model.number="s.upstream_task_id" @change="s.upstream_table_id = null"
+                      class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      <option :value="null" disabled>选择同步任务</option>
+                      <option v-for="t in tasks" :key="t.id" :value="t.id">#{{ t.id }} {{ t.name }}</option>
+                    </select>
+                    <select v-model.number="s.upstream_table_id"
+                      class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      <option :value="null">（不指定表）</option>
+                      <option v-for="tt in tfPrereqSyncTables({ task_id: s.upstream_task_id })" :key="tt.id" :value="tt.id">{{ tt.dst_table || tt.src_table }}</option>
+                    </select>
+                  </template>
+                  <template v-if="s.upstream_kind === 'transform'">
+                    <select v-model.number="s.upstream_task_id" @change="s.upstream_model_key = ''"
+                      class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      <option :value="null" disabled>选择转换任务</option>
+                      <option v-for="t in tfTasks" :key="t.id" :value="t.id">#{{ t.id }} {{ t.name }}</option>
+                    </select>
+                    <select v-model="s.upstream_model_key"
+                      class="px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                      <option value="">（不指定模型）</option>
+                      <option v-for="m in ((tfTasks.find(x => x.id === s.upstream_task_id) || {}).models || [])" :key="m.model_key" :value="m.model_key">{{ m.model_key }} → {{ m.table_name }}</option>
+                    </select>
+                  </template>
+                  <template v-if="s.upstream_kind && s.upstream_task_id">
+                    <button v-if="tfUpstreamPrereqIdx(s) < 0"
+                      @click="toggleTfUpstreamPrereq(s)"
+                      type="button" title="把该上游任务加入「基本信息 → 前置任务」，每次运行先执行它"
+                      class="px-2 py-1 text-[11px] rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 whitespace-nowrap">＋ 加入前置执行</button>
+                    <button v-else
+                      @click="toggleTfUpstreamPrereq(s)"
+                      type="button" title="已加入「基本信息 → 前置任务」，点击可取消"
+                      class="px-2 py-1 text-[11px] rounded border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-600 dark:text-emerald-300 hover:bg-emerald-100 dark:hover:bg-emerald-950/80 whitespace-nowrap">✓ 已加入前置 · 点击取消</button>
+                  </template>
+                  <span class="ml-auto text-[10px] text-slate-400">血缘声明：仅标记来源，运行不自动执行（要自动跑用「加入前置执行」）</span>
                 </div>
 
                 <!-- 可选输入（表不存在建空表：增量模型自引用 {{this}} 等场景） -->
@@ -4058,6 +4154,61 @@
                   <label class="flex items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300 cursor-pointer">
                     <input type="checkbox" v-model="m.allow_empty" class="rounded" /> 允许空结果覆盖（谨慎）
                   </label>
+                </div>
+
+                <!-- 附加发布目标（主目标成功后逐个发布，如最终库；fail-fast） -->
+                <div>
+                  <div class="flex items-center gap-2 mb-1.5">
+                    <span class="text-[10px] font-semibold text-slate-500 dark:text-slate-400 uppercase tracking-wide">附加发布目标</span>
+                    <span class="text-[10px] text-slate-400">主目标写入成功后按序发布（如再同步到最终库）；任一失败即停，主目标已写入不可回滚</span>
+                    <button @click="addTfExtraTarget(m)" type="button"
+                      class="ml-auto px-2 py-1 text-xs rounded-lg border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition">＋ 添加目标</button>
+                  </div>
+                  <div v-if="!(m.extra_targets || []).length" class="text-[10px] text-slate-400 border border-dashed border-slate-200 dark:border-slate-800 rounded-lg px-3 py-1.5">
+                    仅写主目标（上方）。需要把结果再同步到其他库（如 CHG-BIGDATA）时点「添加目标」。
+                  </div>
+                  <div v-for="(t, ti) in m.extra_targets" :key="ti"
+                    class="border border-slate-200 dark:border-slate-800 rounded-lg p-2.5 mb-1.5 space-y-2">
+                    <div class="grid grid-cols-3 gap-3">
+                      <div>
+                        <label class="block text-[10px] text-slate-400 mb-1">目标库</label>
+                        <select v-model="t.datasource_id"
+                          class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500">
+                          <option :value="null" disabled>选择目标库</option>
+                          <option v-for="c in tfTargetConns" :key="c.id" :value="c.id">{{ c.name }} ({{ c.type }})</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label class="block text-[10px] text-slate-400 mb-1">Schema（留空默认）</label>
+                        <input v-model="t.schema_name" placeholder="dbo / public"
+                          class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                      </div>
+                      <div>
+                        <label class="block text-[10px] text-slate-400 mb-1">目标表名 *</label>
+                        <input v-model="t.table_name" placeholder="如 ods_market_share"
+                          class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                      </div>
+                    </div>
+                    <div class="grid grid-cols-2 gap-3">
+                      <div>
+                        <label class="block text-[10px] text-slate-400 mb-1">写入策略</label>
+                        <div class="grid grid-cols-3 gap-1.5">
+                          <button type="button" @click="t.write_mode = 'APPEND'" :class="tfModeBtn(t, 'APPEND')">APPEND</button>
+                          <button type="button" @click="t.write_mode = 'OVERWRITE'" :class="tfModeBtn(t, 'OVERWRITE')">OVERWRITE</button>
+                          <button type="button" @click="t.write_mode = 'UPSERT'" :class="tfModeBtn(t, 'UPSERT')">UPSERT</button>
+                        </div>
+                      </div>
+                      <div>
+                        <label class="block text-[10px] text-slate-400 mb-1">唯一键（UPSERT 必填，逗号分隔）</label>
+                        <div class="flex items-center gap-2">
+                          <input v-model="t.keyText" placeholder="如 year, month" :disabled="t.write_mode !== 'UPSERT'"
+                            class="flex-1 px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50" />
+                          <button @click="removeTfExtraTarget(m, ti)" type="button"
+                            class="px-2 py-1 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50 shrink-0">删除</button>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
                 </div>
               </div>
             </div>
@@ -5554,18 +5705,23 @@
           tfDocMode.value = 'edit';
           await loadConnections();
           loadAssets();   // 资产库选项（输入卡片「从资产库选择」）
+          if (!tasks.value.length) loadTasks();           // 前置/上游选择器（同步任务清单）
+          if (!tfTasks.value.length) loadTransformTasks(); // 前置/上游选择器（转换任务清单）
           const blank = () => ({
             name: '', description: '', doc_text: '', enabled: true, resources: defaultTfResources(), change_note: '',
+            prerequisites: [],
             sources: [{ alias: '', datasource_id: null, source_ref: '', is_query: false, read_mode: 'materialize',
                         filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
                         allow_missing: false, placeholderText: '',
                         asset_id: null, asset_descriptions: {}, asset_name: '', asset_type: '',
+                        upstream_kind: '', upstream_task_id: null, upstream_table_id: null, upstream_model_key: '',
                         _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
                         _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
                         colMode: 'all', descMap: {}, extraDescRows: [] }],
             models: [{ model_key: 'model1', name: '', description: '', sql_text: '',
                        datasource_id: null, schema_name: '', table_name: '', write_mode: 'OVERWRITE',
-                       keyText: '', allow_empty: false, with_audit: true, _uid: nextTfUid(), _open: true }],
+                       keyText: '', allow_empty: false, with_audit: true, extra_targets: [],
+                       _uid: nextTfUid(), _open: true }],
           });
           if (task) {
             const res = await fetch(`/api/transform/tasks/${task.id}`);
@@ -5576,6 +5732,9 @@
             f.doc_text = d.doc_text || '';
             f.enabled = d.enabled !== false;
             f.resources = { ...defaultTfResources(), ...(d.resources || {}) };
+            f.prerequisites = (d.prerequisites || []).map(p => ({
+              kind: p.kind, task_id: p.task_id, table_id: p.table_id || null,
+            }));
             f.sources = (d.sources || []).map(s => ({
               alias: s.alias, datasource_id: s.datasource_id, source_ref: s.source_ref,
               is_query: !!s.is_query, read_mode: s.read_mode, filter_sql: s.filter_sql || '',
@@ -5585,6 +5744,10 @@
               allow_missing: !!s.allow_missing, placeholderText: s.placeholder_columns || '',
               asset_id: s.asset_id || null, asset_descriptions: s.asset_descriptions || {},
               asset_name: s.asset_name || '', asset_type: s.asset_type || '',
+              upstream_kind: s.upstream_kind || '',
+              upstream_task_id: (s.upstream_ref || {}).task_id || null,
+              upstream_table_id: (s.upstream_ref || {}).table_id || null,
+              upstream_model_key: (s.upstream_ref || {}).model_key || '',
               _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
               _open: false, _colsOpen: false,
               filterMode: (s.filter_sql || '').trim() ? 'advanced' : 'simple',
@@ -5599,6 +5762,12 @@
               table_name: m.table_name, write_mode: m.write_mode,
               keyText: (m.key_columns || []).join(', '),
               allow_empty: !!m.allow_empty, with_audit: m.with_audit !== false,
+              extra_targets: (m.extra_targets || []).map(t => ({
+                datasource_id: t.datasource_id, schema_name: t.schema_name || '',
+                table_name: t.table_name, write_mode: t.write_mode || 'OVERWRITE',
+                keyText: (t.key_columns || []).join(', '),
+                allow_empty: !!t.allow_empty, with_audit: t.with_audit !== false,
+              })),
               _uid: nextTfUid(), _open: idx === 0,
             }));
             tfForm.value = f;
@@ -5619,6 +5788,7 @@
           tfForm.value.sources.push({ alias: '', datasource_id: null, source_ref: '', is_query: false,
             read_mode: 'materialize', filter_sql: '', filter_note: '', columnsText: '', decodeText: '', description: '',
             asset_id: null, asset_descriptions: {}, asset_name: '', asset_type: '',
+            upstream_kind: '', upstream_task_id: null, upstream_table_id: null, upstream_model_key: '',
             _tables: [], _uid: nextTfUid(), _cols: null, _colFilter: '',
             _open: true, _colsOpen: false, filterMode: 'simple', conditions: [],
             colMode: 'all', descMap: {}, extraDescRows: [] });
@@ -5652,8 +5822,39 @@
           tfForm.value.models.push({ model_key: `model${n}`, name: '', description: '', sql_text: '',
             datasource_id: tfForm.value.models.length ? tfForm.value.models[tfForm.value.models.length - 1].datasource_id : null,
             schema_name: '', table_name: '', write_mode: 'OVERWRITE', keyText: '',
-            allow_empty: false, with_audit: true, _uid: nextTfUid(), _open: true });
+            allow_empty: false, with_audit: true, extra_targets: [], _uid: nextTfUid(), _open: true });
           refreshTfCm();
+        };
+        // 附加发布目标（主目标成功后发布，如最终库）
+        const addTfExtraTarget = (m) => {
+          m.extra_targets.push({ datasource_id: null, schema_name: '', table_name: '',
+            write_mode: 'OVERWRITE', keyText: '', allow_empty: false, with_audit: true });
+        };
+        const removeTfExtraTarget = (m, ti) => {
+          if (!confirm('确认删除该附加发布目标？')) return;
+          m.extra_targets.splice(ti, 1);
+        };
+        // 前置任务（执行前先按序跑关联的同步/转换任务）
+        const addTfPrereq = () => {
+          tfForm.value.prerequisites.push({ kind: 'sync', task_id: null, table_id: null });
+        };
+        const removeTfPrereq = (i) => {
+          tfForm.value.prerequisites.splice(i, 1);
+        };
+        const tfPrereqSyncTables = (p) => {
+          const t = tasks.value.find(x => x.id === p.task_id);
+          return (t && t.tables) || [];
+        };
+        const tfUpstreamPrereqIdx = (s) => {
+          if (!s.upstream_kind || !s.upstream_task_id) return -1;
+          return (tfForm.value.prerequisites || []).findIndex(
+            p => p.kind === s.upstream_kind && p.task_id === s.upstream_task_id);
+        };
+        const toggleTfUpstreamPrereq = (s) => {
+          const idx = tfUpstreamPrereqIdx(s);
+          if (idx >= 0) { tfForm.value.prerequisites.splice(idx, 1); return; }
+          tfForm.value.prerequisites.push({ kind: s.upstream_kind, task_id: s.upstream_task_id,
+            table_id: s.upstream_kind === 'sync' ? (s.upstream_table_id || null) : null });
         };
         const removeTfModel = (i) => {
           if (!confirm('确认删除该模型？')) return;
@@ -6451,10 +6652,20 @@
               threads: f.resources.threads, memory_limit: f.resources.memory_limit,
               timeout_seconds: f.resources.timeout_seconds, max_temp_directory_size: f.resources.max_temp_directory_size,
             },
+            prerequisites: (f.prerequisites || [])
+              .filter(p => p.task_id)
+              .map(p => ({ kind: p.kind, task_id: p.task_id,
+                           table_id: p.kind === 'sync' ? (p.table_id || null) : null })),
             sources: f.sources.map(s => ({
               alias: s.alias, datasource_id: s.datasource_id,
               source_ref: s.source_ref, is_query: !!s.is_query, read_mode: s.read_mode,
               asset_id: s.asset_id || null,
+              upstream_kind: s.upstream_kind || '',
+              upstream_ref: s.upstream_kind && s.upstream_task_id
+                ? (s.upstream_kind === 'sync'
+                    ? { task_id: s.upstream_task_id, table_id: s.upstream_table_id || null }
+                    : { task_id: s.upstream_task_id, model_key: s.upstream_model_key || '' })
+                : {},
               columns: tfColAll(s) ? [] : splitList(s.columnsText),
               filter_sql: s.filterMode === 'simple' ? genTfFilter(s.conditions) : (s.filter_sql || ''),
               filter_note: s.filter_note || '',
@@ -6475,6 +6686,11 @@
               datasource_id: m.datasource_id, schema_name: m.schema_name || '',
               table_name: m.table_name, write_mode: m.write_mode,
               key_columns: splitList(m.keyText), allow_empty: !!m.allow_empty, with_audit: !!m.with_audit,
+              extra_targets: (m.extra_targets || []).filter(t => t.datasource_id && (t.table_name || '').trim()).map(t => ({
+                datasource_id: t.datasource_id, schema_name: t.schema_name || '',
+                table_name: t.table_name, write_mode: t.write_mode,
+                key_columns: splitList(t.keyText), allow_empty: !!t.allow_empty, with_audit: !!t.with_audit,
+              })),
             })),
           };
         };
@@ -8900,6 +9116,8 @@
           tfDrawerIdx, openTfDrawer, closeTfDrawer,
           loadTransformTasks, openTfEditor, closeTfEditor, addTfSource, onTfSourceConnChange, toggleTfSourceCard,
           addTfModel, removeTfModel, moveTfModel, tfModeBtn, removeTfSource,
+          addTfExtraTarget, removeTfExtraTarget, addTfPrereq, removeTfPrereq, tfPrereqSyncTables,
+          tfUpstreamPrereqIdx, toggleTfUpstreamPrereq,
           addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay, tfDescKind,
           tfFilterSummary, tfPreviewModelKey, tfSection, tfDocMode, renderMd,
           assetList, assetView, assetOpenId, assetDetail, assetSaving, lineageData,

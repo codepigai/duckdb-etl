@@ -129,6 +129,7 @@ def export_task_files(cfg: dict) -> str:
         "description": task.get("description") or "",
         "enabled": bool(task.get("enabled", 1)),
         "resources": task.get("resources") or {},
+        "prerequisites": task.get("prerequisites") or [],   # 前置任务（执行前先按序跑）
         "sources": [
             {"alias": s["alias"], "datasource_id": s["datasource_id"], "source_ref": s["source_ref"],
              "is_query": bool(s["is_query"]), "read_mode": s["read_mode"],
@@ -136,6 +137,9 @@ def export_task_files(cfg: dict) -> str:
              "filter_sql": s.get("filter_sql") or "",
              "filter_note": s.get("filter_note") or "",
              "decode_columns": json.loads(s.get("decode_columns") or "[]"),
+             "upstream": ({"kind": s.get("upstream_kind"),
+                           **json.loads(s.get("upstream_ref") or "{}")}
+                          if s.get("upstream_kind") else None),
              "description": s.get("description") or ""}
             for s in cfg["sources"]
         ],
@@ -147,6 +151,13 @@ def export_task_files(cfg: dict) -> str:
              "key_columns": json.loads(m.get("key_columns") or "[]"),
              "allow_empty": bool(m.get("allow_empty", 0)),
              "with_audit": bool(m.get("with_audit", 1)),
+             "extra_targets": [{"datasource_id": t["datasource_id"],
+                                "schema_name": t.get("schema_name") or "",
+                                "table_name": t["table_name"],
+                                "write_mode": t.get("write_mode") or "OVERWRITE",
+                                "key_columns": t.get("key_columns") or []}
+                               for t in (m.get("extra_targets") if isinstance(m.get("extra_targets"), list)
+                                         else json.loads(m.get("extra_targets") or "[]"))],
              "file": f"models/{m['seq']:02d}_{m['model_key']}.sql"}
             for m in cfg["models"]
         ],
@@ -175,6 +186,11 @@ def export_task_files(cfg: dict) -> str:
         lines.append(f"  - alias: {s['alias']}")
         lines.append(f"    source: {s['source_ref']}")
         lines.append(f"    mode: {s['read_mode']}{'（查询模式）' if s.get('is_query') else ''}")
+        if s.get("upstream_kind"):
+            uref = json.loads(s.get("upstream_ref") or "{}")
+            lines.append(f"    upstream: {s['upstream_kind']} #{uref.get('task_id')}"
+                         + (f" 表#{uref.get('table_id')}" if uref.get("table_id") else "")
+                         + (f" 模型 {uref.get('model_key')}" if uref.get("model_key") else ""))
         if s.get("description"):
             lines.append(f"    description: {yq(s['description'])}")
         if s.get("filter_sql"):
@@ -199,6 +215,10 @@ def export_task_files(cfg: dict) -> str:
             f"-- task: {task['name']} (#{task['id']})\n"
             f"-- output: {m.get('schema_name') or '默认schema'}.{m['table_name']} [{m['write_mode']}]\n"
         )
+        for t in (m.get("extra_targets") if isinstance(m.get("extra_targets"), list)
+                  else json.loads(m.get("extra_targets") or "[]")):
+            header += (f"-- output(extra): {t.get('schema_name') or '默认schema'}.{t['table_name']} "
+                       f"[{t.get('write_mode') or 'OVERWRITE'}]\n")
         if m.get("description"):
             header += f"-- description: {m['description']}\n"
         header += "-- 引用上游模型：FROM model_key（模型结果内存复用）\n\n"

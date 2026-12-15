@@ -44,15 +44,13 @@ class SourceReq(BaseModel):
     placeholder_columns: str = ""        # 占位列定义：'year VARCHAR, month VARCHAR'
     description: str = ""
     asset_id: int | None = None          # 数据资产引用（NULL=任务私有输入）
+    upstream_kind: str = ""              # 上游关联（血缘声明）：'' | 'sync' | 'transform'
+    upstream_ref: dict = {}              # sync: {task_id, table_id} | transform: {task_id, model_key}
 
 
-class ModelReq(BaseModel):
-    seq: int
-    model_key: str                       # 下游模型引用名（SQL 里 FROM model_key）
-    name: str = ""
-    description: str = ""                # 模型业务说明
-    sql_text: str                        # DuckDB SQL（可多语句，最后一句 SELECT 为输出）
-    datasource_id: int                   # 输出目标连接
+class TargetReq(BaseModel):
+    """发布目标（模型主目标之外的附加目标，如最终库）"""
+    datasource_id: int
     schema_name: str = ""
     table_name: str
     write_mode: str = "OVERWRITE"        # 'APPEND' | 'OVERWRITE' | 'UPSERT'
@@ -61,12 +59,36 @@ class ModelReq(BaseModel):
     with_audit: bool = True
 
 
+class ModelReq(BaseModel):
+    seq: int
+    model_key: str                       # 下游模型引用名（SQL 里 FROM model_key）
+    name: str = ""
+    description: str = ""                # 模型业务说明
+    sql_text: str                        # DuckDB SQL（可多语句，最后一句 SELECT 为输出）
+    datasource_id: int                   # 输出目标连接（主目标，通常为湖仓）
+    schema_name: str = ""
+    table_name: str
+    write_mode: str = "OVERWRITE"        # 'APPEND' | 'OVERWRITE' | 'UPSERT'
+    key_columns: list[str] = []
+    allow_empty: bool = False
+    with_audit: bool = True
+    extra_targets: list[TargetReq] = []  # 附加发布目标：主目标成功后逐个发布（fail-fast）
+
+
+class PrereqReq(BaseModel):
+    """前置任务：转换任务执行前先按序执行（同步任务可指定表）"""
+    kind: str                            # 'sync' | 'transform'
+    task_id: int
+    table_id: int | None = None          # 同步任务可指定表（不传 = 全部启用表）
+
+
 class TaskReq(BaseModel):
     name: str
     description: str = ""
     doc_text: str = ""               # 任务文档（markdown，类 dbt overview.md，随 Git 导出）
     enabled: bool = True
     resources: dict = {}
+    prerequisites: list[PrereqReq] = []  # 前置任务（按序执行，fail-fast）
     sources: list[SourceReq]
     models: list[ModelReq]
     change_note: str = ""                # 保存时的业务变更说明（记入版本历史 / Git 提交信息）
@@ -102,6 +124,8 @@ def _target_keys(cfg: dict) -> list:
     out = []
     for m in cfg["models"]:
         out.append(f"{m['datasource_id']}|{m.get('schema_name', '')}|{m['table_name']}")
+        for t in te._extra_targets(m):   # 附加发布目标同样进互斥锁
+            out.append(f"{int(t['datasource_id'])}|{t.get('schema_name', '')}|{t['table_name']}")
     return out
 
 
@@ -185,6 +209,8 @@ def _dump_config(cfg: dict) -> dict:
                 "asset_type": info["asset_type"],
                 "asset_name": info["asset_name"],
                 "asset_descriptions": info["asset_descriptions"],
+                "upstream_kind": s.get("upstream_kind") or "",
+                "upstream_ref": json.loads(s.get("upstream_ref") or "{}"),
                 "column_descriptions": {**info["asset_descriptions"],
                                         **{c: d for c, d in overrides.items() if str(d or "").strip()}},
             })
@@ -197,6 +223,8 @@ def _dump_config(cfg: dict) -> dict:
         "doc_text": task.get("doc_text") or "",
         "enabled": bool(task.get("enabled", 1)),
         "resources": res if isinstance(res, dict) else json.loads(res or "{}"),
+        "prerequisites": task.get("prerequisites") if isinstance(task.get("prerequisites"), list)
+                         else json.loads(task.get("prerequisites") or "[]"),
         "last_status": task.get("last_status", "IDLE"),
         "last_run_at": task.get("last_run_at", ""),
         "sources": srcs,
@@ -205,7 +233,10 @@ def _dump_config(cfg: dict) -> dict:
                                   "datasource_id", "schema_name", "table_name", "write_mode")},
              "key_columns": json.loads(m.get("key_columns") or "[]"),
              "allow_empty": bool(m.get("allow_empty", 0)),
-             "with_audit": bool(m.get("with_audit", 1))}
+             "with_audit": bool(m.get("with_audit", 1)),
+             "extra_targets": [{**t, "allow_empty": bool(t.get("allow_empty", 0)),
+                                "with_audit": bool(t.get("with_audit", 1))}
+                               for t in te._extra_targets(m)]}
             for m in cfg["models"]
         ],
     }
@@ -221,6 +252,8 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
             "doc_text": req.doc_text or "",
             "enabled": 1 if req.enabled else 0,
             "resources": req.resources or {},
+            "prerequisites": [{"kind": p.kind, "task_id": p.task_id,
+                               "table_id": p.table_id} for p in req.prerequisites],
         },
         "sources": [
             {"alias": s.alias, "datasource_id": s.datasource_id, "source_ref": s.source_ref,
@@ -233,7 +266,9 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
              "column_descriptions": json.dumps(s.column_descriptions or {}, ensure_ascii=False),
              "allow_missing": 1 if s.allow_missing else 0,
              "placeholder_columns": s.placeholder_columns or "",
-             "description": s.description}
+             "description": s.description,
+             "upstream_kind": s.upstream_kind or "",
+             "upstream_ref": json.dumps(s.upstream_ref or {}, ensure_ascii=False)}
             for s in req.sources
         ],
         "models": [
@@ -243,15 +278,23 @@ def _req_to_cfg(req: TaskReq, task_id: int = 0) -> dict:
              "table_name": m.table_name, "write_mode": m.write_mode,
              "key_columns": json.dumps(m.key_columns, ensure_ascii=False),
              "allow_empty": 1 if m.allow_empty else 0,
-             "with_audit": 1 if m.with_audit else 0}
+             "with_audit": 1 if m.with_audit else 0,
+             "extra_targets": json.dumps(
+                 [{"datasource_id": t.datasource_id, "schema_name": t.schema_name,
+                   "table_name": t.table_name, "write_mode": t.write_mode,
+                   "key_columns": t.key_columns, "allow_empty": t.allow_empty,
+                   "with_audit": t.with_audit} for t in m.extra_targets], ensure_ascii=False)}
             for m in req.models
         ],
     }
 
 
 def _check_datasources(cfg: dict):
-    """校验引用的连接存在且启用（创建/更新前）"""
+    """校验引用的连接存在且启用（创建/更新前）。主目标与附加发布目标仅支持 mssql/postgres/ducklake"""
     ids = {s["datasource_id"] for s in cfg["sources"]} | {m["datasource_id"] for m in cfg["models"]}
+    for m in cfg["models"]:
+        for t in te._extra_targets(m):
+            ids.add(int(t["datasource_id"]))
     db = get_db()
     try:
         for cid in ids:
@@ -262,6 +305,80 @@ def _check_datasources(cfg: dict):
                 raise ValueError(f"引用的连接 `{row['name']}` 已禁用")
             if row["type"] not in ("mysql", "mssql", "postgres", "ducklake", "file"):
                 raise ValueError(f"连接 `{row['name']}` 类型 {row['type']} 不支持")
+        for m in cfg["models"]:
+            for t in te._extra_targets(m):
+                row = db.execute("SELECT name, type FROM connections WHERE id = ?", (int(t["datasource_id"]),)).fetchone()
+                if row["type"] not in ("mssql", "postgres", "ducklake"):
+                    raise ValueError(f"模型 `{m['model_key']}` 附加目标连接 `{row['name']}` "
+                                     f"类型 {row['type']} 不支持（仅 mssql / postgres / ducklake）")
+    finally:
+        db.close()
+
+
+def _check_prereqs(cfg: dict, task_id: int = 0):
+    """前置任务 / 上游关联引用校验（创建/更新前）：
+    引用存在、同步表归属正确、转换前置无静态循环（DFS 全图检测）"""
+    db = get_db()
+    try:
+        for p in (cfg["task"].get("prerequisites") or []):
+            kind, pid = p["kind"], int(p["task_id"])
+            if kind == "sync":
+                row = db.execute("SELECT id, name FROM tasks WHERE id = ?", (pid,)).fetchone()
+                if not row:
+                    raise ValueError(f"前置同步任务 #{pid} 不存在")
+                if p.get("table_id"):
+                    t = db.execute("SELECT id FROM task_tables WHERE id = ? AND task_id = ?",
+                                   (int(p["table_id"]), pid)).fetchone()
+                    if not t:
+                        raise ValueError(f"前置同步任务 #{pid} 的表配置 #{p['table_id']} 不存在")
+            else:
+                row = db.execute("SELECT id, name FROM transform_tasks WHERE id = ?", (pid,)).fetchone()
+                if not row:
+                    raise ValueError(f"前置转换任务 #{pid} 不存在")
+        for s in cfg["sources"]:
+            if s.get("upstream_kind"):
+                uref = json.loads(s.get("upstream_ref") or "{}")
+                upid = int(uref.get("task_id") or 0)
+                if s["upstream_kind"] == "sync":
+                    if not db.execute("SELECT id FROM tasks WHERE id = ?", (upid,)).fetchone():
+                        raise ValueError(f"输入 `{s['alias']}` 的上游同步任务 #{upid} 不存在")
+                    if uref.get("table_id") and not db.execute(
+                            "SELECT id FROM task_tables WHERE id = ? AND task_id = ?",
+                            (int(uref["table_id"]), upid)).fetchone():
+                        raise ValueError(f"输入 `{s['alias']}` 的上游表配置 #{uref['table_id']} 不存在")
+                else:
+                    row = db.execute("SELECT model_key FROM transform_models WHERE task_id = ?",
+                                     (upid,)).fetchone()
+                    if not row:
+                        raise ValueError(f"输入 `{s['alias']}` 的上游转换任务 #{upid} 不存在或无模型")
+                    mk = str(uref.get("model_key") or "")
+                    if mk and not db.execute(
+                            "SELECT 1 FROM transform_models WHERE task_id = ? AND model_key = ?",
+                            (upid, mk)).fetchone():
+                        raise ValueError(f"输入 `{s['alias']}` 的上游转换任务 #{upid} 无模型 `{mk}`")
+
+        # 静态环检测：从保存后（task_id 归位）的图上 DFS 转换前置链
+        def _prereqs_of(tid):
+            if tid == tid0:   # 当前任务以未保存的新配置为准
+                return [p for p in (cfg["task"].get("prerequisites") or []) if p.get("kind") == "transform"]
+            r = db.execute("SELECT prerequisites FROM transform_tasks WHERE id = ?", (tid,)).fetchone()
+            if not r or not r["prerequisites"]:
+                return []
+            return [p for p in json.loads(r["prerequisites"]) if p.get("kind") == "transform"]
+
+        tid0 = int(task_id or cfg["task"].get("id") or 0)
+        if tid0:
+            stack, seen = [tid0], set()
+            while stack:
+                cur = stack.pop()
+                for p in _prereqs_of(cur):
+                    nxt = int(p["task_id"])
+                    if nxt == tid0 or nxt in seen:
+                        if nxt == tid0:
+                            raise ValueError(f"前置任务存在循环依赖（转换任务 #{tid0} ↔ #{nxt}）")
+                        continue
+                    seen.add(nxt)
+                    stack.append(nxt)
     finally:
         db.close()
 
@@ -276,6 +393,9 @@ def _change_summary(prev: dict | None, cur: dict) -> str:
         parts.append("任务信息变更")
     if (pt.get("resources") or {}) != (ct.get("resources") or {}):
         parts.append("资源配置变更")
+    if json.dumps(pt.get("prerequisites") or [], sort_keys=True, default=str) != \
+            json.dumps(ct.get("prerequisites") or [], sort_keys=True, default=str):
+        parts.append("前置任务变更")
     if json.dumps(prev.get("sources"), sort_keys=True, default=str) != json.dumps(cur.get("sources"), sort_keys=True, default=str):
         parts.append("输入源变更")
     prev_models = {m["model_key"]: m for m in prev.get("models", [])}
@@ -327,7 +447,18 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         column_descriptions=json.loads(s.get("column_descriptions") or "{}"),
         allow_missing=bool(s.get("allow_missing", 0)),
         placeholder_columns=s.get("placeholder_columns") or "",
-        description=s.get("description") or "") for s in cfg["sources"]]
+        description=s.get("description") or "",
+        upstream_kind=s.get("upstream_kind") or "",
+        upstream_ref=json.loads(s.get("upstream_ref") or "{}")) for s in cfg["sources"]]
+
+    def _targets_of(m):
+        return [TargetReq(
+            datasource_id=int(t["datasource_id"]), schema_name=t.get("schema_name") or "",
+            table_name=t["table_name"], write_mode=t.get("write_mode") or "OVERWRITE",
+            key_columns=(json.loads(t.get("key_columns")) if isinstance(t.get("key_columns"), str)
+                         else (t.get("key_columns") or [])),
+            allow_empty=bool(t.get("allow_empty", 0)),
+            with_audit=bool(t.get("with_audit", 1))) for t in te._extra_targets(m)]
 
     models = []
     if cfg.get("models"):
@@ -338,7 +469,8 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
             table_name=m["table_name"], write_mode=m["write_mode"],
             key_columns=json.loads(m.get("key_columns") or "[]"),
             allow_empty=bool(m.get("allow_empty", 0)),
-            with_audit=bool(m.get("with_audit", 1))) for m in cfg["models"]]
+            with_audit=bool(m.get("with_audit", 1)),
+            extra_targets=_targets_of(m)) for m in cfg["models"]]
     else:
         # 旧版快照：steps + 单目标 → 合成单模型
         steps = cfg.get("steps", [])
@@ -359,6 +491,9 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         name=task["name"], description=task.get("description", ""),
         doc_text=task.get("doc_text") or "",
         enabled=bool(task.get("enabled", 1)), resources=task.get("resources") or {},
+        prerequisites=[PrereqReq(kind=p["kind"], task_id=int(p["task_id"]),
+                                 table_id=p.get("table_id") or None)
+                       for p in (task.get("prerequisites") or [])],
         sources=sources, models=models)
 
 
@@ -366,18 +501,21 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
     """整体保存（事务内替换 sources/models），成功后记录版本快照"""
     db = get_db()
     try:
+        prereqs_json = json.dumps([{"kind": p.kind, "task_id": p.task_id, "table_id": p.table_id}
+                                   for p in req.prerequisites], ensure_ascii=False)
         if task_id:
             db.execute(
-                "UPDATE transform_tasks SET name=?, description=?, doc_text=?, enabled=?, resources=? WHERE id=?",
+                "UPDATE transform_tasks SET name=?, description=?, doc_text=?, enabled=?, resources=?, prerequisites=? WHERE id=?",
                 (req.name, req.description, req.doc_text or "", 1 if req.enabled else 0,
-                 json.dumps(req.resources or {}, ensure_ascii=False), task_id))
+                 json.dumps(req.resources or {}, ensure_ascii=False), prereqs_json, task_id))
             db.execute("DELETE FROM transform_sources WHERE task_id = ?", (task_id,))
             db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
         else:
             cur = db.execute(
-                "INSERT INTO transform_tasks (name, description, doc_text, enabled, resources) VALUES (?, ?, ?, ?, ?)",
+                "INSERT INTO transform_tasks (name, description, doc_text, enabled, resources, prerequisites) "
+                "VALUES (?, ?, ?, ?, ?, ?)",
                 (req.name, req.description, req.doc_text or "", 1 if req.enabled else 0,
-                 json.dumps(req.resources or {}, ensure_ascii=False)))
+                 json.dumps(req.resources or {}, ensure_ascii=False), prereqs_json))
             task_id = cur.lastrowid
         for s in cfg["sources"]:
             descs = json.loads(s.get("column_descriptions") or "{}")
@@ -395,22 +533,24 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
             db.execute(
                 "INSERT INTO transform_sources (task_id, alias, datasource_id, source_ref, is_query, "
                 "read_mode, columns, filter_sql, filter_note, decode_columns, column_descriptions, description, "
-                "asset_id, allow_missing, placeholder_columns) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "asset_id, allow_missing, placeholder_columns, upstream_kind, upstream_ref) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, s["alias"], s["datasource_id"], s["source_ref"], s["is_query"],
                  s["read_mode"], s["columns"], s["filter_sql"], s.get("filter_note") or "",
                  s["decode_columns"],
                  json.dumps(descs, ensure_ascii=False), s["description"], aid,
-                 s.get("allow_missing") or 0, s.get("placeholder_columns") or ""))
+                 s.get("allow_missing") or 0, s.get("placeholder_columns") or "",
+                 s.get("upstream_kind") or "", s.get("upstream_ref") or "{}"))
         for m in cfg["models"]:
             bassets.upsert_model_asset(db, task_id, m)   # 模型产出表自动登记 MODEL 资产
             db.execute(
                 "INSERT INTO transform_models (task_id, seq, model_key, name, description, sql_text, "
-                "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit) "
-                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                "datasource_id, schema_name, table_name, write_mode, key_columns, allow_empty, with_audit, extra_targets) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (task_id, m["seq"], m["model_key"], m["name"], m["description"], m["sql_text"],
                  m["datasource_id"], m["schema_name"], m["table_name"], m["write_mode"],
-                 m["key_columns"], m["allow_empty"], m["with_audit"]))
+                 m["key_columns"], m["allow_empty"], m["with_audit"],
+                 m.get("extra_targets") or "[]"))
         # 版本快照（task.id 归位后入库）
         cfg["task"]["id"] = task_id
         _add_version(db, task_id, cfg, req.change_note)
@@ -448,6 +588,7 @@ def create_transform_task(req: TaskReq):
     try:
         te.validate_config(cfg)
         _check_datasources(cfg)
+        _check_prereqs(cfg)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     task_id = _save_task(0, req, cfg)
@@ -471,6 +612,7 @@ def update_transform_task(task_id: int, req: TaskReq):
     try:
         te.validate_config(cfg)
         _check_datasources(cfg)
+        _check_prereqs(cfg, task_id)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     _save_task(task_id, req, cfg)
@@ -487,6 +629,22 @@ def delete_transform_task(task_id: int):
             raise HTTPException(status_code=409, detail="任务正在执行中，不能删除")
     db = get_db()
     try:
+        # 被其他任务作为前置 / 输入上游引用时拦截（血缘保护）
+        refs = []
+        for r in db.execute("SELECT id, name, prerequisites FROM transform_tasks WHERE id != ?",
+                            (task_id,)).fetchall():
+            for p in (json.loads(r["prerequisites"] or "[]") if r["prerequisites"] else []):
+                if int(p.get("task_id") or 0) == task_id:
+                    refs.append(f"任务 #{r['id']} `{r['name']}`（前置任务）")
+                    break
+        for r in db.execute("SELECT task_id, alias, upstream_ref FROM transform_sources "
+                            "WHERE upstream_kind = 'transform' AND task_id != ?", (task_id,)).fetchall():
+            if int((json.loads(r["upstream_ref"] or "{}")).get("task_id") or 0) == task_id:
+                tname = db.execute("SELECT name FROM transform_tasks WHERE id = ?", (r["task_id"],)).fetchone()
+                refs.append(f"任务 #{r['task_id']} `{tname['name'] if tname else ''}`（输入 `{r['alias']}` 上游）")
+        if refs:
+            raise HTTPException(status_code=409,
+                                detail=f"任务被以下引用，不能删除：{'；'.join(refs)}（请先解除引用）")
         db.execute("DELETE FROM transform_step_runs WHERE run_id IN (SELECT id FROM transform_runs WHERE task_id = ?)",
                    (task_id,))
         db.execute("DELETE FROM perf_timings WHERE task_id = ? AND kind = 'TRANSFORM'", (task_id,))
@@ -516,6 +674,7 @@ def validate_transform_task(task_id: int, req: TaskReq | None = None):
         if req is not None:
             cfg = _req_to_cfg(req, task_id)
             _check_datasources(cfg)
+            _check_prereqs(cfg, task_id)
         else:
             cfg = te.load_task_config(task_id)
         report = te.precheck_transform(cfg)
@@ -716,8 +875,8 @@ def get_transform_run(run_id: int):
     db = get_db()
     try:
         steps = [dict(r) for r in db.execute(
-            "SELECT step_key, name, status, row_count, duration, error_msg FROM transform_step_runs "
-            "WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()]
+            "SELECT step_key, name, status, row_count, duration, error_msg, phase, target_ref "
+            "FROM transform_step_runs WHERE run_id = ? ORDER BY id", (run_id,)).fetchall()]
     finally:
         db.close()
     return {

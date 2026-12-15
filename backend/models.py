@@ -408,6 +408,12 @@ def init_db():
         "ALTER TABLE file_datasets ADD COLUMN stored_name TEXT DEFAULT ''",
         "ALTER TABLE transform_tasks ADD COLUMN doc_text TEXT DEFAULT ''",   # 任务文档（markdown，随 Git 导出 overview.md）
         "ALTER TABLE transform_runs ADD COLUMN output_snapshots TEXT DEFAULT '{}'",  # 运行产出快照映射 {"model_key": snapshot_id}（ducklake 时间旅行定位）
+        "ALTER TABLE transform_sources ADD COLUMN upstream_kind TEXT DEFAULT ''",    # 上游关联（血缘声明）：''|'sync'|'transform'
+        "ALTER TABLE transform_sources ADD COLUMN upstream_ref TEXT DEFAULT '{}'",   # JSON: sync:{task_id,table_id} | transform:{task_id,model_key}
+        "ALTER TABLE transform_models ADD COLUMN extra_targets TEXT DEFAULT '[]'",   # JSON 数组：附加发布目标（主目标之后发布，如最终库）
+        "ALTER TABLE transform_tasks ADD COLUMN prerequisites TEXT DEFAULT '[]'",    # JSON 数组：前置任务 [{kind:'sync'|'transform',task_id,table_id?}]
+        "ALTER TABLE transform_step_runs ADD COLUMN phase TEXT DEFAULT ''",          # 执行阶段：PREREQ|MODEL|PUBLISH
+        "ALTER TABLE transform_step_runs ADD COLUMN target_ref TEXT DEFAULT ''",     # 发布目标标识（多目标发布明细区分）
     ):
         try:
             cur.execute(ddl)
