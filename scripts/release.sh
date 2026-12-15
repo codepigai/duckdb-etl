@@ -41,9 +41,10 @@ TARBALL="${IMAGE}-${VERSION}-linux-amd64.tar.gz"
 
 # ---- 解析 Gitea 远程地址 → API base / owner / repo ----
 REMOTE_URL="$(git remote get-url "$REMOTE_NAME")"
-# 形如 http://192.168.152.171:3000/BigData/Duckdb-ETL.git
+REMOTE_URL="${REMOTE_URL%.git}"   # 剥 .git 后缀（sed 非贪婪在 POSIX ERE 不生效，显式剥）
+# 形如 http://192.168.152.171:3000/BigData/Duckdb-ETL
 BASE_URL="$(sed -E 's#(https?://[^/]+).*#\1#' <<<"$REMOTE_URL")"
-OWNER_REPO="$(sed -E 's#.*/([^/]+)/([^/]+?)(\.git)?$#\1/\2#' <<<"$REMOTE_URL")"
+OWNER_REPO="$(sed -E 's#.*/([^/]+)/([^/]+)$#\1/\2#' <<<"$REMOTE_URL")"
 OWNER="${OWNER_REPO%%/*}"
 REPO="${OWNER_REPO##*/}"
 
