@@ -169,6 +169,42 @@ docker pull python:3.11-slim && docker save python:3.11-slim -o python311-slim.t
 docker compose up -d
 ```
 
+### 离线安装（Release 镜像）
+
+内网 / 离线机器**无需构建**，直接安装随版本发布的镜像包：
+
+```bash
+# 1. 从仓库 Release 页下载对应版本镜像包，如 duckdb-engine-v1.1-linux-amd64.tar.gz
+# 2. 导入镜像（包含 latest 标签，compose 直接可用，无需手工 tag）
+docker load -i duckdb-engine-v1.1-linux-amd64.tar.gz
+
+# 3. 获取代码并启动（不带 --build，直接用导入的镜像）
+git clone <仓库地址>
+cd Duckdb-ETL
+cp .env.example .env
+docker compose up -d
+```
+
+> - 代码是挂载进容器的，日常更新只需 `git pull`，**不需要**重新下载镜像；
+>   只有 `Dockerfile` / `requirements.txt` 变更才需要安装新版本镜像
+> - 镜像包内含 `duckdb-engine:<版本>` 与 `duckdb-engine:latest` 两个标签
+
+### 发布新版本镜像（维护者）
+
+```bash
+# 在有 Docker 与网络的构建机上执行
+export GITEA_TOKEN=<Gitea 访问令牌>
+scripts/release.sh v1.1                    # 构建 → 打包 → 创建 Release 并上传镜像附件
+
+# 可选：
+scripts/release.sh v1.1 --no-upload        # 仅本地构建打包验证，不发 Release
+scripts/release.sh v1.1 --no-build         # 跳过构建，用本地已有镜像打包
+BUILD_ARGS="--build-arg APT_MIRROR=mirrors.aliyun.com" scripts/release.sh v1.1   # 受限网络构建
+```
+
+脚本自动解析 Gitea 远程地址创建 Release（tag = 版本号），镜像包挂为 Release 附件，
+用户侧按上面「离线安装」步骤安装。
+
 ### 不用 Docker 手动运行
 
 ```bash

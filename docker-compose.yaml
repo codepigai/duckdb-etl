@@ -1,6 +1,7 @@
 services:
   duckdb-engine:
     build: .
+    image: duckdb-engine            # 固定镜像名（不随项目目录名变化，便于 docker save/load 分发与 Release 安装）
     container_name: duckdb-engine
     restart: unless-stopped
     ports:

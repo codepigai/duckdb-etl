@@ -149,6 +149,7 @@
           :class="activeMenu === 'lakemgr' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🌊</span> 湖仓管理 (Lake)
+          <span v-if="!lakeReady" class="ml-auto text-[10px] px-1.5 py-0.5 rounded bg-amber-500/20 text-amber-300 whitespace-nowrap">未接入</span>
         </button>
         <button @click="activeMenu = 'sources'; loadConnections()"
           :class="activeMenu === 'sources' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
@@ -1948,14 +1949,60 @@
               快照 / 历史查询（时间旅行）/ 提交变更 / 容量 / 维护 / 备份恢复 · 能力按运行时探测适配
             </p>
           </div>
-          <select v-model.number="lakeMgrConnId" @change="loadLakeMgr"
-            class="px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-700 dark:text-slate-200">
-            <option v-for="c in lakeMgrConns" :key="c.id" :value="c.id">{{ c.name }}</option>
-          </select>
+          <div class="flex items-center gap-2">
+            <button @click="lakeGuideVisible = true; checkLakeReady()"
+              class="px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap"
+              title="DuckLake 安装与接入配置说明">❓ 接入说明</button>
+            <select v-if="lakeReady" v-model.number="lakeMgrConnId" @change="loadLakeMgr"
+              class="px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm text-slate-700 dark:text-slate-200">
+              <option v-for="c in lakeMgrConns" :key="c.id" :value="c.id">{{ c.name }}</option>
+            </select>
+          </div>
+        </div>
+
+        <!-- 未接入引导（无 ducklake 连接时整页替换，接入后自动消失） -->
+        <div v-if="!lakeReady" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-8 max-w-3xl">
+          <div class="text-4xl mb-3">🌊</div>
+          <h2 class="text-lg font-semibold text-slate-900 dark:text-white">尚未接入 DuckLake，湖仓管理暂不可用</h2>
+          <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">
+            需先确认 ducklake 扩展可用，并创建 ducklake 连接（目录库 + 数据目录）后才能使用本页功能。
+          </p>
+
+          <!-- 实时检测状态 -->
+          <div class="grid grid-cols-2 gap-3 my-5">
+            <div class="rounded-lg border border-slate-200 dark:border-slate-800 px-4 py-3 text-sm">
+              <div class="text-xs text-slate-400 mb-1">ducklake 扩展</div>
+              <span v-if="lakeExtLoaded === true" class="text-emerald-600 font-medium">✅ 已安装并可加载</span>
+              <span v-else-if="lakeExtLoaded === false" class="text-rose-600 font-medium">❌ 未安装（见下方说明）</span>
+              <span v-else class="text-slate-400">⏳ 检测中…</span>
+            </div>
+            <div class="rounded-lg border border-slate-200 dark:border-slate-800 px-4 py-3 text-sm">
+              <div class="text-xs text-slate-400 mb-1">ducklake 连接</div>
+              <span class="text-rose-600 font-medium">0 个（未接入）</span>
+            </div>
+          </div>
+
+          <ol class="space-y-2.5 text-sm text-slate-600 dark:text-slate-300">
+            <li class="flex gap-2.5"><span class="shrink-0 w-5 h-5 rounded-full bg-indigo-600 text-white text-xs flex items-center justify-center">1</span>
+              <span><b>确认 ducklake 扩展</b>——Docker 部署已随仓库 <code class="text-[12px] bg-slate-100 dark:bg-slate-800 px-1 rounded">extensions/</code> 预置挂载、免安装；手动运行首次自动联网下载，离线环境拷贝 <code class="text-[12px] bg-slate-100 dark:bg-slate-800 px-1 rounded">extensions/</code> 到 <code class="text-[12px] bg-slate-100 dark:bg-slate-800 px-1 rounded">~/.duckdb/extensions</code>（详见「接入说明」）</span></li>
+            <li class="flex gap-2.5"><span class="shrink-0 w-5 h-5 rounded-full bg-indigo-600 text-white text-xs flex items-center justify-center">2</span>
+              <span><b>创建 ducklake 连接</b>——到「目标库管理」新建连接，类型选 ducklake，填写目录库（PostgreSQL）连接信息与 DATA_PATH（Parquet 数据目录）</span></li>
+            <li class="flex gap-2.5"><span class="shrink-0 w-5 h-5 rounded-full bg-indigo-600 text-white text-xs flex items-center justify-center">3</span>
+              <span><b>回到本页点「刷新检测」</b>，接入成功后自动解锁快照 / 历史查询 / 变更 / 维护等全部功能</span></li>
+          </ol>
+
+          <div class="flex gap-2 mt-6 flex-wrap">
+            <button @click="lakeGuideVisible = true; checkLakeReady()"
+              class="px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700">📖 安装配置说明</button>
+            <button @click="activeMenu = 'targets'; loadConnections()"
+              class="px-4 py-2 rounded-lg text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800">去目标库管理创建连接</button>
+            <button @click="checkLakeReady(); loadLakeMgr()"
+              class="px-4 py-2 rounded-lg text-sm font-medium border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800">🔄 刷新检测</button>
+          </div>
         </div>
 
         <!-- 子菜单 -->
-        <div class="flex gap-1.5 flex-wrap mb-4">
+        <div v-if="lakeReady" class="flex gap-1.5 flex-wrap mb-4">
           <button v-for="t in [['snaps','📜 快照'],['hist','⏪ 历史查询'],['changes','📋 变更 Feed'],['cap','📦 容量'],['maint','🛠 维护'],['cleanup','🧹 清理与受控删除'],['backup','💾 备份恢复'],['ops','🧾 操作审计']]" :key="t[0]"
             @click="switchLakeTab(t[0])"
             class="px-3.5 py-1.5 rounded-lg text-xs font-medium transition"
@@ -1964,7 +2011,7 @@
         </div>
 
         <!-- 快照 -->
-        <div v-if="lakeMgrTab === 'snaps'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'snaps'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <div class="flex items-center justify-between mb-3">
             <h2 class="font-semibold text-slate-900 dark:text-white">快照列表（目录级提交，可能涉及多表）</h2>
             <div class="flex items-center gap-2">
@@ -1995,7 +2042,7 @@
         </div>
 
         <!-- 历史查询 -->
-        <div v-if="lakeMgrTab === 'hist'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'hist'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <h2 class="font-semibold text-slate-900 dark:text-white mb-3">历史查询（固定版本，可复现）</h2>
           <div class="flex items-end gap-3 flex-wrap">
             <div><label class="block text-[10px] text-slate-400 mb-1">表</label>
@@ -2068,7 +2115,7 @@
         </div>
 
         <!-- 变更 Feed -->
-        <div v-if="lakeMgrTab === 'changes'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'changes'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <h2 class="font-semibold text-slate-900 dark:text-white mb-3">提交变更（原生 Feed，原始事件）</h2>
           <div class="flex items-end gap-3 flex-wrap">
             <div><label class="block text-[10px] text-slate-400 mb-1">表</label>
@@ -2117,7 +2164,7 @@
         </div>
 
         <!-- 容量 -->
-        <div v-if="lakeMgrTab === 'cap' && lakeStorage" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
+        <div v-if="lakeReady && lakeMgrTab === 'cap' && lakeStorage" class="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div v-for="c in [['快照数', lakeStorage.snapshot_count], ['活跃文件', lakeStorage.active_files + ' 个'],
                             ['活跃字节', fmtBytes(lakeStorage.active_bytes)], ['磁盘占用', fmtBytes(lakeStorage.disk_bytes) + '（' + lakeStorage.disk_files + ' 文件）'],
                             ['删除向量', lakeStorage.delete_files + ' 个 / ' + fmtBytes(lakeStorage.delete_bytes)],
@@ -2131,7 +2178,7 @@
         </div>
 
         <!-- 维护 -->
-        <div v-if="lakeMgrTab === 'maint'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'maint'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <h2 class="font-semibold text-slate-900 dark:text-white mb-1">维护（手动触发，默认不自动破坏性清理）</h2>
           <div class="text-[11px] text-slate-400 mb-3">过期快照（元数据）与物理删除是两个阶段；CHECKPOINT 不是无害操作，均按实际版本审查后执行</div>
           <div class="flex items-end gap-3 flex-wrap">
@@ -2189,7 +2236,7 @@
         </div>
 
         <!-- 清理与受控删除（原系统管理-湖仓维护并入，以本页为准） -->
-        <div v-if="lakeMgrTab === 'cleanup'" class="space-y-4">
+        <div v-if="lakeReady && lakeMgrTab === 'cleanup'" class="space-y-4">
           <!-- 执行记录 -->
           <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
             <div class="flex items-center mb-2">
@@ -2284,7 +2331,7 @@
         </div>
 
         <!-- 备份恢复 -->
-        <div v-if="lakeMgrTab === 'backup'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'backup'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <div class="flex items-center justify-between mb-3">
             <h2 class="font-semibold text-slate-900 dark:text-white">备份与恢复演练（隔离校验，不覆盖生产）</h2>
             <button @click="createLakeBackup" class="px-4 py-1.5 bg-indigo-600 text-white text-xs font-medium rounded-lg">创建备份</button>
@@ -2316,7 +2363,7 @@
         </div>
 
         <!-- 操作审计 -->
-        <div v-if="lakeMgrTab === 'ops'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+        <div v-if="lakeReady && lakeMgrTab === 'ops'" class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
           <h2 class="font-semibold text-slate-900 dark:text-white mb-3">操作审计（维护 / 备份 / 恢复演练）</h2>
           <table class="w-full text-xs">
             <thead><tr class="text-slate-400 text-left">
@@ -2334,6 +2381,76 @@
               <tr v-if="!lakeOps.length"><td colspan="5" class="py-6 text-center text-slate-400">暂无操作记录</td></tr>
             </tbody>
           </table>
+        </div>
+      </div>
+
+      <!-- ===== DuckLake 接入说明弹窗（安装与配置指引，未接入/已接入均可查看） ===== -->
+      <div v-if="lakeGuideVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+        <div class="absolute inset-0 bg-black/50" @click="lakeGuideVisible = false"></div>
+        <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+          <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+            <h3 class="font-semibold text-slate-900 dark:text-white">DuckLake 安装与接入配置说明</h3>
+            <button @click="lakeGuideVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+          </div>
+          <div class="p-6 space-y-5 max-h-[70vh] overflow-y-auto text-sm text-slate-600 dark:text-slate-300">
+
+            <!-- 检测状态 -->
+            <div class="flex items-center gap-4 rounded-lg bg-slate-50 dark:bg-slate-800/60 px-4 py-3">
+              <div>ducklake 扩展：
+                <b v-if="lakeExtLoaded === true" class="text-emerald-600">✅ 已安装并可加载</b>
+                <b v-else-if="lakeExtLoaded === false" class="text-rose-600">❌ 未安装</b>
+                <b v-else class="text-slate-400">⏳ 检测中…</b>
+              </div>
+              <div>ducklake 连接：<b :class="lakeReady ? 'text-emerald-600' : 'text-rose-600'">{{ lakeMgrConns.length || connections.filter(c => c.type === 'ducklake').length }} 个</b></div>
+              <button @click="checkLakeReady()" class="ml-auto text-xs text-indigo-600 hover:underline">重新检测</button>
+            </div>
+
+            <!-- ① 扩展安装 -->
+            <div>
+              <h4 class="font-semibold text-slate-900 dark:text-white mb-2">① ducklake 扩展安装（按部署方式二选一）</h4>
+              <ul class="space-y-2 list-disc list-inside">
+                <li><b>Docker 部署（推荐）</b>：仓库 <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">extensions/</code> 已预置
+                  ducklake / mysql_scanner / mssql / postgres_scanner 等扩展，随 compose 挂载到
+                  <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">~/.duckdb/extensions</code>，<b>无需安装、不联网</b>。
+                  把上面检测状态确认到 ✅ 即可。</li>
+                <li><b>手动（非 Docker）运行</b>：首次用到时自动联网下载一次；<b>离线环境</b>把仓库
+                  <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">extensions/</code> 整目录拷贝到
+                  <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">~/.duckdb/extensions</code>
+                  （目录名含 DuckDB 版本号，须与 <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">duckdb==2.0.1</code> 对齐）。</li>
+              </ul>
+              <div class="mt-2 rounded-lg bg-slate-900 text-slate-100 px-4 py-2.5 text-xs font-mono">
+                -- 手动检查（任意 DuckDB 客户端执行）<br>
+                INSTALL ducklake; LOAD ducklake;
+              </div>
+            </div>
+
+            <!-- ② 连接配置 -->
+            <div>
+              <h4 class="font-semibold text-slate-900 dark:text-white mb-2">② 创建 ducklake 连接（目标库管理 → 新建连接 → 类型 ducklake）</h4>
+              <div class="rounded-lg border border-slate-200 dark:border-slate-800 divide-y divide-slate-100 dark:divide-slate-800">
+                <div class="px-4 py-2.5"><b>Host / Port / User / Password / Database</b> ——
+                  <b>目录库（PostgreSQL）</b>连接信息：DuckLake 的元数据（表清单 / 快照 / 提交记录）存在这里，<b>不存业务数据</b></div>
+                <div class="px-4 py-2.5"><b>Schema</b> —— DuckLake 的 schema，固定填
+                  <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">main</code>（默认值）即可</div>
+                <div class="px-4 py-2.5"><b>DATA_PATH</b> —— <b>Parquet 数据文件目录</b>（如
+                  <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">data/ducklake</code>），
+                  相对路径按容器 <code class="bg-slate-100 dark:bg-slate-800 px-1 rounded">/app</code> 解析。
+                  数据实际写在这里的 Parquet 文件中；<b>一个目录库绑定唯一 DATA_PATH</b>，绑定后不可随意更改</div>
+              </div>
+              <div class="mt-2 text-xs text-slate-400">连接保存后建议先点「测试连接」，通过后回到湖仓管理页即可自动解锁。</div>
+            </div>
+
+            <!-- ③ 回来 -->
+            <div>
+              <h4 class="font-semibold text-slate-900 dark:text-white mb-2">③ 完成接入</h4>
+              <div>回到本页点「刷新检测」，或重新进入「湖仓管理」，接入成功后快照 / 历史查询（时间旅行）/ 变更 Feed / 容量 / 维护 / 备份恢复全部功能自动可用。</div>
+            </div>
+          </div>
+          <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+            <button @click="lakeGuideVisible = false" class="px-4 py-2 rounded-lg text-sm border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800">关闭</button>
+            <button @click="lakeGuideVisible = false; activeMenu = 'targets'; loadConnections()"
+              class="px-4 py-2 rounded-lg text-sm font-medium bg-indigo-600 text-white hover:bg-indigo-700">去目标库管理</button>
+          </div>
         </div>
       </div>
 
@@ -6903,6 +7020,17 @@
         // --- 湖仓管理（DuckLake Manager） ---
         const lakeMgrTab = ref('snaps');
         const lakeMgrConns = ref([]);
+        // --- DuckLake 接入状态（未接入时湖仓管理整页替换为引导） ---
+        const lakeGuideVisible = ref(false);   // 接入说明弹窗
+        const lakeExtLoaded = ref(null);       // ducklake 扩展检测：null=检测中/未知，true/false
+        const lakeReady = computed(() => connections.value.some(c => c.type === 'ducklake'));
+        const checkLakeReady = async () => {
+          lakeExtLoaded.value = null;
+          try {
+            const caps = await fetch('/api/engine/capabilities').then(r => r.json());
+            lakeExtLoaded.value = !!(caps.ducklake && caps.ducklake.ducklake_loaded);
+          } catch (e) { lakeExtLoaded.value = null; }
+        };
         const lakeMgrConnId = ref(null);
         const lakeMgrSnaps = ref([]);
         const lakeMgrSnapNote = ref('');
@@ -6922,6 +7050,7 @@
 
         const loadLakeMgr = async () => {
           lakeMgrMsg.value = '';
+          checkLakeReady();   // 进入页面即做 ducklake 扩展检测（引导卡/接入说明用）
           const c = await fetch('/api/connections').then(r => r.json());
           const all = Array.isArray(c) ? c : (c.connections || []);
           lakeMgrConns.value = all.filter(x => x.type === 'ducklake');
@@ -8798,6 +8927,7 @@
           lakeStorage, lakeHistForm, lakeHistResult, lakeChgForm, lakeChgResult, lakeMaintForm,
           lakeMaintResult, lakeBackups, lakeOps, lakeMgrMsg, lakeSnapDiffFrom, lakeSnapDiffTo,
           loadLakeMgr, pickLakeSnap, runLakeSnapDiff, runLakeHist, runLakeChanges,
+          lakeGuideVisible, lakeExtLoaded, lakeReady, checkLakeReady,
           previewLakeMaint, runLakeMaint, createLakeBackup, restoreTestLake, switchLakeTab,
           lakeCal, lakeCalCells, openLakeCal, lakeCalStep, lakeCalMove, lakeCalToday, lakeCalConfirm,
           tfGitVisible, tfGitTask, tfGitMsg, tfGitBusy, tfGitSubmit, copyGitSshKey,

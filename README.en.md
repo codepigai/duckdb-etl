@@ -191,6 +191,44 @@ docker pull python:3.11-slim && docker save python:3.11-slim -o python311-slim.t
 docker compose up -d
 ```
 
+### Offline install (Release image)
+
+On intranet / offline machines there is **no need to build**: install the image package
+published with each release:
+
+```bash
+# 1. Download the versioned image package from the repository Releases page,
+#    e.g. duckdb-engine-v1.1-linux-amd64.tar.gz
+# 2. Import it (contains the latest tag; compose works immediately, no manual tagging)
+docker load -i duckdb-engine-v1.1-linux-amd64.tar.gz
+
+# 3. Get the code and start (no --build; uses the imported image)
+git clone <repository-url>
+cd Duckdb-ETL
+cp .env.example .env
+docker compose up -d
+```
+
+> - Application code is mounted into the container: routine updates only need `git pull`,
+>   **not** a new image. Only `Dockerfile` / `requirements.txt` changes require a new image
+> - The package contains both `duckdb-engine:<version>` and `duckdb-engine:latest` tags
+
+### Publishing a release image (maintainers)
+
+```bash
+# Run on a build machine with Docker and internet access
+export GITEA_TOKEN=<Gitea access token>
+scripts/release.sh v1.1                    # build → package → create Release and upload the image
+
+# Options:
+scripts/release.sh v1.1 --no-upload        # build and package locally only
+scripts/release.sh v1.1 --no-build         # skip build, package the existing local image
+BUILD_ARGS="--build-arg APT_MIRROR=mirrors.aliyun.com" scripts/release.sh v1.1   # restricted-network build
+```
+
+The script derives the Gitea repository from the git remote, creates a Release (tag = version)
+and attaches the image package. Users install it following the "Offline install" steps above.
+
 ### Running manually without Docker
 
 ```bash

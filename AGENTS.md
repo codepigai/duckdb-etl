@@ -101,7 +101,9 @@
   （compose 不再使用 env_file（兼容旧版 Compose）：连接凭据由应用直接读 /app/.env（engine.render_env
   显式定位仓库根 .env），缺 .env 不阻断启动，TRIGGER_RATE_LIMIT_SECONDS 经 compose 插值透传；
   构建网络排障见 README「构建网络排障」：Dockerfile 支持
-  `--build-arg BASE_IMAGE / APT_MIRROR / PIP_INDEX_URL` 换可达镜像源）
+  `--build-arg BASE_IMAGE / APT_MIRROR / PIP_INDEX_URL` 换可达镜像源；
+  离线/内网机器可免构建：装 Release 镜像包 `docker load` 后 `docker compose up -d`，
+  镜像由 scripts/release.sh 随版本号发到 Gitea Release 附件，见 README「离线安装」）
 - **duckdb 版本锁定（重要）**：requirements.txt 中 `duckdb==2.0.1` 与预置扩展 `extensions/v2.0.1`
   目录严格对齐——升级 DuckDB 必须同步替换预置扩展（路径含版本号），否则扩展加载失败/运行时联网下载
 - **DuckDB 同进程库文件「句柄独占」（重要）**：同一 duckdb 库文件在同一进程内只能有一个
@@ -388,7 +390,17 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
 - **发布基线与合规文档（2026-12 新增，P3 文档部分）**：docs/baseline（scripts/gen_baseline.py 生成：
   pip freeze 依赖锁 + extensions 逐文件 SHA256 + 版本组合）；docs/THIRD_PARTY_LICENSES.md（证据制审计表，
   13 项「未核实」发布前须确认，不推定扩展沿用 DuckDB 许可）；CHANGELOG.md（Keep a Changelog）；
-  README.en.md；SECURITY.md / CONTRIBUTING.md。LICENSE 待作者决策，CI/Release/镜像发布本期未做
+  README.en.md；SECURITY.md / CONTRIBUTING.md。LICENSE 待作者决策，CI/镜像发布见「镜像发布与离线安装」
+- **镜像发布与离线安装（2026-12 新增）**：docker-compose.yaml 固定 `image: duckdb-engine`
+  （不随目录名变化）；`scripts/release.sh v1.1`（构建→tag v1.1+latest→docker save tar.gz→
+  Gitea API 创建 Release 上传附件，`--no-upload`/`--no-build` 调试，BUILD_ARGS 透传换源构建）；
+  离线机器 `docker load` 后 `docker compose up -d` 免构建（tar 含双 tag 免手工 tag）；
+  代码挂载进容器，日常更新 git pull 即可、Dockerfile/requirements 变更才需发新镜像
+- **湖仓管理接入引导（2026-12 新增）**：无 ducklake 连接时「湖仓管理」整页替换为接入引导卡
+  （扩展/连接实时检测 + 三步指引 + 去目标库管理/刷新按钮），侧栏挂「未接入」徽标、接入后自动消失；
+  页头「❓ 接入说明」弹窗含安装（Docker 预置/手动下载/离线拷贝 extensions/）与连接配置
+  （目录库 PG + schema=main + DATA_PATH 绑定唯一）详细说明；前端 lakeReady computed +
+  checkLakeReady() 调 /api/engine/capabilities 探测 ducklake_loaded
 
 ## 9. 已知技术债 / 待办
 
@@ -399,7 +411,8 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
    ③ 恢复演练目前为文件摘要+Parquet 可读性校验，目录库 pg_restore 到隔离库的完整切换演练
    待发布镜像带 postgresql-client 后补（Dockerfile 已加，重建生效）；④ 无键多重集比较仅计数/汇总，
    未实现多重集逐值配对；⑤ Change-driven Transform 未启动（按需求文档仅预留契约）；
-   ⑥ CI/Release/GHCR、LICENSE 决策未做（LICENSE 待作者确认）
+   ⑥ CI、GHCR、LICENSE 决策未做（LICENSE 待作者确认）；镜像发布**已做**（scripts/release.sh
+   → Gitea Release 附件，见功能现状「镜像发布与离线安装」）
 
 1. ~~`sync.py` 与 `engine.py` 双实现并存~~ 已清理（2026-12 删除 sync.py / init_from_yaml.py / config.yaml，
    配置统一走 Web 控制台；三者在 git 历史中可找回）
