@@ -395,7 +395,9 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
   （不随目录名变化）；`scripts/release.sh v1.1`（构建→tag v1.1+latest→docker save tar.gz→
   Gitea API 创建 Release 上传附件，`--no-upload`/`--no-build` 调试，BUILD_ARGS 透传换源构建）；
   离线机器 `docker load` 后 `docker compose up -d` 免构建（tar 含双 tag 免手工 tag）；
-  代码挂载进容器，日常更新 git pull 即可、Dockerfile/requirements 变更才需发新镜像
+  代码挂载进容器，日常更新 git pull 即可、Dockerfile/requirements 变更才需发新镜像。
+  **Gitea API 兼容**：令牌按 Basic 认证（令牌作用户名、密码空，部分作用域令牌不认
+  Authorization: token 头）；Release 附件字段旧版 Gitea 用 attachment（新版 file，脚本自动回退）
 - **湖仓管理接入引导（2026-12 新增）**：无 ducklake 连接时「湖仓管理」整页替换为接入引导卡
   （扩展/连接实时检测 + 三步指引 + 去目标库管理/刷新按钮），侧栏挂「未接入」徽标、接入后自动消失；
   页头「❓ 接入说明」弹窗含安装（Docker 预置/手动下载/离线拷贝 extensions/）与连接配置

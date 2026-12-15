@@ -79,7 +79,8 @@ fi
 : "${GITEA_TOKEN:?需要环境变量 GITEA_TOKEN（Gitea 访问令牌）}"
 
 echo "==> 创建 Release $VERSION ..."
-RELEASE_JSON=$(curl -sf -H "Authorization: token $GITEA_TOKEN" \
+# Gitea 认证：令牌按 Basic 认证（令牌作用户名、密码留空）——部分作用域令牌不认 Authorization: token 头
+RELEASE_JSON=$(curl -sSf -u "$GITEA_TOKEN:" \
   -H "Content-Type: application/json" \
   -d "{\"tag_name\":\"$VERSION\",\"name\":\"$VERSION\",\"body\":\"DuckDB ETL $VERSION 镜像发布\\n\\n安装：docker load -i $TARBALL 后 git pull 代码、docker compose up -d\"}" \
   "$BASE_URL/api/v1/repos/$OWNER/$REPO/releases")
@@ -87,9 +88,15 @@ RELEASE_JSON=$(curl -sf -H "Authorization: token $GITEA_TOKEN" \
 RELEASE_ID=$(python3 -c "import json,sys; print(json.load(sys.stdin)['id'])" <<<"$RELEASE_JSON")
 
 echo "==> 上传附件 $TARBALL (release id=$RELEASE_ID) ..."
-curl -sf -H "Authorization: token $GITEA_TOKEN" \
+# 附件字段名兼容：新版 Gitea 用 file，旧版用 attachment，前者失败回退后者
+if ! curl -sSf -u "$GITEA_TOKEN:" \
   -F "file=@$TARBALL" \
-  "$BASE_URL/api/v1/repos/$OWNER/$REPO/releases/$RELEASE_ID/assets?name=$TARBALL" >/dev/null
+  "$BASE_URL/api/v1/repos/$OWNER/$REPO/releases/$RELEASE_ID/assets?name=$TARBALL" >/dev/null; then
+  echo "==> file 字段上传失败，回退 attachment 字段（旧版 Gitea）..."
+  curl -sSf -u "$GITEA_TOKEN:" \
+    -F "attachment=@$TARBALL" \
+    "$BASE_URL/api/v1/repos/$OWNER/$REPO/releases/$RELEASE_ID/assets?name=$TARBALL" >/dev/null
+fi
 
 echo "==> 完成：$BASE_URL/$OWNER/$REPO/releases/tag/$VERSION"
 echo "    用户侧安装：docker load -i $TARBALL && git pull && docker compose up -d"
