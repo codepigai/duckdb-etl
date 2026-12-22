@@ -43,7 +43,13 @@
 ## 4. 核心同步机制（engine.py）
 
 1. DuckDB `ATTACH` 源库（只读）与目标库，全部在内存联邦查询
-2. 目标表自动建表，附审计字段 `duckengine_createtime` / `duckengine_updatetime`
+2. 目标表自动建表，附审计字段 `duckengine_createtime` / `duckengine_updatetime`；
+   **建表即列宽收窄（2026-12）**：mssql 目标按源列定义长度把 varchar/nvarchar(max) 收窄为
+   NVARCHAR(源长度)（`source_varchar_lengths` 探测 mysql/pg 的 information_schema、mssql 的
+   INFORMATION_SCHEMA，`mssql_ddl.narrow_varchar_columns` 空表时 ALTER，建 CCI 之前）——
+   LOB 行外存储转行内，SELECT * 提速数倍、列可作索引键；查不到源长度保持 max；
+   存量表用 `scripts/narrow_mssql_columns.py` 整表重建收窄（dry-run 出清单，CAST 超长即失败停，
+   旧表改名核对行数后删、索引按原名重建）
 3. **full** 模式：mssql 目标库为 DROP 干净删表 → 重建 → 写全量 → 建索引；PG 仍是事务内 TRUNCATE + INSERT
 4. **incremental** 模式：目标表 `MAX(cursor_col)` 水位线 − 回溯分钟 → 抽增量到临时表 →
    写目标库 `stg_` 中转表 → 事务内 DELETE + INSERT（Upsert，保留原 createtime）
@@ -170,6 +176,7 @@ host/port/user/password/database 存**目录库（PostgreSQL）**连接信息
 GET `/api/connections/{id}/databases`（源库数据库清单，mssql 查 sys.databases）；
 `/tables`、`/columns` 均支持 `database=` 参数跨库选表（仅 mssql 源），`columns` 的 `table` 参数收三段名 `库.schema.表`
 **任务**：GET `/api/tasks`、POST（新建）、PATCH `/api/tasks/{id}`（局部更新 name/description）、
+DELETE `/api/tasks/{id}`（删除任务，连带表配置与全部运行历史；运行中 409、被转换任务前置/上游引用 409 保护）、
 POST `/api/tasks/{id}/run?wait=true`（同步执行，返回逐表行数/耗时/水位线/错误）；
 可选 `table_id=` 表级触发（只跑指定表，供分时调度；不带则跑全部启用表，向后兼容，
 表配置不属于该任务 404、已禁用 400）
@@ -204,7 +211,7 @@ GIT_USERNAME/GIT_BRANCH 写 .env，令牌留空保持）、POST `/tasks/{id}/git
 **SQL 工作台（`/api/workbench/*`，严格只读跨库查询）**：POST `/sessions`（创建查询会话：
 conn_ids 挂载数据源 + 可自定义别名（缺省 `db{id}`），每会话独立 DuckDB 连接）、
 GET `/sessions`、DELETE `/sessions/{sid}`、POST `/sessions/{sid}/query`（多语句逐条执行
-末句出结果集，max_rows≤10 万、超时可调默认 300s）、POST `/sessions/{sid}/cancel`（中断）、
+末句出结果集，max_rows≤50 万、超时可调默认 300s）、POST `/sessions/{sid}/cancel`（中断）、
 GET/DELETE `/history`（查询历史，支持 q 搜索）；只读白名单 SELECT/WITH/SHOW/DESCRIBE/
 SUMMARIZE/EXPLAIN + 危险函数黑名单（禁 mssql_scan/read_parquet 等绕过挂载的通道），
 工作台页：左数据源树（懒加载，双击插入 `别名.schema.表`）+ 多标签独立会话 + CodeMirror
@@ -255,7 +262,7 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
 抽取与写入按库类型+连接明细、SQL 逐语句计算 TOP10、近 30 天阶段耗时趋势；数据自上线起采集）
 **通用**：任意接口带 `?pretty=true` → JSON 缩进格式化输出（调度平台日志可读），默认紧凑
 
-> 注意：暂无 DELETE tasks / task-tables 接口（表配置可用 enabled 开关停用）；如需要可补。
+> 注意：DELETE tasks / task-tables 接口均已提供（2026-12）；任务删除带引用保护与连带清理。
 
 ## 8. 功能现状（已完成）
 
@@ -440,7 +447,8 @@ confirm 执行）——两者均返回 **recovery_sql**（删除前快照版本�
 4. 并发无锁：~~同任务并发~~ 已由 API 触发限流/并发保护挡住（2026-12，见 API 一览"触发限流"）；
    剩余风险：**两任务**同时跑写同一目标表仍可能冲突（stg 表按目标表名固定）
 5. DuckDB 扩展 INSTALL 未锁版本；`mssql` 扩展来自 community 仓库
-6. 任务/表配置无删除接口（见 API 备注）
+6. ~~任务/表配置无删除接口~~ 已补（2026-12）：DELETE `/api/tasks/{id}`（引用保护 + 连带清理）与
+   DELETE `/api/task-tables/{id}` 均已提供，界面列表行/详情页均有删除按钮
 7. 前端无单元测试；改动后靠浏览器实测（见下）
 8. **跨库类型映射体系（待做）**：mysql/mssql/pgsql 互转时的字段类型、字符集、长度语义
    对应关系需系统梳理（varchar(n) 字节语义 vs nvarchar(n) 字符语义、GBK/UTF-8、

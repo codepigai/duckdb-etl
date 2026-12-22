@@ -728,6 +728,12 @@
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">管理源库到目标数仓的同步任务与表映射规则</p>
           </div>
           <div class="flex items-center gap-3">
+            <button @click="maintMode = !maintMode"
+              :class="maintMode ? 'bg-amber-500 border-amber-500 text-white' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800'"
+              class="px-3.5 py-2 border rounded-lg text-sm font-medium shadow-sm transition whitespace-nowrap"
+              title="低频危险操作开关：打开后显示删除类按钮（删除任务/表配置/运行历史）">
+              🔧 维护模式{{ maintMode ? '：开' : '' }}
+            </button>
             <button @click="openCreateTask"
               class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg shadow-sm transition">
               ＋ 新建任务
@@ -792,6 +798,10 @@
                   <button @click="openTask(task.id)"
                     class="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                     配置
+                  </button>
+                  <button v-if="maintMode" @click="deleteTask(task)"
+                    class="px-3 py-1.5 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 rounded-md text-xs font-medium transition ml-2">
+                    删除
                   </button>
                 </td>
               </tr>
@@ -867,6 +877,16 @@
               class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg shadow-sm transition">
               {{ currentTask.last_status === 'RUNNING' ? '⏳ 正在同步...' : '▶ 立即同步' }}
             </button>
+            <button @click="maintMode = !maintMode"
+              :class="maintMode ? 'bg-amber-500 border-amber-500 text-white' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800'"
+              class="px-3 py-2 border rounded-lg text-xs font-medium shadow-sm transition whitespace-nowrap"
+              title="低频危险操作开关：打开后显示删除类按钮">
+              🔧 维护模式{{ maintMode ? '：开' : '' }}
+            </button>
+            <button v-if="maintMode" @click="deleteTask(currentTask)" title="删除任务（连带表配置与运行历史）"
+              class="px-3 py-2 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 text-xs font-medium rounded-lg transition">
+              🗑 删除
+            </button>
           </div>
         </div>
 
@@ -889,7 +909,7 @@
             </button>
           </div>
           <div class="flex items-center gap-2">
-            <button v-if="taskTab === 'history' && currentRuns.length" @click="clearRunHistory"
+            <button v-if="maintMode && taskTab === 'history' && currentRuns.length" @click="clearRunHistory"
               class="mb-2 px-3.5 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-xs font-medium rounded-lg shadow-sm transition">
               🗑 清空历史
             </button>
@@ -991,7 +1011,7 @@
                       class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                       ✎
                     </button>
-                    <button @click.stop="deleteTableConfig(tbl)"
+                    <button v-if="maintMode" @click.stop="deleteTableConfig(tbl)"
                       title="删除表配置（连带清理该表的运行日志明细）"
                       class="px-2 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 rounded-md text-xs font-medium transition">
                       🗑
@@ -1094,7 +1114,7 @@
                   <div class="font-medium text-slate-900 dark:text-white">{{ (run.total_rows || 0).toLocaleString() }} 行</div>
                   <div class="text-xs text-slate-400">耗时 {{ run.duration }}s</div>
                 </div>
-                <button @click.stop="deleteRun(run)" :disabled="run.status === 'RUNNING'"
+                <button v-if="maintMode" @click.stop="deleteRun(run)" :disabled="run.status === 'RUNNING'"
                   class="px-2.5 py-1 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 disabled:opacity-40 rounded-md text-xs font-medium transition">
                   删除
                 </button>
@@ -1149,6 +1169,12 @@
             <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">DuckDB SQL Transform：多源输入注册 → 多步骤 SQL 计算 → 目标库事务发布</p>
           </div>
           <div class="flex items-center gap-2">
+            <button @click="maintMode = !maintMode"
+              :class="maintMode ? 'bg-amber-500 border-amber-500 text-white' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="px-4 py-2 border rounded-lg text-sm font-medium shadow-sm transition whitespace-nowrap"
+              title="低频危险操作开关：打开后显示删除类按钮（删除任务/运行历史）">
+              🔧 维护模式{{ maintMode ? '：开' : '' }}
+            </button>
             <button @click="loadTransformTasks"
               class="px-4 py-2 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg shadow-sm transition">
               ↻ 刷新
@@ -1226,7 +1252,7 @@
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">编辑</button>
                       <button @click="toggleTfHistory(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">{{ tfHistoryId === t.id ? '收起历史' : '历史' }}</button>
-                      <button @click="deleteTfTask(t)"
+                      <button v-if="maintMode" @click="deleteTfTask(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
                     </div>
                   </td>
@@ -1253,7 +1279,7 @@
                           class="px-2 py-1 text-[11px] rounded border border-emerald-200 dark:border-emerald-900 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50">📤 同步到 Git</button>
                         <button @click="tfHistoryTab === 'runs' ? loadTfRuns(t.id) : loadTfVersions(t.id)"
                           class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">↻ 刷新</button>
-                        <button v-if="tfHistoryTab === 'runs'" @click="clearTfRuns(t)"
+                        <button v-if="maintMode && tfHistoryTab === 'runs'" @click="clearTfRuns(t)"
                           class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">清空历史</button>
                       </div>
                     </div>
@@ -1333,7 +1359,7 @@
                                 class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 mr-1">⏱ 当时数据</button>
                               <button v-if="r.status === 'RUNNING'" @click="cancelTfRun(r)"
                                 class="px-2 py-0.5 rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50 mr-1">取消</button>
-                              <button @click="deleteTfRun(r)"
+                              <button v-if="maintMode" @click="deleteTfRun(r)"
                                 class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">删除</button>
                             </td>
                           </tr>
@@ -2488,6 +2514,7 @@
                     class="flex items-center gap-1.5 pl-4 pr-1.5 py-1 rounded hover:bg-slate-200 dark:hover:bg-slate-800 cursor-pointer">
                     <span class="text-slate-400 w-3">{{ n.loading ? '…' : (n.open ? '▾' : '▸') }}</span>
                     <span class="px-1 rounded bg-slate-200 dark:bg-slate-700 text-[9px] uppercase shrink-0">{{ n.conn.type }}</span>
+                    <span class="text-[10px] font-mono text-slate-400 shrink-0">#{{ n.conn.id }}</span>
                     <span class="truncate text-slate-700 dark:text-slate-200">{{ n.conn.name }}</span>
                   </div>
                   <template v-if="n.open">
@@ -2591,12 +2618,13 @@
                     <option :value="10000">10,000</option>
                     <option :value="50000">50,000</option>
                     <option :value="100000">100,000</option>
+                    <option :value="500000">500,000</option>
                   </select>
                 </div>
                 <div class="ml-auto flex items-center gap-1.5">
                   <span v-for="a in t.attached" :key="a.alias"
-                    class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-500"
-                    :title="a.name">{{ a.alias }}</span>
+                    class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[10px] font-mono text-slate-500 max-w-[220px] truncate"
+                    :title="a.name">{{ a.alias }} · {{ a.name }}</span>
                   <button @click="openWbPicker(i)"
                     class="px-2.5 py-1 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">数据源</button>
                 </div>
@@ -4472,6 +4500,8 @@
             </div>
             <button @click="openSqlFile(f)"
               class="px-2.5 py-1 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 text-xs hover:bg-indigo-50 dark:hover:bg-indigo-950/50 transition shrink-0">打开</button>
+            <button @click="renameSqlFile(f)"
+              class="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0">重命名</button>
             <button @click="overwriteSqlFile(f)" title="用当前编辑器内容覆盖该文件"
               class="px-2.5 py-1 rounded border border-slate-200 dark:border-slate-700 text-slate-500 text-xs hover:bg-slate-100 dark:hover:bg-slate-800 transition shrink-0">覆盖</button>
             <button @click="deleteSqlFile(f)"
@@ -4479,7 +4509,7 @@
           </div>
         </div>
         <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
-          <span class="text-[10px] text-slate-400">「打开」填入当前查询标签；「覆盖」用当前编辑器内容更新该文件</span>
+          <span class="text-[10px] text-slate-400">「打开」新开查询窗口并复用保存时的连接（旧文件填入当前标签）；「覆盖」用当前编辑器内容更新该文件</span>
           <button @click="sqlFilesVisible = false"
             class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
         </div>
@@ -5451,6 +5481,22 @@
             return;
           }
           await loadRuns(currentTask.value.id);
+        };
+
+        // --- 同步任务删除（连带表配置与全部运行历史，不可恢复） ---
+        const maintMode = ref(false);   // 维护模式：开启才显示删除类按钮（低频操作，默认关闭）
+        const deleteTask = async (task) => {
+          const msg = `确认删除同步任务 #${task.id}「${task.name}」？\n\n`
+            + `将连带删除：\n  · ${task.tables.length} 条表配置\n  · 该任务全部运行历史\n\n`
+            + `目标库里已同步的数据表【不会】被删除。\n此操作不可恢复。`;
+          if (!confirm(msg)) return;
+          const res = await fetch(`/api/tasks/${task.id}`, { method: 'DELETE' });
+          if (!res.ok) {
+            alert('删除失败: ' + await errText(res));
+            return;
+          }
+          if (selectedTaskId.value === task.id) selectedTaskId.value = null;
+          await loadTasks();
         };
         // ==================== 转换任务（DuckDB SQL Transform） ====================
         let tfUidSeed = 1;
@@ -8254,6 +8300,10 @@
         };
         // keepOpen=true：保留展开状态并强制重拉已展开节点（刷新按钮/上传删除联动用）
         const loadWbTree = async (keepOpen) => {
+          // 表清单可能变化（文件上传/删除等），提示缓存一并失效重建
+          for (const k of Object.keys(wbHintTableCache)) delete wbHintTableCache[k];
+          const t0 = wbTabs.value[wbActive.value];
+          for (const a of ((t0 && t0.attached) || [])) ensureWbHintTables(a.conn_id);
           await loadConnections();
           const openGroups = new Set(), openConns = new Set(), openSchemas = new Set(), openTables = new Set();
           const collect = (nodes) => {
@@ -8334,16 +8384,18 @@
 
         // --- 标签 / 会话 ---
         const pendingHistorySql = ref('');   // 从历史打开时待填入新标签的 SQL
-        const _pushWbTab = (sessionId, attached, sql) => {
+        const _pushWbTab = (sessionId, attached, sql, name) => {
           const tab = {
             id: 'wbt' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
-            name: '查询 ' + (wbTabs.value.length + 1),
+            name: name || ('查询 ' + (wbTabs.value.length + 1)),
             sid: sessionId, attached,
             sql: sql || '', result: null, running: false, maxRows: 200, page: 0, pageSize: 20,
             fullFetched: false, dialectHints: [], editorH: 220,
           };
           wbTabs.value.push(tab);
           wbActive.value = wbTabs.value.length - 1;
+          // 预热表名提示缓存（让 Tab/Ctrl+Space 补全立即可用，无需展开树）
+          for (const a of (attached || [])) ensureWbHintTables(a.conn_id);
           // 注意：必须用响应式代理（数组元素）驱动编辑器/运行，
           // 原始对象的赋值不触发视图更新（Ctrl+Enter 无反应的根源）
           initWbCm(wbTabs.value[wbTabs.value.length - 1]);
@@ -8383,6 +8435,7 @@
               if (t.sid) fetch(`/api/workbench/sessions/${t.sid}`, { method: 'DELETE' });
               t.sid = d.session_id;
               t.attached = d.attached;
+              for (const a of (d.attached || [])) ensureWbHintTables(a.conn_id);   // 换连接后提示跟随
             } else {
               _pushWbTab(d.session_id, d.attached, pendingHistorySql.value || '');
               pendingHistorySql.value = '';
@@ -8416,6 +8469,20 @@
         };
 
         // --- 编辑器（CodeMirror + 自动补全） ---
+        // 表名提示缓存：conn_id -> [{schema, table}]。建查询窗口即自动加载，
+        // 不依赖左侧树的展开状态；提示按「当前窗口挂载的连接」取，避免多标签串内容
+        const wbHintTableCache = {};
+        const ensureWbHintTables = async (connId) => {
+          if (wbHintTableCache[connId]) return;
+          wbHintTableCache[connId] = [];   // 占位防重复请求
+          try {
+            const res = await fetch(`/api/connections/${connId}/tables`);
+            const tables = res.ok ? await res.json() : [];
+            wbHintTableCache[connId] = tables.map(t => ({ schema: t.schema, table: t.table }));
+          } catch (e) {
+            delete wbHintTableCache[connId];   // 失败可重试
+          }
+        };
         const initWbCm = (tab) => {
           nextTick(() => {
             const el = document.querySelector(`textarea[data-wb-tab="${tab.id}"]`);
@@ -8429,6 +8496,15 @@
                 'Cmd-Enter': () => runWb(tab),
                 'Ctrl-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
                 'Cmd-Space': (c) => c.showHint({ hint: wbSqlHint, completeSingle: false }),
+                // Tab 补全：唯一候选直接补全（表名按 Tab 出全限定名），多候选弹列表，
+                // 无候选 / 已选中文本时回退为缩进
+                'Tab': (c) => {
+                  if (c.somethingSelected()) return c.indentSelection('add');
+                  const prev = c.getValue();
+                  c.showHint({ hint: wbSqlHint, completeSingle: true });
+                  // 未发生补全且无候选列表弹出时，才当作缩进处理
+                  if (!c.state.completionActive && c.getValue() === prev) c.replaceSelection('  ');
+                },
                 'Ctrl-/': 'toggleComment',
                 'Cmd-/': 'toggleComment',
                 'Shift-Tab': 'indentLess',
@@ -8446,23 +8522,48 @@
           const cur = cm.getCursor();
           const token = cm.getTokenAt(cur);
           if (token.type === 'string' || token.type === 'comment') return;
-          const prefix = token.string.trim().toLowerCase();
-          const from = { line: cur.line, ch: token.start + (token.string.length - token.string.trimStart().length) };
+          // 前缀提取：支持限定链上下文（db2. / db2.dbo.pur 连续补全）——
+          // CodeMirror 会把 '.' 独立成 token，需从行文本回看拼出 a.b.c 前缀
+          const line = cm.getLine(cur.line) || '';
+          const before = line.slice(0, cur.ch);
+          let prefix = token.string.trim().toLowerCase();
+          let from = { line: cur.line, ch: token.start + (token.string.length - token.string.trimStart().length) };
+          const m = before.match(/[A-Za-z_][\w$]*(?:\.[\w$]*)*$/);
+          if (m && m[0].length >= prefix.length) {
+            prefix = m[0].toLowerCase();
+            from = { line: cur.line, ch: cur.ch - m[0].length };
+          }
           const list = [];
+          const seen = new Set();
           const add = (text, displayText, cls) => {
-            if (!prefix || text.toLowerCase().startsWith(prefix)) list.push({ text, displayText, className: cls });
-          };
-          // 挂载别名 / 树里已加载的 表(全限定名) / 字段
-          const t = wbTabs.value[wbActive.value];
-          for (const a of (t && t.attached || [])) add(a.alias, `${a.alias}  · ${a.name}`, 'cm-hint-ctx');
-          const walk = (nodes) => {
-            for (const n of nodes || []) {
-              if (n.kind === 'table') add(`${wbAliasFor(n.conn.id)}.${n.schema}.${n.table}`, `${n.schema}.${n.table}  · ${n.conn.name}`, 'cm-hint-ctx');
-              else if (n.kind === 'column') add(n.name, `${n.name}  · ${n.type}`, 'cm-hint-ctx');
-              if (n.children) walk(n.children);
+            if (seen.has(text)) return;
+            if (!prefix || text.toLowerCase().startsWith(prefix)) {
+              seen.add(text);
+              list.push({ text, displayText, className: cls });
             }
           };
-          walk(wbTree.value);
+          // 只取当前查询窗口挂载的连接（多标签互不串扰）
+          const t = wbTabs.value[wbActive.value];
+          const attached = (t && t.attached) || [];
+          const attachedIds = new Set(attached.map(a => a.conn_id));
+          for (const a of attached) add(a.alias, `${a.alias}  · ${a.name}`, 'cm-hint-ctx');
+          // 表名（全限定名）：提示缓存（建窗口即自动加载，无需展开左侧树）
+          for (const a of attached) {
+            for (const tb of (wbHintTableCache[a.conn_id] || [])) {
+              add(`${a.alias}.${tb.schema}.${tb.table}`, `${tb.schema}.${tb.table}  · ${a.name}`, 'cm-hint-ctx');
+            }
+          }
+          // 字段：树里已展开加载的列（限本窗口连接）
+          const walk = (nodes, connId) => {
+            for (const n of nodes || []) {
+              const cid = n.conn ? n.conn.id : connId;
+              if (n.kind === 'column' && cid != null && attachedIds.has(cid)) {
+                add(n.name, `${n.name}  · ${n.type}`, 'cm-hint-ctx');
+              }
+              if (n.children) walk(n.children, cid);
+            }
+          };
+          walk(wbTree.value, null);
           TF_SQL_FUNCTIONS.forEach(f => add(f.text, f.displayText, 'cm-hint-fn'));
           TF_SQL_KEYWORDS.forEach(k => add(k, k, 'cm-hint-kw'));
           return { list: list.slice(0, 80), from, to: cur };
@@ -8539,11 +8640,11 @@
             tab.running = false;
           }
         };
-        // 获取全量：按后端上限（10 万行）重新取全部结果（截断时有明确提示）
+        // 获取全量：按后端上限（50 万行）重新取全部结果（截断时有明确提示）
         const runWbFull = (tab) => {
           tab = tab || wbTabs.value[wbActive.value];
           if (!tab || tab.running) return;
-          return runWb(tab, { maxRows: 100000, full: true });
+          return runWb(tab, { maxRows: 500000, full: true });
         };
         const cancelWb = async (tab) => {
           if (!tab || !tab.sid) return;
@@ -8714,13 +8815,15 @@
           return cm ? cm.getValue() : ((t && t.sql) || '');
         };
         const saveSqlFile = async () => {
+          const t = wbTabs.value[wbActive.value];
           const sql = _wbCurrentSql();
           if (!sql.trim()) return alert('当前标签没有 SQL 可保存');
           const name = (sqlFileName.value || '').trim() || ('查询 ' + new Date().toLocaleString());
           try {
             const res = await fetch('/api/workbench/sql-files', {
               method: 'POST', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name, sql_text: sql }),
+              body: JSON.stringify({ name, sql_text: sql,
+                conn_ids: (t && t.attached || []).map(a => ({ conn_id: a.conn_id, alias: a.alias })) }),
             });
             const d = await res.json().catch(() => ({}));
             if (!res.ok) return alert('保存失败: ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail)));
@@ -8730,21 +8833,72 @@
             alert('保存失败: ' + e);
           }
         };
-        const openSqlFile = (f) => {
-          const t = wbTabs.value[wbActive.value];
-          if (!t) return alert('请先新建查询标签');
-          const cm = wbCmRegistry.get(t.id);
-          if (cm) { cm.setValue(f.sql_text || ''); cm.focus(); } else t.sql = f.sql_text || '';
+        const _inferFileConns = (f) => {
+          // 旧文件无连接记录：从 SQL 里的默认别名 db{id}. 引用推断出用到的数据源
+          const ids = [...new Set((f.sql_text || '').match(/\bdb\d+\./g) || [])]
+            .map(s => parseInt(s.slice(2, -1), 10))
+            .filter(id => connections.value.some(x => x.id === id && x.enabled));
+          return ids.map(id => ({ conn_id: id, alias: 'db' + id }));
+        };
+        const openSqlFile = async (f) => {
           sqlFilesVisible.value = false;
+          // 连接来源优先级：保存时记录的连接 > 从 SQL 别名推断 > 当前标签的连接 > 手动选源
+          let conns = [];
+          try { conns = JSON.parse(f.conn_ids || '[]'); } catch (e) { conns = []; }
+          let valid = conns.filter(c => c && c.conn_id && connections.value.some(x => x.id === c.conn_id && x.enabled));
+          if (!valid.length && conns.length) alert('文件关联的数据源已删除或禁用，已自动匹配其他连接');
+          if (!valid.length) valid = _inferFileConns(f);
+          const createWith = async (list, tag) => {
+            const aliases = {};
+            for (const c of list) if (c.alias) aliases[String(c.conn_id)] = c.alias;
+            const res = await fetch('/api/workbench/sessions', {
+              method: 'POST', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ conn_ids: list.map(c => c.conn_id), aliases }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) throw new Error(typeof d.detail === 'string' ? d.detail : ('HTTP ' + res.status));
+            _pushWbTab(d.session_id, d.attached, f.sql_text || '', f.name || tag);
+          };
+          if (valid.length) {
+            try { await createWith(valid); return; }
+            catch (e) { alert('用文件的数据源创建查询窗口失败（' + e + '），改为手动选择'); }
+          }
+          // 兜底：复用当前标签的连接开新窗口
+          const cur = wbTabs.value[wbActive.value];
+          if (cur && (cur.attached || []).length) {
+            try {
+              await createWith(cur.attached.map(a => ({ conn_id: a.conn_id, alias: a.alias })));
+              return;
+            } catch (e) { /* 落到手动选源 */ }
+          }
+          // 兜底：手动选择数据源
+          pendingHistorySql.value = f.sql_text || '';
+          openWbPicker(-1);
+        };
+        const renameSqlFile = async (f) => {
+          const name = (prompt('新名称：', f.name) || '').trim();
+          if (!name || name === f.name) return;
+          if (name.length > 100) return alert('名称过长（≤100 字）');
+          try {
+            await fetch(`/api/workbench/sql-files/${f.id}`, {
+              method: 'PUT', headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ name, sql_text: f.sql_text || '' }),   // conn_ids 不传 = 保持不变
+            });
+            await loadSqlFiles();
+          } catch (e) {
+            alert('重命名失败: ' + e);
+          }
         };
         const overwriteSqlFile = async (f) => {
+          const t = wbTabs.value[wbActive.value];
           const sql = _wbCurrentSql();
           if (!sql.trim()) return alert('当前标签没有 SQL');
           if (!confirm(`用当前编辑器内容覆盖「${f.name}」？`)) return;
           try {
             await fetch(`/api/workbench/sql-files/${f.id}`, {
               method: 'PUT', headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ name: f.name, sql_text: sql }),
+              body: JSON.stringify({ name: f.name, sql_text: sql,
+                conn_ids: (t && t.attached || []).map(a => ({ conn_id: a.conn_id, alias: a.alias })) }),
             });
             await loadSqlFiles();
           } catch (e) {
@@ -9097,7 +9251,8 @@
           ensureColumns, togglePk, removePk, pickCursor, clearCursor, isColChecked, toggleCol, selectMatchedCols,
           onSourceChange, pickTable, syncDstFromPrefix,
           openCreateTask, openAddTable, openEditTable, saveCfg,
-          loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory,
+          loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory, deleteTask, maintMode,
+          renameSqlFile,
           engineInfo, loadEngineInfo, cmInfo, appVersion,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,

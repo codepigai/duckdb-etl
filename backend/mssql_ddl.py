@@ -149,6 +149,50 @@ def need_key_normalize(conn, schema: str, table: str, pk_cols: list) -> bool:
 # ---------------------------------------------------------------------------
 # DDL 操作
 # ---------------------------------------------------------------------------
+def narrow_varchar_columns(conn, schema: str, table: str, lengths: dict, log=None) -> int:
+    """按源列定义长度把 varchar/nvarchar(max) 收窄为 NVARCHAR(len)（LOB 行外存储 → 行内，
+    SELECT * / 大结果查询大幅提速）。lengths: {列名小写: 源字符数}，仅收窄 1<=len<=4000 的列。
+
+    应在「空表」状态下、建 CCI 之前调用（与 normalize_index_key_columns 同约束）；
+    表已有数据时不做（逐列 ALTER 触发表重写，交给 scripts/narrow_mssql_columns.py 整表重建）。
+    返回收窄列数。"""
+    if not lengths:
+        return 0
+    cur = conn.cursor()
+    n = 0
+    try:
+        cur.execute(
+            "SELECT c.name, ty.name, c.is_nullable FROM sys.columns c "
+            "JOIN sys.types ty ON ty.user_type_id = c.user_type_id "
+            "JOIN sys.tables t ON t.object_id = c.object_id "
+            "JOIN sys.schemas s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s AND c.max_length = -1 "
+            "AND ty.name IN (N'nvarchar', N'varchar')",
+            (schema, table))
+        targets = cur.fetchall()
+        for name, ty_name, is_nullable in targets:
+            ln = lengths.get(str(name).lower())
+            if not ln:
+                continue
+            ln = int(ln)
+            if not (1 <= ln <= 4000):
+                continue
+            null_sql = "NULL" if is_nullable else "NOT NULL"
+            try:
+                cur.execute(
+                    f"ALTER TABLE {quote_ident(schema)}.{quote_ident(table)} "
+                    f"ALTER COLUMN {quote_ident(name)} NVARCHAR({ln}) {null_sql}")
+            except Exception as e:
+                raise RuntimeError(f"列收窄失败 [{name}]: {e}") from e
+            n += 1
+            if log:
+                log("INFO", f"列收窄: [{name}] {ty_name}(max) → NVARCHAR({ln})（按源定义，行内存储）")
+        conn.commit()
+    finally:
+        cur.close()
+    return n
+
+
 def normalize_index_key_columns(conn, schema: str, table: str, pk_cols: list, log=None) -> list:
     """索引键列类型归一化：nvarchar/varchar(max) → 有限长度（复合主键均分 450 字符上限）。
 

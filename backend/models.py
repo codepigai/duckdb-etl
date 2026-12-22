@@ -414,6 +414,7 @@ def init_db():
         "ALTER TABLE transform_tasks ADD COLUMN prerequisites TEXT DEFAULT '[]'",    # JSON 数组：前置任务 [{kind:'sync'|'transform',task_id,table_id?}]
         "ALTER TABLE transform_step_runs ADD COLUMN phase TEXT DEFAULT ''",          # 执行阶段：PREREQ|MODEL|PUBLISH
         "ALTER TABLE transform_step_runs ADD COLUMN target_ref TEXT DEFAULT ''",     # 发布目标标识（多目标发布明细区分）
+        "ALTER TABLE workbench_sql_files ADD COLUMN conn_ids TEXT DEFAULT '[]'",     # SQL 文件关联的查询连接 [{conn_id,alias}]（打开时直接开窗口复用）
     ):
         try:
             cur.execute(ddl)

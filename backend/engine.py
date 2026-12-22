@@ -10,6 +10,7 @@ from backend.mssql_ddl import (
     ddl_connect,
     ensure_indexes,
     normalize_index_key_columns,
+    narrow_varchar_columns,
     resolve_pk_cols,
     drop_table_clean,
     reorganize_cci,
@@ -286,6 +287,49 @@ def mssql_columns_meta(con, alias: str, tbl: str):
         schemas = {r[0] for r in rows}
         schema = schemas.pop() if len(schemas) == 1 else "dbo"
     return schema, {r[1]: r[2] for r in rows}
+
+
+def source_varchar_lengths(con, src_conn, src_t: str, alias: str = "src") -> dict:
+    """源表字符列的定义长度 {列名小写: 字符数}——mssql 目标建表收窄用（查不到返回 {}，保持 max）。
+    mysql/postgres 走 information_schema（扫描器可查）；mssql 走 INFORMATION_SCHEMA（含跨库三段名）。
+    探测失败不阻塞同步（返回 {} 即旧行为）。"""
+    out = {}
+    try:
+        stype = src_conn["type"]
+        db, explicit_schema, short = split_src_name(src_t)
+        if stype in ("mysql", "postgres"):
+            if stype == "mysql":
+                schema = explicit_schema or ""
+                if not schema:
+                    m = re.search(r"database=([^\s;]+)", render_env(src_conn["dsn"]), re.IGNORECASE)
+                    schema = m.group(1) if m else ""
+            else:
+                schema = explicit_schema or "public"
+            if not schema:
+                return {}
+            rows = con.execute(
+                f"SELECT column_name, character_maximum_length "
+                f"FROM {qid(alias)}.information_schema.columns "
+                f"WHERE table_schema = ? AND table_name = ?",
+                [schema, short]).fetchall()
+        elif stype == "mssql":
+            where = f"TABLE_NAME = '{short}'"
+            if explicit_schema:
+                where += f" AND TABLE_SCHEMA = '{explicit_schema}'"
+            scope = f"{qts(db)}." if db else ""
+            inner = (f"SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH FROM {scope}INFORMATION_SCHEMA.COLUMNS "
+                     f"WHERE {where} AND CHARACTER_MAXIMUM_LENGTH IS NOT NULL")
+            rows = con.execute(
+                f"SELECT COLUMN_NAME, CHARACTER_MAXIMUM_LENGTH FROM mssql_scan('{alias}', '{tsql_literal(inner)}')"
+            ).fetchall()
+        else:
+            return {}
+        for name, ln in rows:
+            if ln and 1 <= int(ln) <= 4000:
+                out[str(name).lower()] = int(ln)
+    except Exception:
+        return {}
+    return out
 
 
 def src_relation(con, src_conn, src_t: str, cols: list, where_sql: str = "",
@@ -599,6 +643,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                     step_log = lambda lv, msg: _log(logs, f"[{init_tag}] {msg}", lv)  # noqa: E731
                     con.execute(f"CREATE TABLE {dst_ref} AS SELECT {select_with_audit} FROM {src_empty};")
                     _log(logs, f"[{init_tag}] 建表 {full_dst}（含审计字段 duckengine_createtime / duckengine_updatetime）")
+                    if ddl_con:
+                        _vlen = source_varchar_lengths(con, src_conn, src_t)
+                        if _vlen:
+                            narrow_varchar_columns(ddl_con, dst_schema, dst_t, _vlen, log=step_log)
                     if ddl_con and create_pk_idx:
                         normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                     resolve_pk_cols(cols, pk_list), log=step_log)
@@ -635,6 +683,10 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
                         _log(logs, f"[FULL] DROP TABLE {full_dst}（含索引，数据页已回收）")
                         con.execute(f"CREATE TABLE {dst_ref} AS SELECT {select_with_audit} FROM {src_empty};")
                         _log(logs, f"[FULL] 建表 {full_dst}（含审计字段）")
+                        if ddl_con:
+                            _vlen = source_varchar_lengths(con, src_conn, src_t)
+                            if _vlen:
+                                narrow_varchar_columns(ddl_con, dst_schema, dst_t, _vlen, log=step_log)
                         if create_pk_idx:
                             normalize_index_key_columns(ddl_con, dst_schema, dst_t,
                                                         resolve_pk_cols(cols, pk_list), log=step_log)

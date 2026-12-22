@@ -660,6 +660,52 @@ def clear_runs(task_id: int):
     db.close()
     return {"ok": True, "deleted": len(ids)}
 
+
+@app.delete("/api/tasks/{task_id}")
+def delete_task(task_id: int):
+    """删除同步任务：连带表配置与全部运行历史（不可恢复）。
+    正在运行或被转换任务（前置任务 / 输入上游关联）引用时拒绝（409）"""
+    db = get_db()
+    try:
+        task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if not task:
+            raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
+    finally:
+        db.close()
+    # 运行中禁止删除（与触发限流共用槽位状态）
+    with _trigger_lock:
+        st = _trigger_state.get(task_id)
+        if st and st["in_flight"]:
+            raise HTTPException(status_code=409, detail="任务正在执行中，不能删除")
+    db = get_db()
+    try:
+        # 被转换任务引用保护（前置任务 / 输入上游血缘）
+        refs = []
+        for r in db.execute("SELECT id, name, prerequisites FROM transform_tasks").fetchall():
+            for p in (json.loads(r["prerequisites"] or "[]") if r["prerequisites"] else []):
+                if p.get("kind") == "sync" and int(p.get("task_id") or 0) == task_id:
+                    refs.append(f"转换任务 #{r['id']} `{r['name']}`（前置任务）")
+                    break
+        for r in db.execute("SELECT task_id, alias, upstream_ref FROM transform_sources "
+                            "WHERE upstream_kind = 'sync'").fetchall():
+            if int((json.loads(r["upstream_ref"] or "{}")).get("task_id") or 0) == task_id:
+                tname = db.execute("SELECT name FROM transform_tasks WHERE id = ?", (r["task_id"],)).fetchone()
+                refs.append(f"转换任务 #{r['task_id']} `{tname['name'] if tname else ''}`（输入 `{r['alias']}` 上游）")
+        if refs:
+            raise HTTPException(status_code=409,
+                                detail=f"任务被以下引用，不能删除：{'；'.join(refs)}（请先解除引用）")
+        # 连带清理：运行明细 / 阶段耗时 / 运行批次 / 表配置 / 任务
+        db.execute("DELETE FROM task_run_details WHERE run_id IN "
+                   "(SELECT id FROM task_runs WHERE task_id = ?)", (task_id,))
+        db.execute("DELETE FROM perf_timings WHERE task_id = ? AND kind IN ('SYNC', 'REORG')", (task_id,))
+        db.execute("DELETE FROM task_runs WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM task_tables WHERE task_id = ?", (task_id,))
+        db.execute("DELETE FROM tasks WHERE id = ?", (task_id,))
+        db.commit()
+    finally:
+        db.close()
+    return {"message": f"同步任务 #{task_id} `{task['name']}` 已删除（含表配置与全部运行历史）"}
+
 class CreateConnReq(BaseModel):
     name: str
     role: str            # 'source' | 'target'

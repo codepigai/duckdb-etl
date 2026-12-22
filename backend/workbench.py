@@ -35,7 +35,7 @@ _ALLOWED_PREFIXES = (
 )
 SESSION_IDLE_SECONDS = 30 * 60      # 空闲会话回收
 DEFAULT_MAX_ROWS = 10_000
-MAX_ROWS_LIMIT = 100_000
+MAX_ROWS_LIMIT = 500_000
 DEFAULT_TIMEOUT = 300               # 单查询超时（秒）
 
 # sid -> {"con", "attached": {alias: {...}}, "lock", "running", "cancel",
@@ -349,6 +349,7 @@ def _record_history(sql: str, attached: list, status: str, row_count: int,
 class SqlFileReq(BaseModel):
     name: str
     sql_text: str = ""
+    conn_ids: list = []      # 保存时关联的查询连接 [{conn_id, alias}]（打开文件时直接开窗口复用）
 
 
 @router.get("/sql-files")
@@ -372,8 +373,8 @@ def create_sql_file(req: SqlFileReq):
     db = get_db()
     try:
         cur = db.execute(
-            "INSERT INTO workbench_sql_files (name, sql_text, created_at, updated_at) VALUES (?,?,?,?)",
-            (name, req.sql_text or "", now, now))
+            "INSERT INTO workbench_sql_files (name, sql_text, conn_ids, created_at, updated_at) VALUES (?,?,?,?,?)",
+            (name, req.sql_text or "", json.dumps(req.conn_ids or [], ensure_ascii=False), now, now))
         db.commit()
         return {"id": cur.lastrowid, "message": f"SQL 已保存：{name}"}
     finally:
@@ -388,8 +389,9 @@ def update_sql_file(fid: int, req: SqlFileReq):
         if not row:
             raise HTTPException(status_code=404, detail="SQL 文件不存在")
         name = (req.name or "").strip() or row["name"]
-        db.execute("UPDATE workbench_sql_files SET name=?, sql_text=?, updated_at=? WHERE id=?",
-                   (name, req.sql_text or "", datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fid))
+        conn_json = json.dumps(req.conn_ids or [], ensure_ascii=False) if req.conn_ids else (row["conn_ids"] or "[]")
+        db.execute("UPDATE workbench_sql_files SET name=?, sql_text=?, conn_ids=?, updated_at=? WHERE id=?",
+                   (name, req.sql_text or "", conn_json, datetime.now().strftime("%Y-%m-%d %H:%M:%S"), fid))
         db.commit()
         return {"id": fid, "message": f"已更新：{name}"}
     finally:
