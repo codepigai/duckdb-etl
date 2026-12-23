@@ -198,6 +198,27 @@ def _model_refs(sql_text: str, names: set) -> list:
     return refs
 
 
+def prereq_map(db) -> dict:
+    """转换任务前置映射 {task_id: [{kind, task_id, name}]}——血缘/引用明细展示运行编排依赖"""
+    out = {}
+    for t in db.execute("SELECT id, name, prerequisites FROM transform_tasks").fetchall():
+        plist = json.loads(t["prerequisites"] or "[]") if t["prerequisites"] else []
+        rows = []
+        for p in plist:
+            pid = int(p.get("task_id") or 0)
+            if p.get("kind") == "sync":
+                r = db.execute("SELECT name FROM tasks WHERE id=?", (pid,)).fetchone()
+                rows.append({"kind": "sync", "task_id": pid,
+                             "name": (r["name"] if r else "") or f"同步任务#{pid}"})
+            else:
+                r = db.execute("SELECT name FROM transform_tasks WHERE id=?", (pid,)).fetchone()
+                rows.append({"kind": "transform", "task_id": pid,
+                             "name": (r["name"] if r else "") or f"转换任务#{pid}"})
+        if rows:
+            out[t["id"]] = rows
+    return out
+
+
 def lineage(db) -> dict:
     """数据血缘（表去重展示）：
     inputs  全部输入表（每张表只出现一次）：使用者（含输入说明）+ 是否资产(📚) + 是否模型产出
@@ -259,6 +280,13 @@ def lineage(db) -> dict:
                                           "alias": s["alias"]})
 
     return {"inputs": list(inputs.values()), "outputs": outputs,
+            "prereqs": prereq_map(db),
+            "sync_tasks": [{"id": t["id"], "name": t["name"],
+                            "targets": [{"conn_id": t["target_id"], "table": x["dst_table"]}
+                                        for x in db.execute(
+                                            "SELECT dst_table FROM task_tables WHERE task_id=? AND enabled=1",
+                                            (t["id"],)).fetchall()]}
+                           for t in db.execute("SELECT id, name, target_id FROM tasks").fetchall()],
             "assets": [{"id": aid, "name": a["name"], "asset_type": a["asset_type"],
                         "description": a.get("description") or ""} for aid, a in assets.items()]}
 

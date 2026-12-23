@@ -655,6 +655,11 @@ def delete_transform_task(task_id: int):
         db.execute("DELETE FROM transform_steps WHERE task_id = ?", (task_id,))
         db.execute("DELETE FROM transform_targets WHERE task_id = ?", (task_id,))
         db.execute("DELETE FROM transform_task_versions WHERE task_id = ?", (task_id,))
+        # 产出的 MODEL 资产随任务删除（避免孤儿资产；SOURCE 资产为共享不动）
+        for r in db.execute("SELECT id FROM data_assets WHERE producer_task_id = ? AND asset_type = 'MODEL'",
+                            (task_id,)).fetchall():
+            db.execute("DELETE FROM data_asset_columns WHERE asset_id = ?", (r["id"],))
+        db.execute("DELETE FROM data_assets WHERE producer_task_id = ? AND asset_type = 'MODEL'", (task_id,))
         db.execute("DELETE FROM transform_tasks WHERE id = ?", (task_id,))
         db.commit()
     finally:
@@ -1267,6 +1272,7 @@ def get_asset(asset_id: int):
         if not a:
             raise HTTPException(status_code=404, detail=f"资产 ID={asset_id} 不存在")
         out = _asset_dict(db, a)
+        pmap = bassets.prereq_map(db)   # 引用任务的前置（运行前先执行的同步/转换任务）
         refs = []
         for s in db.execute(
                 "SELECT s.*, t.name AS task_name FROM transform_sources s "
@@ -1277,6 +1283,7 @@ def get_asset(asset_id: int):
                          "columns": json.loads(s["columns"] or "[]"),
                          "filter_sql": s["filter_sql"] or "",
                          "overrides": overrides,
+                         "prereqs": pmap.get(s["task_id"], []),
                          "description": s["description"] or ""})
         out["references"] = refs
         return out

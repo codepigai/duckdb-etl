@@ -706,6 +706,7 @@ def delete_task(task_id: int):
         db.close()
     return {"message": f"同步任务 #{task_id} `{task['name']}` 已删除（含表配置与全部运行历史）"}
 
+
 class CreateConnReq(BaseModel):
     name: str
     role: str            # 'source' | 'target'

@@ -1460,6 +1460,8 @@
                 class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">输入表</button>
               <button @click="toggleGraphKind('task')" :class="graphKindCls('task')"
                 class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">任务</button>
+              <button @click="toggleGraphKind('sync')" :class="graphKindCls('sync')"
+                class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">🔄 同步任务</button>
               <button @click="toggleGraphKind('output')" :class="graphKindCls('output')"
                 class="px-2.5 py-1.5 text-[11px] rounded-lg border whitespace-nowrap">产出表</button>
               <button @click="graphFilters.assetOnly = !graphFilters.assetOnly; graphReframe()"
@@ -1507,8 +1509,10 @@
                     <div class="flex items-center gap-1.5 flex-wrap">
                       <span v-for="(c, ci) in i.consumers" :key="ci"
                         class="px-1.5 py-0.5 rounded bg-slate-100 dark:bg-slate-800 text-[11px] text-slate-600 dark:text-slate-300 whitespace-nowrap"
-                        :title="`别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? ' · 过滤: ' + c.filter_sql : '')">
+                        :title="`别名 ${c.alias} · 勾选 ${c.cols} 列` + (c.filter_sql ? ' · 过滤: ' + c.filter_sql : '') + (preqNames(c.task_id).length ? ' · 运行前置: ' + preqNames(c.task_id).join('、') : '')">
                         {{ c.task_name }}<span class="text-slate-400 font-mono">（{{ c.alias }}·{{ c.cols }}列）</span>
+                        <span v-if="preqNames(c.task_id).length" class="text-amber-500 dark:text-amber-400"
+                          :title="'运行前置：' + preqNames(c.task_id).join('、')">🔄</span>
                       </span>
                     </div>
                   </td>
@@ -1553,6 +1557,8 @@
                       <span v-for="(c, ci) in o.consumers" :key="ci"
                         class="px-1.5 py-0.5 rounded bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300 text-[11px] whitespace-nowrap">
                         {{ c.task_name }}<span class="opacity-70 font-mono">（{{ c.alias }}）</span>
+                        <span v-if="preqNames(c.task_id).length" class="text-amber-500 dark:text-amber-400"
+                          :title="'运行前置：' + preqNames(c.task_id).join('、')">🔄</span>
                       </span>
                       <span v-if="!o.consumers.length" class="text-[11px] text-slate-400">—</span>
                     </div>
@@ -1664,6 +1670,9 @@
                               </span>
                             </div>
                             <div v-if="r.filter_sql" class="text-[10px] font-mono text-slate-400 truncate mt-0.5" :title="r.filter_sql">过滤: {{ r.filter_sql }}</div>
+                            <div v-if="(r.prereqs || []).length" class="text-[10px] text-amber-600 dark:text-amber-300 mt-0.5">
+                              🔄 运行前置：{{ r.prereqs.map(p => (p.kind === 'sync' ? '同步·' : '转换·') + p.name).join('、') }}
+                            </div>
                           </div>
                           <div v-if="!assetDetail.references.length" class="px-2.5 py-3 text-[11px] text-slate-400">暂无任务引用</div>
                         </div>
@@ -6172,6 +6181,8 @@
         const assetDetail = ref(null);
         const assetSaving = ref(false);
         const lineageData = ref(null);
+        // 任务的前置名称（血缘表格 🔄 标记悬停用）
+        const preqNames = (tid) => ((((lineageData.value || {}).prereqs) || {})[tid] || []).map(p => p.name);
         const loadAssets = async () => {
           try {
             const res = await fetch('/api/transform/assets');
@@ -6271,7 +6282,7 @@
         // --- 血缘图谱（force-graph：散点力导向 + 聚焦链路淡化 + 筛选） ---
         const lineageView = ref('graph');
         const graphQuery = ref('');
-        const graphFilters = ref({ assetOnly: false, kinds: ['input', 'task', 'output'], tasks: [] });
+        const graphFilters = ref({ assetOnly: false, kinds: ['input', 'task', 'output', 'sync'], tasks: [] });
         const graphFocus = ref(null);   // { id, label, nodes:Set, edges:Set }
         let fg = null;                  // ForceGraph 实例
         let fgData = { nodes: [], links: [] };
@@ -6292,8 +6303,8 @@
           const add = (o) => {
             let n = fgNodeCache.get(o.id);
             if (!n) {
-              // 布局约定：输入/资产表在左，任务在右，产出表最右；初始种子 + 列向约束力共同维持
-              const col = o.kind === 'input' ? -320 : o.kind === 'task' ? 300 : 540;
+              // 布局约定：同步任务在最左，输入/资产表随后，任务在右，产出表最右
+              const col = o.kind === 'sync' ? -620 : o.kind === 'input' ? -320 : o.kind === 'task' ? 300 : 540;
               n = { ...o, x: col + (Math.random() * 50 - 25), y: (fgNodeCache.size % 10) * 66 - 300 + (Math.random() * 36 - 18) };
               fgNodeCache.set(o.id, n);
             } else {
@@ -6322,6 +6333,57 @@
             }
             for (const dep of o.model_refs) links.push({ sid: 'o:' + o.task_id + ':' + dep, tid: id, label: `模型依赖 ${o.model_key} ← ${dep}` });
           }
+          // 同步任务节点：数据流方向 同步任务 → 源表 → 转换任务 → 输出表
+          // 主链路经「同步产出」边连源表（源表→转换任务的边已由输入区画好）；
+          // 被前置引用但产出表不在图内时，才直连转换任务（兜底）
+          const inputIdByRef = new Map();
+          const inputConsumers = new Map();   // iid -> Set(task_id)
+          for (const inp of d.inputs) {
+            if (inp.producer) continue;
+            const iid = 'i:' + inp.datasource_id + ':' + inp.table;
+            inputIdByRef.set(inp.datasource_id + ':' + inp.table.toLowerCase(), iid);
+            inputConsumers.set(iid, new Set((inp.consumers || []).map(c => c.task_id)));
+          }
+          const taskNodeIds = new Set(nodes.filter(n => n.kind === 'task').map(n => n.id));
+          const taskNameById = new Map();
+          for (const inp of d.inputs) for (const c of (inp.consumers || [])) taskNameById.set(c.task_id, c.task_name);
+          for (const o of d.outputs) taskNameById.set(o.task_id, o.task_name);
+          const prereqs = d.prereqs || {};
+          const stById = new Map((d.sync_tasks || []).map(st => [st.id, st]));
+          const syncLinkedTasks = new Map();   // sid -> [{task_id, name}]
+          for (const st of (d.sync_tasks || [])) {
+            const sid = 's:' + st.id;
+            const linkedTasks = Object.entries(prereqs)
+              .filter(([tid, ps]) => taskNodeIds.has('k:' + tid) && ps.some(p => p.kind === 'sync' && p.task_id === st.id))
+              .map(([tid]) => +tid);
+            const tgtIds = (st.targets || [])
+              .map(tg => inputIdByRef.get(tg.conn_id + ':' + (tg.table || '').toLowerCase()))
+              .filter(Boolean);
+            if (!linkedTasks.length && !tgtIds.length) continue;
+            add({ id: sid, kind: 'sync', label: st.name, asset: false, taskId: null,
+                  linkedTasks, linkedTaskNames: linkedTasks.map(t => taskNameById.get(t) || ('#' + t)), meta: st });
+            for (const iid of tgtIds) links.push({ sid, tid: iid, label: `同步产出（${st.name}）` });
+            syncLinkedTasks.set(sid, linkedTasks);
+          }
+          for (const [tid, ps] of Object.entries(prereqs)) {
+            const kid = 'k:' + tid;
+            if (!seen.has(kid)) continue;   // 仅画图内任务的前置
+            for (const p of ps) {
+              const pid = p.kind === 'sync' ? 's:' + p.task_id : 'k:' + p.task_id;
+              if (p.kind === 'transform') {
+                add({ id: pid, kind: 'task', label: p.name, asset: false, taskId: p.task_id, meta: {} });
+                links.push({ sid: pid, tid: kid, label: `前置执行（转换：${p.name}）` });
+              } else if (seen.has(pid)) {
+                // 前置同步任务：产出表已进本任务输入（经 源表→转换任务 表达链路）则不重复直连
+                const st = stById.get(p.task_id);
+                const viaTable = ((st && st.targets) || [])
+                  .map(tg => inputIdByRef.get(tg.conn_id + ':' + (tg.table || '').toLowerCase()))
+                  .filter(Boolean)
+                  .some(iid => (inputConsumers.get(iid) || new Set()).has(+tid));
+                if (!viaTable) links.push({ sid: pid, tid: kid, label: `前置执行（同步：${p.name}）` });
+              }
+            }
+          }
           fgAdj = { out: new Map(), inn: new Map() };
           for (const l of links) {
             // force-graph 会把 source/target 就地替换为节点对象，保留不可变 sid/tid/key 供聚焦判断
@@ -6336,7 +6398,9 @@
         const graphFiltered = () => {
           const all = buildGraphData();
           const f = graphFilters.value;
-          const relTasks = (n) => n.kind === 'input' ? (n.meta.consumers || []).map(c => c.task_id) : [n.taskId];
+          const relTasks = (n) => n.kind === 'input' ? (n.meta.consumers || []).map(c => c.task_id)
+            : n.kind === 'sync' ? (n.linkedTasks || [])
+            : [n.taskId];
           // 仅资产时保留与资产直接相连的任务节点（看资产连了哪些转换任务）
           const assetIds = new Set(all.nodes.filter(n => n.asset).map(n => n.id));
           const linkedToAsset = (id) => [...(fgAdj.out.get(id) || []), ...(fgAdj.inn.get(id) || [])]
@@ -6355,8 +6419,8 @@
         // 图谱配色（跟随暗色模式）：背景 / 节点填充
         const graphBg = () => (isDark.value ? '#0f172a' : '#f8fafc');
         const graphNodeFill = (kind) => isDark.value
-          ? (kind === 'task' ? '#6366f1' : kind === 'output' ? '#a78bfa' : '#64748b')
-          : (kind === 'task' ? '#4f46e5' : kind === 'output' ? '#8b5cf6' : '#64748b');
+          ? (kind === 'task' ? '#6366f1' : kind === 'sync' ? '#10b981' : kind === 'output' ? '#a78bfa' : '#64748b')
+          : (kind === 'task' ? '#4f46e5' : kind === 'sync' ? '#059669' : kind === 'output' ? '#8b5cf6' : '#64748b');
         const graphLinkAlpha = (l) => !graphFocus.value ? 1 : (graphFocus.value.edges.has(l.key) ? 1 : 0.06);
         const lineageAssetDesc = (id) => (((lineageData.value || {}).assets || []).find(x => x.id === id) || {}).description || '';
         const graphTipText = (n) => {
@@ -6385,17 +6449,25 @@
             if ((t.consumers || []).length) h += `<br/>下游消费：${t.consumers.map(c => c.task_name).join('、')}`;
             return h;
           }
+          if (n.kind === 'sync') {
+            const tgts = (t.targets || []).map(x => x.table).join('、');
+            let h = `<b>同步任务：${n.label}</b>`;
+            if (tgts) h += `<br/>同步表：${tgts}`;
+            const names = (n.linkedTaskNames || []).filter(Boolean);
+            if (names.length) h += `<br/>前置于：${names.join('、')}`;
+            return h;
+          }
           return `<b>转换任务：${n.label}</b>`;
         };
         const drawFgNode = (node, ctx) => {
           const alpha = graphAlpha(node.id);
           ctx.globalAlpha = alpha;
           const label = node.label.length > 26 ? node.label.slice(0, 25) + '…' : node.label;
-          const text = (node.asset ? '📚 ' : '') + label;
+          const text = (node.asset ? '📚 ' : node.kind === 'sync' ? '🔄 ' : '') + label;
           ctx.font = '12px system-ui, "Microsoft YaHei"';
           const w = Math.max(84, ctx.measureText(text).width + 26), h = 28;
           node.__w = w; node.__h = h;
-          const x = node.x - w / 2, y = node.y - h / 2, r = node.kind === 'task' ? 14 : 5;
+          const x = node.x - w / 2, y = node.y - h / 2, r = (node.kind === 'task' || node.kind === 'sync') ? 14 : 5;
           ctx.beginPath();
           ctx.moveTo(x + r, y);
           ctx.arcTo(x + w, y, x + w, y + h, r); ctx.arcTo(x + w, y + h, x, y + h, r);
@@ -6452,11 +6524,11 @@
                 });
               fg.d3Force('charge').strength(-650);
               fg.d3Force('link').distance(220);
-              // 列向约束力：输入/资产表聚左、任务聚右、产出表最右（自定义 force，d3 任意力协议）
+              // 列向约束力：输入/资产表聚左、同步任务居中偏左、任务聚右、产出表最右（自定义 force，d3 任意力协议）
               const colForce = (alpha) => {
                 for (const n of colForceNodes) {
                   if (n.fx != null) continue;
-                  const target = n.kind === 'input' ? -320 : n.kind === 'task' ? 300 : 540;
+                  const target = n.kind === 'sync' ? -620 : n.kind === 'input' ? -320 : n.kind === 'task' ? 300 : 540;
                   n.vx += (target - n.x) * 0.085 * alpha;
                 }
               };
@@ -9276,7 +9348,7 @@
           addTfDescRow, removeTfDesc, tfDescCount, tfDescMissing, tfDescFields, tfDescDisplay, tfDescKind,
           tfFilterSummary, tfPreviewModelKey, tfSection, tfDocMode, renderMd,
           assetList, assetView, assetOpenId, assetDetail, assetSaving, lineageData,
-          loadAssets, toggleAsset, saveAssetDetail, deleteAsset, loadLineage, lineageAssetName,
+          loadAssets, toggleAsset, saveAssetDetail, deleteAsset, loadLineage, lineageAssetName, preqNames,
           assetDiffHint, applyTfAsset, saveTfSourceAsAsset,
           lineageView, graphQuery, graphFilters, graphTaskOptions, renderTfGraph, graphSearch,
           graphFocusDir, graphClear, graphReframe, toggleGraphKind, graphKindCls, toggleGraphTask,
