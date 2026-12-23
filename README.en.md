@@ -88,6 +88,12 @@ All development was carried out with opencode + mimo-2.5; parts of the solution 
   credentials), one-click overwrite restore (validated before execution)
 - **Login authentication**: gate for the web console (business APIs remain unauthenticated for
   scheduling platforms)
+- **User management (multi-user permissions)**: the admin account has full rights and manages
+  users; regular users **log in with their employee number** (initial password = employee number,
+  forced password change on first login) and operate only their own connections / tasks / diff
+  definitions by ownership (others' and shared data read-only); System / Lakehouse / Data Assets
+  are hidden; SQL Workbench and Data Diff see all data sources; the dashboard scopes to their own
+  tasks (performance stats stay global); cookie-less scheduler calls are unaffected
 
 ## Screenshots
 

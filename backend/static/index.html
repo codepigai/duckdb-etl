@@ -71,7 +71,7 @@
         </div>
         <form @submit.prevent="submitAuth" class="space-y-4">
           <div>
-            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">用户名</label>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">{{ authInitialized ? '工号 / 管理员用户名' : '用户名' }}</label>
             <input v-model.trim="authForm.username" type="text" autocomplete="username"
               class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
           </div>
@@ -135,7 +135,7 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition whitespace-nowrap">
           <span>🧮</span> SQL 工作台 (Workbench)
         </button>
-        <button @click="activeMenu = 'assets'; loadAssets()"
+        <button v-if="authIsAdmin" @click="activeMenu = 'assets'; loadAssets()"
           :class="activeMenu === 'assets' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>📚</span> 数据资产 (Assets)
@@ -145,7 +145,7 @@
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>⚖️</span> 数据比对 (Diff)
         </button>
-        <button @click="activeMenu = 'lakemgr'; loadLakeMgr()"
+        <button v-if="authIsAdmin" @click="activeMenu = 'lakemgr'; loadLakeMgr()"
           :class="activeMenu === 'lakemgr' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
           class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
           <span>🌊</span> 湖仓管理 (Lake)
@@ -163,7 +163,7 @@
         </button>
         <!-- 管理类入口沉底，与日常操作区分 -->
         <div class="mt-auto pt-3 border-t border-slate-800 flex flex-col gap-1">
-          <button @click="activeMenu = 'system'"
+          <button v-if="authIsAdmin" @click="activeMenu = 'system'"
             :class="activeMenu === 'system' ? 'bg-indigo-600 text-white' : 'hover:bg-slate-800 text-slate-300'"
             class="w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition">
             <span>🗄</span> 系统管理 (System)
@@ -181,7 +181,7 @@
         <div class="flex items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-800/60">
           <div class="min-w-0">
             <div class="text-[10px] text-slate-400">当前用户</div>
-            <div class="text-xs text-white font-medium truncate">👤 {{ authUser }}</div>
+            <div class="text-xs text-white font-medium truncate">👤 {{ authEmpNo ? authEmpNo + ' · ' : '' }}{{ authUser }}<span v-if="!authIsAdmin" class="ml-1 text-[10px] text-amber-300">普通用户</span></div>
           </div>
           <button @click="logout"
             class="text-xs text-slate-400 hover:text-rose-400 transition shrink-0">
@@ -214,8 +214,8 @@
       <div v-if="activeMenu === 'dashboard'" class="p-8 max-w-[1400px] w-full mx-auto">
         <div class="mb-6 flex items-start justify-between gap-4">
           <div>
-            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">运行看板</h1>
-            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">系统实际运行总览：{{ dashboard ? dashboard.date : '' }} 当日运行统计与配置资产概览</p>
+            <h1 class="text-2xl font-bold text-slate-900 dark:text-white">运行看板<span v-if="!authIsAdmin" class="ml-2 text-sm font-medium text-amber-500 align-middle">我的任务</span></h1>
+            <p class="text-sm text-slate-500 dark:text-slate-400 mt-1">{{ authIsAdmin ? '系统实际运行总览' : '我的任务运行状况' }}：{{ dashboard ? dashboard.date : '' }} 当日运行统计与配置资产概览<span v-if="!authIsAdmin">（仅统计我的任务；性能统计为全局）</span></p>
           </div>
           <div class="flex items-center gap-2">
             <div class="flex rounded-lg border border-slate-200 dark:border-slate-700 overflow-hidden text-xs">
@@ -765,6 +765,11 @@
                 <td class="py-4 px-5 font-mono text-sm text-slate-500 dark:text-slate-400">#{{ task.id }}</td>
                 <td class="py-4 px-5">
                   <div class="font-semibold text-slate-900 dark:text-slate-100">{{ task.name }}</div>
+                  <div class="mt-1">
+                    <span class="px-1.5 py-0.5 rounded text-[10px]"
+                      :class="task.created_by == null ? 'bg-slate-100 dark:bg-slate-800 text-slate-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-300'"
+                      :title="task.created_by == null ? '公共/存量数据：普通用户只读' : '归属用户'">{{ ownerBadge(task) }}</span>
+                  </div>
                 </td>
                 <td class="py-4 px-5">
                   <div class="flex items-center gap-2">
@@ -791,15 +796,15 @@
                   <div class="text-xs text-slate-400 mt-1">{{ task.last_run_at || '从未运行' }}</div>
                 </td>
                 <td class="py-4 px-5 text-right" @click.stop>
-                  <button @click="triggerSync(task)" :disabled="task.last_status === 'RUNNING'"
+                  <button v-if="canOp(task)" @click="triggerSync(task)" :disabled="task.last_status === 'RUNNING'"
                     class="px-3 py-1.5 bg-indigo-50 dark:bg-indigo-950/60 hover:bg-indigo-100 dark:hover:bg-indigo-900/60 text-indigo-700 dark:text-indigo-300 disabled:opacity-50 rounded-md text-xs font-medium transition mr-2">
                     {{ task.last_status === 'RUNNING' ? '同步中...' : '立即同步' }}
                   </button>
                   <button @click="openTask(task.id)"
                     class="px-3 py-1.5 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
-                    配置
+                    {{ canOp(task) ? '配置' : '查看' }}
                   </button>
-                  <button v-if="maintMode" @click="deleteTask(task)"
+                  <button v-if="maintMode && canOp(task)" @click="deleteTask(task)"
                     class="px-3 py-1.5 border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 rounded-md text-xs font-medium transition ml-2">
                     删除
                   </button>
@@ -825,7 +830,7 @@
             <div class="flex items-center gap-3">
               <template v-if="!renameEditing">
                 <h1 class="text-2xl font-bold text-slate-900 dark:text-white">{{ currentTask.name }}</h1>
-                <button @click="startRename" title="修改任务名称"
+                <button v-if="canOp(currentTask)" @click="startRename" title="修改任务名称"
                   class="text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 transition text-lg leading-none">✎</button>
               </template>
               <template v-else>
@@ -855,7 +860,7 @@
           </div>
           <div class="flex items-center gap-3">
             <!-- 任务描述（点击可编辑） -->
-            <div v-if="!descEditing" @click="startEditDesc"
+            <div v-if="!descEditing" @click="canOp(currentTask) && startEditDesc()"
               :title="currentTask.description || '点击添加任务描述'"
               class="max-w-[260px] px-2.5 py-1.5 rounded-lg text-xs text-slate-500 dark:text-slate-400 hover:text-indigo-600 dark:hover:text-indigo-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-text transition truncate">
               {{ currentTask.description || '＋ 添加任务描述' }}
@@ -873,17 +878,17 @@
               class="px-3.5 py-2 whitespace-nowrap bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-xs font-medium rounded-lg shadow-sm transition">
               📋 复制 Rust 调度命令
             </button>
-            <button @click="triggerSync(currentTask)" :disabled="currentTask.last_status === 'RUNNING'"
+            <button v-if="canOp(currentTask)" @click="triggerSync(currentTask)" :disabled="currentTask.last_status === 'RUNNING'"
               class="px-4 py-2 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 disabled:opacity-50 text-white text-sm font-medium rounded-lg shadow-sm transition">
               {{ currentTask.last_status === 'RUNNING' ? '⏳ 正在同步...' : '▶ 立即同步' }}
             </button>
-            <button @click="maintMode = !maintMode"
+            <button v-if="canOp(currentTask)" @click="maintMode = !maintMode"
               :class="maintMode ? 'bg-amber-500 border-amber-500 text-white' : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-50 dark:hover:bg-slate-800'"
               class="px-3 py-2 border rounded-lg text-xs font-medium shadow-sm transition whitespace-nowrap"
               title="低频危险操作开关：打开后显示删除类按钮">
               🔧 维护模式{{ maintMode ? '：开' : '' }}
             </button>
-            <button v-if="maintMode" @click="deleteTask(currentTask)" title="删除任务（连带表配置与运行历史）"
+            <button v-if="maintMode && canOp(currentTask)" @click="deleteTask(currentTask)" title="删除任务（连带表配置与运行历史）"
               class="px-3 py-2 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 text-xs font-medium rounded-lg transition">
               🗑 删除
             </button>
@@ -909,11 +914,11 @@
             </button>
           </div>
           <div class="flex items-center gap-2">
-            <button v-if="maintMode && taskTab === 'history' && currentRuns.length" @click="clearRunHistory"
+            <button v-if="maintMode && canOp(currentTask) && taskTab === 'history' && currentRuns.length" @click="clearRunHistory"
               class="mb-2 px-3.5 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 text-xs font-medium rounded-lg shadow-sm transition">
               🗑 清空历史
             </button>
-            <button v-if="taskTab === 'streams'" @click="openAddTable"
+            <button v-if="taskTab === 'streams' && canOp(currentTask)" @click="openAddTable"
               class="mb-2 px-3.5 py-1.5 whitespace-nowrap bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg shadow-sm transition">
               ＋ 新增表
             </button>
@@ -996,7 +1001,7 @@
                 </td>
                 <td class="py-3.5 px-3">
                   <div class="flex items-center gap-1">
-                    <button @click.stop="triggerOneTable(tbl)" :disabled="!tbl.enabled"
+                    <button v-if="canOp(currentTask)" @click.stop="triggerOneTable(tbl)" :disabled="!tbl.enabled"
                       :title="tbl.enabled ? '仅同步这一张表（后台执行，不影响其他表）' : '该表已禁用'"
                       class="px-2 py-1.5 whitespace-nowrap border border-emerald-200 dark:border-emerald-900 hover:bg-emerald-50 dark:hover:bg-emerald-950/50 text-emerald-600 dark:text-emerald-400 disabled:opacity-40 disabled:cursor-not-allowed rounded-md text-xs font-medium transition">
                       ▶ 同步
@@ -1006,12 +1011,12 @@
                       class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                       📋
                     </button>
-                    <button @click.stop="openEditTable(tbl)"
+                    <button v-if="canOp(currentTask)" @click.stop="openEditTable(tbl)"
                       title="编辑表配置"
                       class="px-2 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                       ✎
                     </button>
-                    <button v-if="maintMode" @click.stop="deleteTableConfig(tbl)"
+                    <button v-if="maintMode && canOp(currentTask)" @click.stop="deleteTableConfig(tbl)"
                       title="删除表配置（连带清理该表的运行日志明细）"
                       class="px-2 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-500 rounded-md text-xs font-medium transition">
                       🗑
@@ -1205,6 +1210,11 @@
                   <td class="px-4 py-3 text-xs text-slate-400">#{{ t.id }}</td>
                   <td class="px-4 py-3">
                     <div class="font-medium text-slate-800 dark:text-slate-100 truncate max-w-[200px]" :title="t.name">{{ t.name }}</div>
+                    <div class="mt-0.5">
+                      <span class="px-1.5 py-0.5 rounded text-[10px]"
+                        :class="t.created_by == null ? 'bg-slate-100 dark:bg-slate-800 text-slate-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-300'"
+                        :title="t.created_by == null ? '公共/存量数据：普通用户只读' : '归属用户'">{{ ownerBadge(t) }}</span>
+                    </div>
                     <div class="text-xs text-slate-400 truncate max-w-[180px]" :title="t.description">{{ t.description || '—' }}</div>
                   </td>
                   <td class="px-4 py-3">
@@ -1242,17 +1252,17 @@
                   </td>
                   <td class="px-4 py-3">
                     <div class="flex items-center justify-end gap-1 flex-nowrap whitespace-nowrap">
-                      <button @click="tfPreviewTask(t)" :disabled="tfBusyId === t.id"
+                      <button v-if="canOp(t)" @click="tfPreviewTask(t)" :disabled="tfBusyId === t.id"
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition disabled:opacity-50">预览</button>
-                      <button @click="tfRunTask(t)" :disabled="tfBusyId === t.id"
+                      <button v-if="canOp(t)" @click="tfRunTask(t)" :disabled="tfBusyId === t.id"
                         class="px-2 py-1 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition disabled:opacity-50">{{ tfBusyId === t.id ? '执行中…' : '▶ 运行' }}</button>
                       <button @click="copyTfCurl(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📋 调度</button>
-                      <button @click="openTfEditor(t)"
+                      <button v-if="canOp(t)" @click="openTfEditor(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">编辑</button>
                       <button @click="toggleTfHistory(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">{{ tfHistoryId === t.id ? '收起历史' : '历史' }}</button>
-                      <button v-if="maintMode" @click="deleteTfTask(t)"
+                      <button v-if="maintMode && canOp(t)" @click="deleteTfTask(t)"
                         class="px-2 py-1 text-xs rounded-lg border border-rose-200 dark:border-rose-900 text-rose-600 dark:text-rose-400 hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除</button>
                     </div>
                   </td>
@@ -1275,11 +1285,11 @@
                         </span>
                       </div>
                       <div class="flex gap-2">
-                        <button @click="gitSyncTask(t)"
+                        <button v-if="canOp(t)" @click="gitSyncTask(t)"
                           class="px-2 py-1 text-[11px] rounded border border-emerald-200 dark:border-emerald-900 text-emerald-600 hover:bg-emerald-50 dark:hover:bg-emerald-950/50">📤 同步到 Git</button>
                         <button @click="tfHistoryTab === 'runs' ? loadTfRuns(t.id) : loadTfVersions(t.id)"
                           class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">↻ 刷新</button>
-                        <button v-if="maintMode && tfHistoryTab === 'runs'" @click="clearTfRuns(t)"
+                        <button v-if="maintMode && canOp(t) && tfHistoryTab === 'runs'" @click="clearTfRuns(t)"
                           class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">清空历史</button>
                       </div>
                     </div>
@@ -1359,7 +1369,7 @@
                                 class="px-2 py-0.5 rounded border border-indigo-200 dark:border-indigo-900 text-indigo-600 dark:text-indigo-300 hover:bg-indigo-50 dark:hover:bg-indigo-950/50 mr-1">⏱ 当时数据</button>
                               <button v-if="r.status === 'RUNNING'" @click="cancelTfRun(r)"
                                 class="px-2 py-0.5 rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50 mr-1">取消</button>
-                              <button v-if="maintMode" @click="deleteTfRun(r)"
+                              <button v-if="maintMode && canOp(t)" @click="deleteTfRun(r)"
                                 class="px-2 py-0.5 rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">删除</button>
                             </td>
                           </tr>
@@ -1713,7 +1723,7 @@
             </select>
             <input v-model="diffForm.name" placeholder="定义名称"
               class="px-3 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-700 dark:text-slate-200 w-48" />
-            <button v-if="diffForm.defId" @click="delDiffDef(diffForm.defId)"
+            <button v-if="diffForm.defId && diffDefOwned(diffForm.defId)" @click="delDiffDef(diffForm.defId)"
               class="ml-auto px-2.5 py-1.5 border border-rose-200 dark:border-rose-900 text-rose-500 text-xs rounded-lg hover:bg-rose-50 dark:hover:bg-rose-950/50 transition">删除定义</button>
           </div>
 
@@ -2835,9 +2845,12 @@
                         :class="conn.usage && conn.usage.length ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-400'">
                         {{ (conn.usage || []).length }} 个任务
                       </span>
+                      <span class="px-1.5 py-0.5 rounded text-[10px] shrink-0"
+                        :class="conn.created_by == null ? 'bg-slate-100 dark:bg-slate-800 text-slate-400' : 'bg-amber-50 dark:bg-amber-950/50 text-amber-600 dark:text-amber-300'"
+                        :title="conn.created_by == null ? '公共/存量数据：普通用户只读' : '归属用户'">{{ ownerBadge(conn) }}</span>
                     </div>
                     <div class="flex items-center gap-2.5 shrink-0">
-                      <button @click.stop="toggleConnEnabled(conn)" :disabled="conn.toggling"
+                      <button v-if="canOp(conn)" @click.stop="toggleConnEnabled(conn)" :disabled="conn.toggling"
                         :title="conn.enabled ? '点击禁用该连接' : '点击启用该连接'"
                         class="relative inline-flex h-5 w-9 items-center rounded-full transition-colors"
                         :class="conn.enabled ? 'bg-emerald-500' : 'bg-slate-300 dark:bg-slate-600'">
@@ -2929,11 +2942,11 @@
                         class="flex-1 px-3 py-1.5 whitespace-nowrap bg-slate-100 dark:bg-slate-800 hover:bg-slate-200 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 rounded-md text-xs font-medium transition">
                         {{ conn.testing ? '测试中...' : '测试' }}
                       </button>
-                      <button @click="openEditConn(conn)"
+                      <button v-if="canOp(conn)" @click="openEditConn(conn)"
                         class="flex-1 px-3 py-1.5 whitespace-nowrap border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 rounded-md text-xs font-medium transition">
                         编辑
                       </button>
-                      <button @click="openDeleteConn(conn)"
+                      <button v-if="canOp(conn)" @click="openDeleteConn(conn)"
                         class="flex-1 px-3 py-1.5 whitespace-nowrap border border-rose-200 dark:border-rose-900 hover:bg-rose-50 dark:hover:bg-rose-950/50 text-rose-600 dark:text-rose-400 rounded-md text-xs font-medium transition">
                         删除
                       </button>
@@ -2980,6 +2993,13 @@
                 : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
               class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
               <span>🗂</span> Git 同步
+            </button>
+            <button @click="setSysSection('users')"
+              :class="sysSection === 'users'
+                ? 'bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-semibold'
+                : 'text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800'"
+              class="lg:w-full flex items-center gap-2.5 px-3 py-2 rounded-lg text-sm transition text-left whitespace-nowrap shrink-0">
+              <span>👥</span> 用户管理
             </button>
             <button @click="setSysSection('params')"
               :class="sysSection === 'params'
@@ -3136,6 +3156,94 @@
           </div>
 
           <!-- ===== 参数配置（系统运行参数） ===== -->
+          <!-- ===== 用户管理（仅管理员） ===== -->
+          <div v-if="sysSection === 'users'">
+            <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
+              <div class="flex items-center justify-between gap-3 flex-wrap mb-4">
+                <div>
+                  <h2 class="font-semibold text-slate-900 dark:text-white">👥 用户管理</h2>
+                  <p class="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                    工号登录（初始密码 = 工号，首次登录强制改密）；普通用户按归属操作自己的数据，他人数据只读；
+                    系统管理 / 湖仓管理 / 数据资产对其不可见
+                  </p>
+                </div>
+                <button @click="openCreateUser"
+                  class="px-3.5 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-xs font-medium rounded-lg shadow-sm transition shrink-0">＋ 新建用户</button>
+              </div>
+              <div class="overflow-x-auto">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-slate-100 dark:border-slate-800 text-left text-xs text-slate-400">
+                      <th class="py-2 pr-4 font-medium">工号</th>
+                      <th class="py-2 pr-4 font-medium">用户名</th>
+                      <th class="py-2 pr-4 font-medium">创建时间</th>
+                      <th class="py-2 pr-4 font-medium">状态</th>
+                      <th class="py-2 font-medium text-right">操作</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-slate-50 dark:divide-slate-800/70">
+                    <tr v-for="u in appUsers" :key="u.id">
+                      <td class="py-2.5 pr-4 font-mono text-slate-700 dark:text-slate-200">{{ u.emp_no }}</td>
+                      <td class="py-2.5 pr-4 text-slate-700 dark:text-slate-200">{{ u.username }}</td>
+                      <td class="py-2.5 pr-4 text-xs text-slate-400">{{ u.created_at }}</td>
+                      <td class="py-2.5 pr-4">
+                        <span class="px-1.5 py-0.5 rounded text-[10px]"
+                          :class="u.enabled ? 'bg-emerald-50 dark:bg-emerald-950/60 text-emerald-600 dark:text-emerald-300' : 'bg-slate-100 dark:bg-slate-800 text-slate-400'">
+                          {{ u.enabled ? '启用' : '禁用' }}</span>
+                        <span v-if="u.must_change_password" class="ml-1 px-1.5 py-0.5 rounded text-[10px] bg-amber-50 dark:bg-amber-950/60 text-amber-600 dark:text-amber-300">待改密</span>
+                      </td>
+                      <td class="py-2.5 text-right whitespace-nowrap">
+                        <button @click="openEditUser(u)" class="px-2 py-1 text-[11px] rounded border border-slate-200 dark:border-slate-700 text-slate-500 hover:bg-slate-100 dark:hover:bg-slate-800">编辑</button>
+                        <button @click="resetUserPwd(u)" class="ml-1 px-2 py-1 text-[11px] rounded border border-amber-200 dark:border-amber-900 text-amber-600 hover:bg-amber-50 dark:hover:bg-amber-950/50">重置密码</button>
+                        <button @click="deleteUser(u)" class="ml-1 px-2 py-1 text-[11px] rounded border border-rose-200 dark:border-rose-900 text-rose-500 hover:bg-rose-50 dark:hover:bg-rose-950/50">删除</button>
+                      </td>
+                    </tr>
+                    <tr v-if="!appUsers.length">
+                      <td colspan="5" class="py-8 text-center text-xs text-slate-400">暂无用户，点右上角「新建用户」创建</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <!-- 新建 / 编辑用户弹窗 -->
+            <div v-if="userFormVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
+              <div class="absolute inset-0 bg-black/50" @click="userFormVisible = false"></div>
+              <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800">
+                <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+                  <h3 class="font-semibold text-slate-900 dark:text-white">{{ userForm.id ? '编辑用户' : '新建用户' }}</h3>
+                  <button @click="userFormVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+                </div>
+                <div class="p-6 space-y-4">
+                  <div>
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">工号（登录名）*</label>
+                    <input v-model.trim="userForm.emp_no" :disabled="!!userForm.id" placeholder="如 10086"
+                      class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm font-mono text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500 disabled:opacity-50" />
+                  </div>
+                  <div>
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">用户名 *</label>
+                    <input v-model.trim="userForm.username" placeholder="显示名"
+                      class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  <div v-if="!userForm.id">
+                    <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">初始密码（留空 = 工号）</label>
+                    <input v-model="userForm.password" type="text" placeholder="留空则以工号为初始密码"
+                      class="w-full px-3 py-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-sm text-slate-900 dark:text-white focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  </div>
+                  <label v-if="userForm.id" class="flex items-center gap-2 text-xs text-slate-600 dark:text-slate-300 cursor-pointer">
+                    <input type="checkbox" v-model="userForm.enabled" class="rounded" /> 启用（禁用将立即失效其登录会话）
+                  </label>
+                </div>
+                <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2">
+                  <button @click="userFormVisible = false"
+                    class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">取消</button>
+                  <button @click="saveUser"
+                    class="px-4 py-2 bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-medium rounded-lg transition">{{ userForm.id ? '保存' : '创建' }}</button>
+                </div>
+              </div>
+            </div>
+          </div>
+
           <div v-if="sysSection === 'params'">
             <!-- mssql 查询超时 / 抽取重试 -->
             <div class="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 shadow-sm p-5">
@@ -4980,11 +5088,11 @@
 
     <!-- ==================== 修改密码弹窗 ==================== -->
     <div v-if="pwdVisible" class="fixed inset-0 z-50 flex items-center justify-center p-4">
-      <div class="absolute inset-0 bg-black/50" @click="pwdVisible = false"></div>
+      <div class="absolute inset-0 bg-black/50" @click="!mustChangePwd && (pwdVisible = false)"></div>
       <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-md border border-slate-200 dark:border-slate-800">
         <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
-          <h3 class="font-semibold text-slate-900 dark:text-white">修改密码</h3>
-          <button @click="pwdVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+          <h3 class="font-semibold text-slate-900 dark:text-white">修改密码<span v-if="mustChangePwd" class="ml-2 text-xs font-normal text-amber-500">首次登录请修改初始密码</span></h3>
+          <button v-if="!mustChangePwd" @click="pwdVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
         </div>
         <div class="p-6 space-y-4">
           <div>
@@ -5011,7 +5119,7 @@
           </p>
         </div>
         <div class="px-6 py-4 border-t border-slate-100 dark:border-slate-800 flex justify-end gap-2.5">
-          <button @click="pwdVisible = false"
+          <button v-if="!mustChangePwd" @click="pwdVisible = false"
             class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">
             取消
           </button>
@@ -5044,9 +5152,21 @@
         const authed = ref(false);
         const authInitialized = ref(false);
         const authUser = ref('');
+        const authEmpNo = ref('');
+        const authIsAdmin = ref(true);       // 管理员 / 普通用户（驱动导航与按钮门控）
+        const authUserId = ref(null);
+        const mustChangePwd = ref(false);    // 普通用户首次登录强制改密
         const authBusy = ref(false);
         const authError = ref('');
         const authForm = ref({ username: 'admin', password: '', passwordConfirm: '' });
+
+        // 归属操作权限：管理员或数据创建人（created_by）可操作；公共（NULL）普通用户只读
+        const canOp = (item) => authIsAdmin.value
+          || (item && item.created_by != null && item.created_by === authUserId.value);
+        const ownerBadge = (item) => {
+          if (!item || item.created_by == null) return '公共';
+          return `${item.owner_emp_no || ''} ${item.owner_name || ''}`.trim() || '公共';
+        };
 
         // 应用版本号（VERSION 文件 → /api/version，与 git tag 同源；仅用户要求时升版）
         const appVersion = ref('');
@@ -5064,11 +5184,16 @@
             authInitialized.value = !!data.initialized;
             authed.value = !!data.logged_in;
             authUser.value = data.username || '';
+            authEmpNo.value = data.emp_no || '';
+            authIsAdmin.value = data.is_admin !== false;
+            authUserId.value = data.user_id ?? null;
+            mustChangePwd.value = !!data.must_change_password;
           } catch (e) {
             authError.value = '无法连接服务，请稍后重试';
           } finally {
             authChecked.value = true;
             if (authed.value) loadAll();
+            if (mustChangePwd.value) pwdVisible.value = true;   // 首次登录强制改密
           }
         };
 
@@ -5106,8 +5231,9 @@
             authUser.value = data.username;
             authed.value = true;
             authInitialized.value = true;
+            authIsAdmin.value = data.is_admin !== false;
             authForm.value = { username: data.username, password: '', passwordConfirm: '' };
-            loadAll();
+            await checkAuth();   // 拉取完整身份（user_id / must_change_password）后 loadAll
           } catch (e) {
             authError.value = '网络异常，请稍后重试';
           } finally {
@@ -5158,6 +5284,7 @@
               return;
             }
             pwdVisible.value = false;
+            mustChangePwd.value = false;
             alert('密码修改成功，其他登录会话已失效');
           } catch (e) {
             pwdError.value = '网络异常，请稍后重试';
@@ -7064,6 +7191,68 @@
           sysSection.value = s;
           if (s === 'git') loadGitConfig();
           if (s === 'params') loadSysParams();
+          if (s === 'users') loadUsers();
+        };
+
+        // --- 用户管理（仅管理员：工号登录、初始密码=工号、首次强制改密） ---
+        const appUsers = ref([]);
+        const userFormVisible = ref(false);
+        const userForm = ref({ id: null, emp_no: '', username: '', password: '', enabled: true });
+        const loadUsers = async () => {
+          try {
+            const res = await fetch('/api/users');
+            appUsers.value = res.ok ? await res.json() : [];
+          } catch (e) { appUsers.value = []; }
+        };
+        const openCreateUser = () => {
+          userForm.value = { id: null, emp_no: '', username: '', password: '', enabled: true };
+          userFormVisible.value = true;
+        };
+        const openEditUser = (u) => {
+          userForm.value = { id: u.id, emp_no: u.emp_no, username: u.username, password: '', enabled: !!u.enabled };
+          userFormVisible.value = true;
+        };
+        const saveUser = async () => {
+          const f = userForm.value;
+          if (!f.emp_no.trim() || !f.username.trim()) return alert('工号与用户名不能为空');
+          const isEdit = !!f.id;
+          try {
+            const res = await fetch(isEdit ? `/api/users/${f.id}` : '/api/users', {
+              method: isEdit ? 'PUT' : 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(isEdit
+                ? { username: f.username, enabled: f.enabled }
+                : { emp_no: f.emp_no, username: f.username, password: f.password }),
+            });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) return alert((d && typeof d.detail === 'string') ? d.detail : '保存失败');
+            userFormVisible.value = false;
+            await loadUsers();
+          } catch (e) { alert('保存失败: ' + e); }
+        };
+        const resetUserPwd = async (u) => {
+          if (!confirm(`重置用户 ${u.emp_no}（${u.username}）的密码为工号？\n该用户下次登录需修改密码，现有会话将失效。`)) return;
+          const res = await fetch(`/api/users/${u.id}/reset-password`, {
+            method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}',
+          });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) return alert((d && typeof d.detail === 'string') ? d.detail : '重置失败');
+          await loadUsers();
+        };
+        const toggleUserEnabled = async (u) => {
+          const res = await fetch(`/api/users/${u.id}`, {
+            method: 'PUT', headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ username: u.username, enabled: !u.enabled }),
+          });
+          if (!res.ok) { const d = await res.json().catch(() => ({})); return alert((d && typeof d.detail === 'string') ? d.detail : '操作失败'); }
+          await loadUsers();
+        };
+        const deleteUser = async (u) => {
+          if (!confirm(`删除用户 ${u.emp_no}（${u.username}）？\n其创建的连接/任务将转为公共（只读），登录会话立即失效。`)) return;
+          const res = await fetch(`/api/users/${u.id}`, { method: 'DELETE' });
+          const d = await res.json().catch(() => ({}));
+          if (!res.ok) return alert((d && typeof d.detail === 'string') ? d.detail : '删除失败');
+          await loadUsers();
         };
 
         // --- Git 同步设置（系统管理页，写入 .env） ---
@@ -7154,6 +7343,8 @@
 
         // --- 数据比对（公共 Data Diff） ---
         const diffDefs = ref([]);
+        // 比对定义操作权限（归属判定，管理员或创建人可操作）
+        const diffDefOwned = (id) => canOp((diffDefs.value || []).find(x => x.id === id) || {});
         const diffRuns = ref([]);
         const diffConns = ref([]);
         const diffFileConns = ref([]);
@@ -9303,7 +9494,10 @@
 
         return {
           isDark, toggleDark, activeMenu, selectedTaskId, taskTab,
-          authChecked, authed, authInitialized, authUser, authBusy, authError, authForm,
+          authChecked, authed, authInitialized, authUser, authEmpNo, authIsAdmin, authUserId, mustChangePwd,
+          canOp, ownerBadge, appUsers, userFormVisible, userForm, openCreateUser, openEditUser, saveUser,
+          resetUserPwd, toggleUserEnabled, deleteUser, diffDefOwned,
+          authBusy, authError, authForm,
           submitAuth, logout,
           pwdVisible, pwdSaving, pwdError, pwdForm, openPwdDialog, savePassword,
           connections, tasks, currentTask, currentRuns,

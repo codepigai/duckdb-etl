@@ -122,6 +122,13 @@
 ## 6. 元数据库表（meta.db）
 
 - `connections`：连接（role=source/target、type、dsn 占位符模板、schema_name、env_prefix、enabled）
+- `app_users` / `auth_sessions`：**用户管理**（工号登录、初始密码=工号、首次强制改密；
+  会话带 user_id/is_admin）；归属列 `created_by` 散布于 connections/tasks/transform_tasks/
+  diff_definitions（NULL=公共，普通用户只读）——权限逻辑集中在 **backend/authutil.py**
+  （api_identity：无 Cookie=调度豁免、坏 Cookie=401；require_owner/require_admin/owner_fields），
+  管理模块（/api/system、/api/lake*、/api/users、/api/transform/lineage）由 main 的中间件按
+  Cookie 身份拦截（非管理员 403）；`/api/backup/*`、Git 配置/全量同步、资产删除为管理员专属；
+  看板 /api/dashboard/overview 普通用户只统计自己的任务（performance 仍全局）
 - `tasks`：任务（name、description、source_id、target_id、last_status、last_run_at）
 - `task_tables`：表配置（src/dst_table、mode、pk_cols JSON、cursor_col、lookback_minutes、columns JSON、description、enabled）
 - `task_runs` / `task_run_details`：运行批次与单表明细（含日志、水位线、行数、耗时、错误）

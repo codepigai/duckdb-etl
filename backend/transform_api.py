@@ -12,13 +12,14 @@ import time
 import threading
 import duckdb
 from datetime import datetime
-from fastapi import APIRouter, HTTPException, BackgroundTasks, Request
+from fastapi import APIRouter, HTTPException, BackgroundTasks, Cookie, Request
 from fastapi.responses import HTMLResponse
 from pydantic import BaseModel
 from backend.models import get_db
 from backend import transform_engine as te
 from backend import transform_git as tg
 from backend import assets as bassets
+from backend.authutil import api_identity, require_owner, require_admin, owner_fields, AUTH_COOKIE
 
 router = APIRouter(prefix="/api/transform", tags=["transform"])
 
@@ -184,6 +185,15 @@ def _task_row(task_id: int):
         return dict(row) if row else None
     finally:
         db.close()
+
+
+def _require_task_owner(task_id: int, session: str):
+    """归属校验并返回任务行（管理员 / 无 Cookie 调度放行；普通用户仅自己）"""
+    row = _task_row(task_id)
+    if not row:
+        raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
+    require_owner(api_identity(session), row.get("created_by"))
+    return row
 
 
 def _dump_config(cfg: dict) -> dict:
@@ -497,7 +507,7 @@ def _snapshot_to_req(cfg: dict) -> TaskReq:
         sources=sources, models=models)
 
 
-def _save_task(task_id: int, req: TaskReq, cfg: dict):
+def _save_task(task_id: int, req: TaskReq, cfg: dict, created_by=None):
     """整体保存（事务内替换 sources/models），成功后记录版本快照"""
     db = get_db()
     try:
@@ -512,10 +522,10 @@ def _save_task(task_id: int, req: TaskReq, cfg: dict):
             db.execute("DELETE FROM transform_models WHERE task_id = ?", (task_id,))
         else:
             cur = db.execute(
-                "INSERT INTO transform_tasks (name, description, doc_text, enabled, resources, prerequisites) "
-                "VALUES (?, ?, ?, ?, ?, ?)",
+                "INSERT INTO transform_tasks (name, description, doc_text, enabled, resources, prerequisites, created_by) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?)",
                 (req.name, req.description, req.doc_text or "", 1 if req.enabled else 0,
-                 json.dumps(req.resources or {}, ensure_ascii=False), prereqs_json))
+                 json.dumps(req.resources or {}, ensure_ascii=False), prereqs_json, created_by))
             task_id = cur.lastrowid
         for s in cfg["sources"]:
             descs = json.loads(s.get("column_descriptions") or "{}")
@@ -572,6 +582,7 @@ def list_transform_tasks():
         out = []
         for t in tasks:
             item = _dump_config(te.load_task_config(t["id"]))
+            item.update(owner_fields(t.get("created_by")))
             last = db.execute(
                 "SELECT id, status, started_at, finished_at, duration, rows_written FROM transform_runs "
                 "WHERE task_id = ? ORDER BY id DESC LIMIT 1", (t["id"],)).fetchone()
@@ -583,7 +594,7 @@ def list_transform_tasks():
 
 
 @router.post("/tasks")
-def create_transform_task(req: TaskReq):
+def create_transform_task(req: TaskReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     cfg = _req_to_cfg(req)
     try:
         te.validate_config(cfg)
@@ -591,7 +602,8 @@ def create_transform_task(req: TaskReq):
         _check_prereqs(cfg)
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    task_id = _save_task(0, req, cfg)
+    ident = api_identity(session)
+    task_id = _save_task(0, req, cfg, created_by=(ident["user_id"] if ident and not ident["is_admin"] else None))
     return {"id": task_id, "message": f"转换任务 #{task_id} 创建成功"}
 
 
@@ -601,11 +613,14 @@ def get_transform_task(task_id: int):
         cfg = te.load_task_config(task_id)
     except ValueError as e:
         raise HTTPException(status_code=404, detail=str(e))
-    return _dump_config(cfg)
+    out = _dump_config(cfg)
+    out.update(owner_fields(cfg["task"].get("created_by")))
+    return out
 
 
 @router.put("/tasks/{task_id}")
-def update_transform_task(task_id: int, req: TaskReq):
+def update_transform_task(task_id: int, req: TaskReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    _require_task_owner(task_id, session)
     if not _task_row(task_id):
         raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
     cfg = _req_to_cfg(req, task_id)
@@ -620,7 +635,8 @@ def update_transform_task(task_id: int, req: TaskReq):
 
 
 @router.delete("/tasks/{task_id}")
-def delete_transform_task(task_id: int):
+def delete_transform_task(task_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    _require_task_owner(task_id, session)
     if not _task_row(task_id):
         raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
     with _guard_lock:
@@ -672,9 +688,11 @@ def delete_transform_task(task_id: int):
 # ---------------------------------------------------------------------------
 
 @router.post("/tasks/{task_id}/validate")
-def validate_transform_task(task_id: int, req: TaskReq | None = None):
+def validate_transform_task(task_id: int, req: TaskReq | None = None,
+                            session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """深度校验：结构 + SQL 安全 + 空数据预执行（语法/绑定/引用错误在此全部暴露）。
     不拉源数据、不碰目标库，返回每个模型的输出列清单"""
+    _require_task_owner(task_id, session)
     try:
         if req is not None:
             cfg = _req_to_cfg(req, task_id)
@@ -694,9 +712,11 @@ def validate_transform_task(task_id: int, req: TaskReq | None = None):
 
 
 @router.post("/tasks/{task_id}/preview")
-def preview_transform_task(task_id: int, req: PreviewReq = PreviewReq()):
+def preview_transform_task(task_id: int, req: PreviewReq = PreviewReq(),
+                           session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """只读预览：指定模型的样例数据（LIMIT），独立小资源会话，绝不写目标库。
     上游模型正常计算并可被引用，但不发布"""
+    _require_task_owner(task_id, session)
     try:
         if req.config is not None:
             cfg = _req_to_cfg(req.config, task_id)
@@ -713,8 +733,9 @@ def preview_transform_task(task_id: int, req: PreviewReq = PreviewReq()):
 
 
 def _do_trigger(task_id: int, background_tasks: BackgroundTasks | None,
-                wait: bool, trigger: str, force: bool):
-    """触发执行（POST / GET 共用）：配置校验 → 限流/并发闸 → 同步或后台执行"""
+                wait: bool, trigger: str, force: bool, session: str = ""):
+    """触发执行（POST / GET 共用）：归属校验 → 配置校验 → 限流/并发闸 → 同步或后台执行"""
+    _require_task_owner(task_id, session)
     try:
         cfg = te.load_task_config(task_id)
         te.validate_config(cfg)
@@ -740,9 +761,10 @@ def _do_trigger(task_id: int, background_tasks: BackgroundTasks | None,
 
 @router.post("/tasks/{task_id}/run")
 def trigger_transform_task(task_id: int, background_tasks: BackgroundTasks,
-                           wait: bool = False, trigger: str = "API", force: bool = False):
+                           wait: bool = False, trigger: str = "API", force: bool = False,
+                           session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """触发转换任务：wait=true 同步执行（Rust 调度平台），否则后台执行（Web 按钮）"""
-    return _do_trigger(task_id, background_tasks, wait, trigger, force)
+    return _do_trigger(task_id, background_tasks, wait, trigger, force, session=session)
 
 
 def _run_page(task_id: int, detail, ok: bool) -> str:
@@ -824,13 +846,14 @@ def _run_page(task_id: int, detail, ok: bool) -> str:
 
 @router.get("/tasks/{task_id}/run")
 def trigger_transform_task_get(task_id: int, request: Request, background_tasks: BackgroundTasks,
-                               wait: bool = False, trigger: str = "API", force: bool = False):
+                               wait: bool = False, trigger: str = "API", force: bool = False,
+                               session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """GET 触发入口：供 Superset 等看板用 markdown <a href=".../run?wait=true"> 直接点击更新数据。
     浏览器（Accept: text/html）返回可读结果页，其余客户端返回与 POST 相同的 JSON"""
     if "text/html" not in (request.headers.get("accept") or "").lower():
-        return _do_trigger(task_id, background_tasks, wait, trigger, force)
+        return _do_trigger(task_id, background_tasks, wait, trigger, force, session=session)
     try:
-        res = _do_trigger(task_id, background_tasks, wait, trigger, force)
+        res = _do_trigger(task_id, background_tasks, wait, trigger, force, session=session)
     except HTTPException as e:
         return HTMLResponse(_run_page(task_id, e.detail, ok=False), status_code=200)
     started = isinstance(res, dict) and "message" in res and "run_id" not in res
@@ -838,8 +861,11 @@ def trigger_transform_task_get(task_id: int, request: Request, background_tasks:
 
 
 @router.post("/runs/{run_id}/cancel")
-def cancel_transform_run(run_id: int):
+def cancel_transform_run(run_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """取消运行：中断执行中的语句（发布阶段同样中断，事务保证不留部分发布）"""
+    run = _run_row(run_id)
+    if run:
+        _require_task_owner(run["task_id"], session)
     if te.cancel_run(run_id):
         return {"message": f"运行 #{run_id} 取消请求已发送"}
     raise HTTPException(status_code=404, detail=f"运行 #{run_id} 不在执行中（可能已结束）")
@@ -1029,9 +1055,11 @@ def run_lake_data(run_id: int, view: str = "", model_key: str = "", version: int
 
 
 @router.delete("/runs/{run_id}")
-def delete_transform_run(run_id: int):
-    if not _run_row(run_id):
+def delete_transform_run(run_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    run = _run_row(run_id)
+    if not run:
         raise HTTPException(status_code=404, detail=f"运行 ID={run_id} 不存在")
+    _require_task_owner(run["task_id"], session)
     db = get_db()
     try:
         db.execute("DELETE FROM transform_step_runs WHERE run_id = ?", (run_id,))
@@ -1044,7 +1072,8 @@ def delete_transform_run(run_id: int):
 
 
 @router.delete("/tasks/{task_id}/runs")
-def clear_transform_runs(task_id: int):
+def clear_transform_runs(task_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    _require_task_owner(task_id, session)
     if not _task_row(task_id):
         raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
     db = get_db()
@@ -1111,8 +1140,9 @@ def get_transform_version(task_id: int, version: int):
 
 
 @router.post("/tasks/{task_id}/versions/{version}/restore")
-def restore_transform_version(task_id: int, version: int):
+def restore_transform_version(task_id: int, version: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """回滚到历史版本（作为新版本保存，历史不丢失）"""
+    _require_task_owner(task_id, session)
     if not _task_row(task_id):
         raise HTTPException(status_code=404, detail=f"转换任务 ID={task_id} 不存在")
     db = get_db()
@@ -1143,7 +1173,8 @@ def restore_transform_version(task_id: int, version: int):
 # ---------------------------------------------------------------------------
 
 @router.get("/git/config")
-def get_git_config():
+def get_git_config(session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
     c = tg.git_config()
     return {"repo_url": c["repo_url"], "username": c["username"], "branch": c["branch"],
             "token_set": bool(c["token"]), "export_dir": tg.EXPORT_ROOT,
@@ -1152,7 +1183,8 @@ def get_git_config():
 
 
 @router.put("/git/config")
-def set_git_config(req: GitConfigReq):
+def set_git_config(req: GitConfigReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
     """Git 同步配置写入 .env（GIT_REPO_URL / GIT_USERNAME / GIT_TOKEN / GIT_BRANCH）"""
     from dotenv import set_key
     if not os.path.exists(".env"):
@@ -1167,8 +1199,10 @@ def set_git_config(req: GitConfigReq):
 
 
 @router.post("/tasks/{task_id}/git-sync")
-def git_sync_task(task_id: int, req: GitSyncReq = GitSyncReq()):
+def git_sync_task(task_id: int, req: GitSyncReq = GitSyncReq(),
+                  session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """手动同步该任务的 SQL 资产到 Git（导出 + commit + push）"""
+    _require_task_owner(task_id, session)
     try:
         cfg = te.load_task_config(task_id)
         te.validate_config(cfg)     # 同步前校验，避免把坏配置推上仓库
@@ -1179,7 +1213,8 @@ def git_sync_task(task_id: int, req: GitSyncReq = GitSyncReq()):
 
 
 @router.post("/git/sync-all")
-def git_sync_all(req: GitSyncReq = GitSyncReq()):
+def git_sync_all(req: GitSyncReq = GitSyncReq(), session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))   # 全量同步涉及所有任务，仅管理员
     """手动同步全部转换任务的 SQL 资产到 Git"""
     db = get_db()
     try:
@@ -1336,7 +1371,8 @@ def update_asset(asset_id: int, req: AssetReq):
 
 
 @router.delete("/assets/{asset_id}")
-def delete_asset(asset_id: int):
+def delete_asset(asset_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))   # 资产管理仅管理员（普通用户界面不可见）
     """删除资产 = 取消与转换任务的关联：
     字典说明回写到各引用输入（覆盖优先不丢信息）→ 解除引用 → 删资产。
     MODEL 资产删除后，产出任务下次保存时会重新登记"""

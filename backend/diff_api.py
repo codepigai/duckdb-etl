@@ -16,13 +16,14 @@ unsupported_capability / expired_snapshot / resource_limit / not_found
 import json
 import os
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Cookie
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from backend.models import get_db
 from backend import diff_engine as de
 from backend.diff_dataset import DiffError
+from backend.authutil import api_identity, require_owner, owner_fields, AUTH_COOKIE
 
 router = APIRouter(prefix="/api/diff", tags=["diff"])
 
@@ -204,12 +205,13 @@ def list_definitions():
     db.row_factory = None
     rows = db.execute(
         "SELECT id, name, owner, revision, left_ref_json, right_ref_json, rules_json, "
-        "group_by_json, updated_at FROM diff_definitions ORDER BY id DESC").fetchall()
+        "group_by_json, updated_at, created_by FROM diff_definitions ORDER BY id DESC").fetchall()
     db.close()
     out = []
     for r in rows:
         d = dict(zip(("id", "name", "owner", "revision", "left_ref", "right_ref",
-                      "rules", "group_by", "updated_at"), r))
+                      "rules", "group_by", "updated_at", "created_by"), r))
+        d.update(owner_fields(d.get("created_by")))
         for k in ("left_ref", "right_ref", "rules", "group_by"):
             try:
                 d[k] = json.loads(d[k] or "{}")
@@ -220,27 +222,31 @@ def list_definitions():
 
 
 @router.post("/definitions")
-def create_definition(req: DefinitionReq):
+def create_definition(req: DefinitionReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    ident = api_identity(session)
     db = get_db()
     cur = db.execute(
         "INSERT INTO diff_definitions (name, left_ref_json, right_ref_json, rules_json, "
-        "group_by_json, owner, revision, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?)",
+        "group_by_json, owner, revision, created_at, updated_at, created_by) VALUES (?, ?, ?, ?, ?, ?, 1, ?, ?, ?)",
         (req.name, json.dumps(req.left_ref, ensure_ascii=False),
          json.dumps(req.right_ref, ensure_ascii=False),
          json.dumps(req.rules, ensure_ascii=False),
          json.dumps(req.group_by, ensure_ascii=False), req.owner,
-         _now(), _now()))
+         _now(), _now(),
+         ident["user_id"] if ident and not ident["is_admin"] else None))
     db.commit()
     db.close()
     return {"id": cur.lastrowid, "message": "比对定义已保存"}
 
 
 @router.put("/definitions/{def_id}")
-def update_definition(def_id: int, req: DefinitionReq):
+def update_definition(def_id: int, req: DefinitionReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
-    if not db.execute("SELECT id FROM diff_definitions WHERE id = ?", (def_id,)).fetchone():
+    row = db.execute("SELECT created_by FROM diff_definitions WHERE id = ?", (def_id,)).fetchone()
+    if not row:
         db.close()
         raise HTTPException(status_code=404, detail="比对定义不存在")
+    require_owner(api_identity(session), row["created_by"])
     db.execute(
         "UPDATE diff_definitions SET name = ?, left_ref_json = ?, right_ref_json = ?, "
         "rules_json = ?, group_by_json = ?, owner = ?, revision = revision + 1, updated_at = ? "
@@ -255,8 +261,13 @@ def update_definition(def_id: int, req: DefinitionReq):
 
 
 @router.delete("/definitions/{def_id}")
-def delete_definition(def_id: int):
+def delete_definition(def_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
+    row = db.execute("SELECT created_by FROM diff_definitions WHERE id = ?", (def_id,)).fetchone()
+    if not row:
+        db.close()
+        raise HTTPException(status_code=404, detail="比对定义不存在")
+    require_owner(api_identity(session), row["created_by"])
     db.execute("DELETE FROM diff_definitions WHERE id = ?", (def_id,))
     db.commit()
     db.close()

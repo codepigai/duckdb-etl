@@ -1,6 +1,6 @@
 import json
 from fastapi import FastAPI, BackgroundTasks, Cookie, HTTPException, Query, Request, Response
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 from starlette.middleware.base import BaseHTTPMiddleware
@@ -39,6 +39,20 @@ class PrettyJSONMiddleware(BaseHTTPMiddleware):
 
 app = FastAPI(title="DuckDB Sync Engine")
 app.add_middleware(PrettyJSONMiddleware)
+
+
+@app.middleware("http")
+async def admin_module_guard(request, call_next):
+    """管理模块门禁：系统管理 / 湖仓管理 / 用户管理 / 血缘（数据资产）仅管理员可见。
+    带 Cookie 的非管理员请求 403（页面隐藏之外的双保险）；
+    无 Cookie（调度平台 / 外部脚本）保持既有行为不受影响"""
+    path = request.url.path
+    if (path.startswith(("/api/system", "/api/lake", "/api/lakes", "/api/users", "/api/transform/lineage"))
+            and request.cookies.get(AUTH_COOKIE)):
+        ident = session_identity(request.cookies.get(AUTH_COOKIE, ""))
+        if not ident or not ident["is_admin"]:
+            return JSONResponse({"detail": "需要管理员权限"}, status_code=403)
+    return await call_next(request)
 # 静态资源（前端 vendor 依赖：Vue / Tailwind，本地化后不依赖外网 CDN）
 app.mount("/static", StaticFiles(directory="backend/static"), name="static")
 
@@ -281,57 +295,27 @@ def index():
     return FileResponse("backend/static/index.html")
 
 # --- 登录认证 API（仅保护 Web 控制台页面，业务 API 保持无鉴权供外部调度平台调用） ---
-AUTH_COOKIE = "duckdb_engine_session"
-SESSION_TTL = 7 * 24 * 3600      # 会话有效期 7 天
-PBKDF2_ITERATIONS = 120_000
-MIN_PWD_LEN = 6
+# 认证/权限辅助（backend/authutil.py 为单一来源，transform_api / diff_api 等共用）
+from backend.authutil import (   # noqa: E402
+    AUTH_COOKIE, SESSION_TTL, PBKDF2_ITERATIONS, MIN_PWD_LEN,
+    hash_password, verify_password, session_identity, session_user,
+    api_identity, require_owner, require_admin, owner_fields,
+)
 
 
-def hash_password(password: str) -> str:
-    salt = secrets.token_hex(16)
-    digest = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), PBKDF2_ITERATIONS)
-    return f"pbkdf2_sha256${PBKDF2_ITERATIONS}${salt}${digest.hex()}"
-
-
-def verify_password(password: str, stored: str) -> bool:
-    try:
-        algo, iters, salt, digest = stored.split("$")
-        if algo != "pbkdf2_sha256":
-            return False
-        calc = hashlib.pbkdf2_hmac("sha256", password.encode("utf-8"), bytes.fromhex(salt), int(iters))
-        return hmac.compare_digest(calc.hex(), digest)
-    except Exception:
-        return False
-
-
-def create_session() -> str:
+def create_session(is_admin: bool = True, user_id: int | None = None) -> str:
     """创建登录会话，返回明文令牌（仅通过 HttpOnly Cookie 下发，库里只存哈希）"""
     token = secrets.token_urlsafe(32)
     now = int(time.time())
     db = get_db()
     db.execute("DELETE FROM auth_sessions WHERE expires_at <= ?", (now,))
-    db.execute("INSERT INTO auth_sessions (token_hash, created_at, expires_at) VALUES (?, ?, ?)",
-               (hashlib.sha256(token.encode("utf-8")).hexdigest(), now, now + SESSION_TTL))
+    db.execute("INSERT INTO auth_sessions (token_hash, created_at, expires_at, user_id, is_admin) "
+               "VALUES (?, ?, ?, ?, ?)",
+               (hashlib.sha256(token.encode("utf-8")).hexdigest(), now, now + SESSION_TTL,
+                user_id, 1 if is_admin else 0))
     db.commit()
     db.close()
     return token
-
-
-def session_user(token: str) -> str | None:
-    """校验会话令牌，有效返回登录用户名，无效/过期返回 None"""
-    if not token:
-        return None
-    token_hash = hashlib.sha256(token.encode("utf-8")).hexdigest()
-    db = get_db()
-    row = db.execute("SELECT expires_at FROM auth_sessions WHERE token_hash = ?", (token_hash,)).fetchone()
-    if not row or row["expires_at"] <= int(time.time()):
-        db.execute("DELETE FROM auth_sessions WHERE token_hash = ?", (token_hash,))
-        db.commit()
-        db.close()
-        return None
-    admin = db.execute("SELECT username FROM admin_user WHERE id = 1").fetchone()
-    db.close()
-    return admin["username"] if admin else None
 
 
 def set_session_cookie(response: Response, token: str):
@@ -357,15 +341,19 @@ class ChangePwdReq(BaseModel):
 
 @app.get("/api/auth/status")
 def auth_status(session: str = Cookie(default="", alias=AUTH_COOKIE)):
-    """登录状态（前端启动时调用）：是否已初始化管理员、当前是否已登录"""
+    """登录状态（前端启动时调用）：是否已初始化管理员、当前登录身份与权限"""
     db = get_db()
     admin = db.execute("SELECT username FROM admin_user WHERE id = 1").fetchone()
     db.close()
-    user = session_user(session)
+    ident = session_identity(session)
     return {
         "initialized": admin is not None,
-        "logged_in": user is not None,
-        "username": user or (admin["username"] if admin else ""),
+        "logged_in": ident is not None,
+        "username": (ident or {}).get("username") or (admin["username"] if admin else ""),
+        "emp_no": (ident or {}).get("emp_no", ""),
+        "is_admin": bool(ident["is_admin"]) if ident else True,
+        "user_id": (ident or {}).get("user_id"),
+        "must_change_password": bool((ident or {}).get("must_change_password")),
     }
 
 
@@ -397,18 +385,26 @@ def auth_setup(req: SetupReq, response: Response):
 
 @app.post("/api/auth/login")
 def auth_login(req: LoginReq, response: Response):
-    """管理员登录，成功后下发会话 Cookie"""
+    """登录：管理员用用户名，普通用户用工号（初始密码=工号）；成功后下发会话 Cookie"""
     db = get_db()
     admin = db.execute("SELECT username, password_hash FROM admin_user WHERE id = 1").fetchone()
+    ident = None
+    if (admin is not None
+            and hmac.compare_digest(req.username.strip(), admin["username"])
+            and verify_password(req.password, admin["password_hash"])):
+        ident = {"username": admin["username"], "is_admin": True, "user_id": None}
+    else:
+        u = db.execute("SELECT id, emp_no, username, password_hash, enabled FROM app_users WHERE emp_no = ?",
+                       (req.username.strip(),)).fetchone()
+        if u and u["enabled"] and hmac.compare_digest(req.username.strip(), u["emp_no"]) \
+                and verify_password(req.password, u["password_hash"]):
+            ident = {"username": u["username"], "is_admin": False, "user_id": u["id"]}
     db.close()
-    ok = (admin is not None
-          and hmac.compare_digest(req.username.strip(), admin["username"])
-          and verify_password(req.password, admin["password_hash"]))
-    if not ok:
+    if not ident:
         time.sleep(0.5)  # 简单防暴力破解
-        raise HTTPException(status_code=401, detail="用户名或密码错误")
-    set_session_cookie(response, create_session())
-    return {"username": admin["username"]}
+        raise HTTPException(status_code=401, detail="工号/用户名或密码错误")
+    set_session_cookie(response, create_session(is_admin=ident["is_admin"], user_id=ident["user_id"]))
+    return {"username": ident["username"], "is_admin": ident["is_admin"]}
 
 
 @app.post("/api/auth/logout")
@@ -426,24 +422,143 @@ def auth_logout(response: Response, session: str = Cookie(default="", alias=AUTH
 
 @app.post("/api/auth/password")
 def auth_change_password(req: ChangePwdReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
-    """修改管理员密码（需验证原密码），修改后其他会话全部失效"""
-    if not session_user(session):
+    """修改密码（管理员/普通用户通用，需验证原密码），修改后其他会话全部失效"""
+    ident = session_identity(session)
+    if not ident:
         raise HTTPException(status_code=401, detail="未登录")
     if len(req.new_password) < MIN_PWD_LEN:
         raise HTTPException(status_code=400, detail=f"新密码至少 {MIN_PWD_LEN} 位")
     db = get_db()
-    admin = db.execute("SELECT password_hash FROM admin_user WHERE id = 1").fetchone()
-    if not admin or not verify_password(req.old_password, admin["password_hash"]):
-        db.close()
-        raise HTTPException(status_code=400, detail="原密码不正确")
-    db.execute("UPDATE admin_user SET password_hash = ?, updated_at = ? WHERE id = 1",
-               (hash_password(req.new_password), time.strftime("%Y-%m-%d %H:%M:%S")))
+    if ident["is_admin"]:
+        row = db.execute("SELECT password_hash FROM admin_user WHERE id = 1").fetchone()
+        if not row or not verify_password(req.old_password, row["password_hash"]):
+            db.close()
+            raise HTTPException(status_code=400, detail="原密码不正确")
+        db.execute("UPDATE admin_user SET password_hash = ?, updated_at = ? WHERE id = 1",
+                   (hash_password(req.new_password), time.strftime("%Y-%m-%d %H:%M:%S")))
+    else:
+        row = db.execute("SELECT password_hash FROM app_users WHERE id = ?", (ident["user_id"],)).fetchone()
+        if not row or not verify_password(req.old_password, row["password_hash"]):
+            db.close()
+            raise HTTPException(status_code=400, detail="原密码不正确")
+        db.execute("UPDATE app_users SET password_hash = ?, must_change_password = 0 WHERE id = ?",
+                   (hash_password(req.new_password), ident["user_id"]))
     # 保留当前会话，其余会话作废
     cur_hash = hashlib.sha256(session.encode("utf-8")).hexdigest()
     db.execute("DELETE FROM auth_sessions WHERE token_hash != ?", (cur_hash,))
     db.commit()
     db.close()
     return {"ok": True}
+
+
+# --- 用户管理 API（仅管理员：工号登录、初始密码=工号、首次登录强制改密） ---
+class UserCreateReq(BaseModel):
+    emp_no: str
+    username: str
+    password: str = ""          # 留空 = 初始密码=工号
+
+
+class UserUpdateReq(BaseModel):
+    username: str = ""
+    enabled: bool = True
+
+
+class UserResetPwdReq(BaseModel):
+    password: str = ""          # 留空 = 重置为工号
+
+
+@app.get("/api/users")
+def list_users(session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
+    db = get_db()
+    try:
+        rows = db.execute("SELECT id, emp_no, username, enabled, must_change_password, created_at "
+                          "FROM app_users ORDER BY id").fetchall()
+        return [{**dict(r), "enabled": bool(r["enabled"]),
+                 "must_change_password": bool(r["must_change_password"])} for r in rows]
+    finally:
+        db.close()
+
+
+@app.post("/api/users")
+def create_user(req: UserCreateReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
+    emp_no = (req.emp_no or "").strip()
+    username = (req.username or "").strip()
+    if not emp_no or not username:
+        raise HTTPException(status_code=400, detail="工号与用户名不能为空")
+    pwd = req.password or emp_no      # 初始密码 = 工号（可短于最短长度；显式设置时才校验长度）
+    if req.password and len(pwd) < MIN_PWD_LEN:
+        raise HTTPException(status_code=400, detail=f"密码至少 {MIN_PWD_LEN} 位")
+    db = get_db()
+    try:
+        if db.execute("SELECT id FROM app_users WHERE emp_no = ?", (emp_no,)).fetchone():
+            raise HTTPException(status_code=409, detail=f"工号 {emp_no} 已存在")
+        cur = db.execute(
+            "INSERT INTO app_users (emp_no, username, password_hash, must_change_password, enabled, created_at) "
+            "VALUES (?, ?, ?, 1, 1, ?)",
+            (emp_no, username, hash_password(pwd), time.strftime("%Y-%m-%d %H:%M:%S")))
+        db.commit()
+        return {"id": cur.lastrowid, "message": f"用户 {emp_no}（{username}）创建成功，初始密码为{'工号' if not req.password else '所设密码'}"}
+    finally:
+        db.close()
+
+
+@app.put("/api/users/{user_id}")
+def update_user(user_id: int, req: UserUpdateReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
+    db = get_db()
+    try:
+        u = db.execute("SELECT * FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        db.execute("UPDATE app_users SET username = ?, enabled = ? WHERE id = ?",
+                   ((req.username or "").strip() or u["username"], 1 if req.enabled else 0, user_id))
+        if not req.enabled:   # 禁用即清会话
+            db.execute("DELETE FROM auth_sessions WHERE user_id = ? AND is_admin = 0", (user_id,))
+        db.commit()
+        return {"id": user_id, "message": "用户已更新"}
+    finally:
+        db.close()
+
+
+@app.post("/api/users/{user_id}/reset-password")
+def reset_user_password(user_id: int, req: UserResetPwdReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    require_admin(api_identity(session))
+    db = get_db()
+    try:
+        u = db.execute("SELECT * FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        pwd = req.password or u["emp_no"]
+        if req.password and len(pwd) < MIN_PWD_LEN:
+            raise HTTPException(status_code=400, detail=f"密码至少 {MIN_PWD_LEN} 位")
+        db.execute("UPDATE app_users SET password_hash = ?, must_change_password = 1 WHERE id = ?",
+                   (hash_password(pwd), user_id))
+        db.execute("DELETE FROM auth_sessions WHERE user_id = ? AND is_admin = 0", (user_id,))
+        db.commit()
+        return {"message": f"用户 {u['emp_no']} 密码已重置" + ("" if req.password else "为工号")} 
+    finally:
+        db.close()
+
+
+@app.delete("/api/users/{user_id}")
+def delete_user(user_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """删除用户：其创建的连接/任务转公共（created_by 置 NULL），会话作废"""
+    require_admin(api_identity(session))
+    db = get_db()
+    try:
+        u = db.execute("SELECT * FROM app_users WHERE id = ?", (user_id,)).fetchone()
+        if not u:
+            raise HTTPException(status_code=404, detail="用户不存在")
+        for tbl in ("connections", "tasks", "transform_tasks", "diff_definitions"):
+            db.execute(f"UPDATE {tbl} SET created_by = NULL WHERE created_by = ?", (user_id,))
+        db.execute("DELETE FROM auth_sessions WHERE user_id = ? AND is_admin = 0", (user_id,))
+        db.execute("DELETE FROM app_users WHERE id = ?", (user_id,))
+        db.commit()
+        return {"message": f"用户 {u['emp_no']}（{u['username']}）已删除，其数据转为公共"}
+    finally:
+        db.close()
 
 # --- 连接管理 API ---
 @app.get("/api/connections")
@@ -462,6 +577,7 @@ def list_connections(enabled_only: bool = False):
             "type": r["type"],
             "enabled": bool(r["enabled"]),
             **conn_display(r),
+            **owner_fields(r["created_by"]),
             "usage": conn_usage(db, r["id"]),
         }
         if r["type"] == "file":
@@ -478,6 +594,7 @@ def list_tasks():
     db = get_db()
     tasks = [dict(r) for r in db.execute("SELECT * FROM tasks").fetchall()]
     for t in tasks:
+        t.update(owner_fields(t.get("created_by")))
         tbls = db.execute("SELECT * FROM task_tables WHERE task_id = ?", (t["id"],)).fetchall()
         t["tables"] = [
             {
@@ -546,10 +663,12 @@ def _run_guarded(func, task_id: int, st: dict, **kwargs):
 # --- 触发同步 API（供 Rust 调度平台 & Web 手动触发） ---
 @app.post("/api/tasks/{task_id}/run")
 def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = False, trigger: str = "API",
-                 force: bool = False, table_id: int | None = None):
+                 force: bool = False, table_id: int | None = None,
+                 session: str = Cookie(default="", alias=AUTH_COOKIE)):
     # 前置校验任务存在（两种触发模式统一）；table_id 非空时校验表配置归属与启用状态
     db = get_db()
-    exists = db.execute("SELECT 1 FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    exists = db.execute("SELECT created_by FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    require_owner(api_identity(session), exists["created_by"] if exists else None)
     if exists and table_id:
         tbl = db.execute(
             "SELECT enabled FROM task_tables WHERE id = ? AND task_id = ?", (table_id, task_id)
@@ -581,15 +700,17 @@ def trigger_task(task_id: int, background_tasks: BackgroundTasks, wait: bool = F
 # --- CCI 索引重组子任务（仅 SQL Server 目标库，可单独调用 / 单独看日志） ---
 @app.post("/api/tasks/{task_id}/reorg")
 def trigger_reorg(task_id: int, background_tasks: BackgroundTasks,
-                  wait: bool = False, trigger: str = "API", table_id: int | None = None, force: bool = False):
+                  wait: bool = False, trigger: str = "API", table_id: int | None = None, force: bool = False,
+                  session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
     row = db.execute(
-        "SELECT c.type AS target_type FROM tasks t JOIN connections c ON c.id = t.target_id WHERE t.id = ?",
+        "SELECT c.type AS target_type, t.created_by FROM tasks t JOIN connections c ON c.id = t.target_id WHERE t.id = ?",
         (task_id,),
     ).fetchone()
     db.close()
     if not row:
         raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
+    require_owner(api_identity(session), row["created_by"])
     if row["target_type"] != "mssql":
         raise HTTPException(status_code=400, detail="CCI 索引重组仅支持 SQL Server 目标库")
 
@@ -662,7 +783,7 @@ def clear_runs(task_id: int):
 
 
 @app.delete("/api/tasks/{task_id}")
-def delete_task(task_id: int):
+def delete_task(task_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """删除同步任务：连带表配置与全部运行历史（不可恢复）。
     正在运行或被转换任务（前置任务 / 输入上游关联）引用时拒绝（409）"""
     db = get_db()
@@ -670,6 +791,7 @@ def delete_task(task_id: int):
         task = db.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
         if not task:
             raise HTTPException(status_code=404, detail=f"任务 ID={task_id} 不存在")
+        require_owner(api_identity(session), task["created_by"])
     finally:
         db.close()
     # 运行中禁止删除（与触发限流共用槽位状态）
@@ -728,8 +850,11 @@ class ToggleTableReq(BaseModel):
     enabled: bool
 
 @app.patch("/api/task-tables/{table_id}")
-def toggle_table(table_id: int, req: ToggleTableReq):
+def toggle_table(table_id: int, req: ToggleTableReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
+    owner = db.execute("SELECT t.created_by FROM task_tables tt JOIN tasks t ON t.id = tt.task_id "
+                       "WHERE tt.id = ?", (table_id,)).fetchone()
+    require_owner(api_identity(session), owner["created_by"] if owner else None)
     db.execute("UPDATE task_tables SET enabled = ? WHERE id = ?", (1 if req.enabled else 0, table_id))
     db.commit()
     db.close()
@@ -737,13 +862,15 @@ def toggle_table(table_id: int, req: ToggleTableReq):
 
 
 @app.delete("/api/task-tables/{table_id}")
-def delete_task_table(table_id: int):
+def delete_task_table(table_id: int, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """删除表配置行：连带清理该表的运行日志明细（批次级日志保留）"""
     db = get_db()
     try:
         tbl = db.execute("SELECT * FROM task_tables WHERE id = ?", (table_id,)).fetchone()
         if not tbl:
             raise HTTPException(status_code=404, detail="表配置不存在")
+        owner = db.execute("SELECT created_by FROM tasks WHERE id = ?", (tbl["task_id"],)).fetchone()
+        require_owner(api_identity(session), owner["created_by"] if owner else None)
         # 运行日志明细按「源表 -> 目标表」标签记录（engine 写入时做过 norm_ident）
         label = f"{norm_ident(tbl['src_table'])} -> {norm_ident(tbl['dst_table'])}"
         n = db.execute(
@@ -758,7 +885,8 @@ def delete_task_table(table_id: int):
 
 
 @app.post("/api/connections")
-def create_connection(req: CreateConnReq):
+def create_connection(req: CreateConnReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    ident = api_identity(session)
     prefix = req.env_prefix.strip().upper()
     if req.type == "file":
         prefix = "FILESET"   # 文件数据集无 .env 凭据，固定前缀占位
@@ -794,10 +922,11 @@ def create_connection(req: CreateConnReq):
     # 3. 写入 SQLite
     db = get_db()
     cur = db.execute(
-        "INSERT INTO connections (name, role, type, dsn, schema_name, env_prefix, data_path, enabled) "
-        "VALUES (?, ?, ?, ?, ?, ?, ?, 1)",
+        "INSERT INTO connections (name, role, type, dsn, schema_name, env_prefix, data_path, enabled, created_by) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, 1, ?)",
         (req.name.strip(), req.role, req.type, dsn, schema_tpl, prefix,
-         req.data_path.strip() if req.type == "ducklake" else ""),
+         req.data_path.strip() if req.type == "ducklake" else "",
+         ident["user_id"] if ident and not ident["is_admin"] else None),
     )
     new_id = cur.lastrowid
     db.commit()
@@ -819,12 +948,13 @@ class UpdateConnReq(BaseModel):
 
 
 @app.put("/api/connections/{conn_id}")
-def update_connection(conn_id: int, req: UpdateConnReq):
+def update_connection(conn_id: int, req: UpdateConnReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
     conn_row = db.execute("SELECT * FROM connections WHERE id = ?", (conn_id,)).fetchone()
     if not conn_row:
         db.close()
         raise HTTPException(status_code=404, detail="连接不存在")
+    require_owner(api_identity(session), conn_row["created_by"])
 
     prefix = conn_row["env_prefix"] or infer_env_prefix(conn_row["dsn"])
     if not prefix:
@@ -875,12 +1005,13 @@ def update_connection(conn_id: int, req: UpdateConnReq):
 
 
 @app.delete("/api/connections/{conn_id}")
-def delete_connection(conn_id: int, force: bool = False):
+def delete_connection(conn_id: int, force: bool = False, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
     conn_row = db.execute("SELECT * FROM connections WHERE id = ?", (conn_id,)).fetchone()
     if not conn_row:
         db.close()
         raise HTTPException(status_code=404, detail="连接不存在")
+    require_owner(api_identity(session), conn_row["created_by"])
 
     # 1. 被同步任务引用时拦截（force=true 跳过拦截）
     usage = conn_usage(db, conn_id)
@@ -913,8 +1044,13 @@ def delete_connection(conn_id: int, force: bool = False):
     return {"id": conn_id, "message": "连接已删除", "usage": usage}
 
 @app.patch("/api/connections/{conn_id}")
-def toggle_connection(conn_id: int, req: ToggleConnReq):
+def toggle_connection(conn_id: int, req: ToggleConnReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
+    conn_row = db.execute("SELECT * FROM connections WHERE id = ?", (conn_id,)).fetchone()
+    if not conn_row:
+        db.close()
+        raise HTTPException(status_code=404, detail="连接不存在")
+    require_owner(api_identity(session), conn_row["created_by"])
     db.execute("UPDATE connections SET enabled = ? WHERE id = ?", (1 if req.enabled else 0, conn_id))
     db.commit()
     db.close()
@@ -1096,11 +1232,10 @@ ENV_SUFFIXES = ("HOST", "PORT", "USER", "PASSWORD", "DB", "SCHEMA")
 
 
 def _require_session(session: str) -> str:
-    """备份/恢复属管理操作，校验 Web 登录会话（业务调度 API 保持无鉴权不变）"""
-    user = session_user(session)
-    if not user:
-        raise HTTPException(status_code=401, detail="请先登录后再执行备份/恢复操作")
-    return user
+    """备份/恢复属管理操作，需管理员会话（业务调度 API 保持无鉴权不变）"""
+    ident = api_identity(session)
+    require_admin(ident)
+    return ident["username"]
 
 
 def _backup_conn_dict(r) -> dict:
@@ -1504,11 +1639,29 @@ def _bucket_mode(mode: str):
 
 
 @app.get("/api/dashboard/overview")
-def dashboard_overview(date: str = ""):
+def dashboard_overview(date: str = "", session: str = Cookie(default="", alias=AUTH_COOKIE)):
     """运行看板：当日运行统计 + 累计总览 + 处理量趋势 + 资产概览。
-    同步（SYNC/REORG）与转换（TRANSFORM）分别统计，总览数字为两者合计"""
+    同步（SYNC/REORG）与转换（TRANSFORM）分别统计，总览数字为两者合计。
+    普通用户（带 Cookie）只统计自己的任务；管理员 / 无 Cookie（调度）全量"""
     day = (date or "").strip() or time.strftime("%Y-%m-%d")
     db = get_db()
+    ident = api_identity(session)
+    _own_sync = _own_tf = None
+    if ident and not ident["is_admin"]:
+        _own_sync = [r[0] for r in db.execute(
+            "SELECT id FROM tasks WHERE created_by = ?", (ident["user_id"],)).fetchall()] or [-1]
+        _own_tf = [r[0] for r in db.execute(
+            "SELECT id FROM transform_tasks WHERE created_by = ?", (ident["user_id"],)).fetchall()] or [-1]
+
+    def _in(col: str, ids):
+        if ids is None:
+            return "", []
+        return f" AND {col} IN ({','.join('?' * len(ids))})", list(ids)
+
+    _ss, _sp = _in("r.task_id", _own_sync)
+    _ts, _tp = _in("r.task_id", _own_tf)
+    _hs, _hsp = _in("task_id", _own_sync)
+    _ht, _htp = _in("task_id", _own_tf)
 
     def _bucket_status(s: str) -> str:
         return {"SUCCESS": "success", "FAILED": "failed", "PARTIAL_FAILED": "partial",
@@ -1517,14 +1670,14 @@ def dashboard_overview(date: str = ""):
     sync_runs = db.execute(
         "SELECT r.*, t.name AS task_name FROM task_runs r "
         "LEFT JOIN tasks t ON t.id = r.task_id "
-        "WHERE substr(r.started_at, 1, 10) = ? ORDER BY r.id",
-        (day,),
+        "WHERE substr(r.started_at, 1, 10) = ?" + _ss + " ORDER BY r.id",
+        [day] + _sp,
     ).fetchall()
     tf_runs = db.execute(
         "SELECT r.*, t.name AS task_name FROM transform_runs r "
         "LEFT JOIN transform_tasks t ON t.id = r.task_id "
-        "WHERE substr(r.started_at, 1, 10) = ? ORDER BY r.id",
-        (day,),
+        "WHERE substr(r.started_at, 1, 10) = ?" + _ts + " ORDER BY r.id",
+        [day] + _tp,
     ).fetchall()
 
     today = {
@@ -1590,20 +1743,21 @@ def dashboard_overview(date: str = ""):
         "transform": {"runs": 0, "success": 0, "failed": 0, "partial": 0, "running": 0,
                       "rows": 0, "duration": 0.0, "models": 0},
     }
-    firsts = [db.execute("SELECT MIN(started_at) FROM task_runs").fetchone()[0],
-              db.execute("SELECT MIN(started_at) FROM transform_runs").fetchone()[0]]
+    firsts = [db.execute("SELECT MIN(started_at) FROM task_runs WHERE 1=1" + _hs, _hsp).fetchone()[0],
+              db.execute("SELECT MIN(started_at) FROM transform_runs WHERE 1=1" + _ht, _htp).fetchone()[0]]
     history["first_run_at"] = min([f for f in firsts if f], default="") or ""
     history["days"] = db.execute(
-        "SELECT COUNT(*) FROM (SELECT DISTINCT substr(started_at, 1, 10) d FROM task_runs "
-        "UNION SELECT DISTINCT substr(started_at, 1, 10) FROM transform_runs)").fetchone()[0]
+        "SELECT COUNT(*) FROM (SELECT DISTINCT substr(started_at, 1, 10) d FROM task_runs WHERE 1=1" + _hs +
+        " UNION SELECT DISTINCT substr(started_at, 1, 10) FROM transform_runs WHERE 1=1" + _ht + ")",
+        _hsp + _htp).fetchone()[0]
 
-    for s, n in db.execute("SELECT status, COUNT(*) FROM task_runs GROUP BY status").fetchall():
+    for s, n in db.execute("SELECT status, COUNT(*) FROM task_runs WHERE 1=1" + _hs + " GROUP BY status", _hsp).fetchall():
         b = _bucket_status(s)
         history[b] += n
         history["runs_total"] += n
         history["sync"][b] += n
         history["sync"]["runs"] += n
-    for s, n in db.execute("SELECT status, COUNT(*) FROM transform_runs GROUP BY status").fetchall():
+    for s, n in db.execute("SELECT status, COUNT(*) FROM transform_runs WHERE 1=1" + _ht + " GROUP BY status", _htp).fetchall():
         b = _bucket_status(s)
         history[b] += n
         history["runs_total"] += n
@@ -1611,7 +1765,8 @@ def dashboard_overview(date: str = ""):
         history["transform"]["runs"] += n
     for mode, cnt, srows, sdur in db.execute(
         "SELECT mode, COUNT(*), COALESCE(SUM(rows_count), 0), COALESCE(SUM(duration), 0) "
-        "FROM task_run_details GROUP BY mode"
+        "FROM task_run_details WHERE run_id IN (SELECT id FROM task_runs WHERE 1=1" + _hs + ") GROUP BY mode",
+        _hsp
     ).fetchall():
         bucket = _bucket_mode(mode)
         if not bucket:
@@ -1620,12 +1775,14 @@ def dashboard_overview(date: str = ""):
         b["rows"] += int(srows or 0)
         b["duration"] += round(float(sdur or 0), 1)
     for rows_w, dur in db.execute(
-        "SELECT COALESCE(SUM(rows_written), 0), COALESCE(SUM(duration), 0) FROM transform_runs"
+        "SELECT COALESCE(SUM(rows_written), 0), COALESCE(SUM(duration), 0) FROM transform_runs WHERE 1=1" + _ht,
+        _htp
     ).fetchall():
         history["transform"]["rows"] += int(rows_w or 0)
         history["transform"]["duration"] += round(float(dur or 0), 1)
     history["transform"]["models"] = db.execute(
-        "SELECT COUNT(*) FROM transform_step_runs WHERE status = 'SUCCESS'").fetchone()[0]
+        "SELECT COUNT(*) FROM transform_step_runs WHERE status = 'SUCCESS' AND run_id IN "
+        "(SELECT id FROM transform_runs WHERE 1=1" + _ht + ")", _htp).fetchone()[0]
     history["sync"]["rows"] = history["incr"]["rows"] + history["full"]["rows"]
     history["sync"]["duration"] = round(history["incr"]["duration"] + history["full"]["duration"], 1)
 
@@ -1633,14 +1790,14 @@ def dashboard_overview(date: str = ""):
     day_dt = datetime.strptime(day, "%Y-%m-%d")
 
     def _trend(group_expr: str, keys: list, start_key: str) -> list:
-        def fetch(table, row_col):
+        def fetch(table, row_col, _suf, _par):
             return db.execute(
                 f"SELECT {group_expr} g, COUNT(*), COALESCE(SUM({row_col}), 0), COALESCE(SUM(duration), 0), "
                 f"COALESCE(SUM(CASE WHEN status != 'SUCCESS' THEN 1 ELSE 0 END), 0) "
-                f"FROM {table} WHERE {group_expr} >= ? GROUP BY g", (start_key,)
+                f"FROM {table} WHERE {group_expr} >= ?{_suf} GROUP BY g", [start_key] + _par
             ).fetchall()
-        sync_by = {r[0]: r for r in fetch("task_runs", "total_rows")}
-        tf_by = {r[0]: r for r in fetch("transform_runs", "rows_written")}
+        sync_by = {r[0]: r for r in fetch("task_runs", "total_rows", _hs, _hsp)}
+        tf_by = {r[0]: r for r in fetch("transform_runs", "rows_written", _ht, _htp)}
         out = []
         for k in keys:
             s, t = sync_by.get(k), tf_by.get(k)
@@ -2066,7 +2223,8 @@ def validate_table_cfg(req: TableConfigReq, src_type: str = ""):
 
 
 @app.post("/api/tasks")
-def create_task(req: CreateTaskReq):
+def create_task(req: CreateTaskReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    ident = api_identity(session)
     if not req.name.strip():
         raise HTTPException(status_code=400, detail="任务名称不能为空")
     db = get_db()
@@ -2075,9 +2233,10 @@ def create_task(req: CreateTaskReq):
             db.close()
             raise HTTPException(status_code=400, detail=f"{label}连接不存在")
     cur = db.execute(
-        "INSERT INTO tasks (name, description, source_id, target_id, dst_prefix) VALUES (?, ?, ?, ?, ?)",
+        "INSERT INTO tasks (name, description, source_id, target_id, dst_prefix, created_by) VALUES (?, ?, ?, ?, ?, ?)",
         (req.name.strip(), req.description.strip(), req.source_id, req.target_id,
-         req.dst_prefix.strip() or "ods_"),
+         req.dst_prefix.strip() or "ods_",
+         ident["user_id"] if ident and not ident["is_admin"] else None),
     )
     new_id = cur.lastrowid
     db.commit()
@@ -2086,7 +2245,7 @@ def create_task(req: CreateTaskReq):
 
 
 @app.patch("/api/tasks/{task_id}")
-def update_task(task_id: int, req: UpdateTaskReq):
+def update_task(task_id: int, req: UpdateTaskReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     sets, params = [], []
     if req.name is not None:
         if not req.name.strip():
@@ -2100,6 +2259,8 @@ def update_task(task_id: int, req: UpdateTaskReq):
         raise HTTPException(status_code=400, detail="没有需要更新的字段")
     params.append(task_id)
     db = get_db()
+    owner = db.execute("SELECT created_by FROM tasks WHERE id = ?", (task_id,)).fetchone()
+    require_owner(api_identity(session), owner["created_by"] if owner else None)
     cur = db.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", params)
     db.commit()
     db.close()
@@ -2109,15 +2270,16 @@ def update_task(task_id: int, req: UpdateTaskReq):
 
 
 @app.post("/api/tasks/{task_id}/tables")
-def add_task_table(task_id: int, req: TableConfigReq):
+def add_task_table(task_id: int, req: TableConfigReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
     row = db.execute(
-        "SELECT c.type FROM tasks t JOIN connections c ON c.id = t.source_id WHERE t.id = ?",
+        "SELECT c.type, t.created_by FROM tasks t JOIN connections c ON c.id = t.source_id WHERE t.id = ?",
         (task_id,),
     ).fetchone()
     if not row:
         db.close()
         raise HTTPException(status_code=404, detail="任务不存在")
+    require_owner(api_identity(session), row["created_by"])
     validate_table_cfg(req, src_type=row["type"])
     dup = db.execute(
         "SELECT 1 FROM task_tables WHERE task_id = ? AND src_table = ? AND dst_table = ?",
@@ -2143,16 +2305,17 @@ def add_task_table(task_id: int, req: TableConfigReq):
 
 
 @app.put("/api/task-tables/{table_id}")
-def update_task_table(table_id: int, req: TableConfigReq):
+def update_task_table(table_id: int, req: TableConfigReq, session: str = Cookie(default="", alias=AUTH_COOKIE)):
     db = get_db()
     row = db.execute(
-        "SELECT c.type FROM task_tables tt JOIN tasks t ON t.id = tt.task_id "
+        "SELECT c.type, t.created_by FROM task_tables tt JOIN tasks t ON t.id = tt.task_id "
         "JOIN connections c ON c.id = t.source_id WHERE tt.id = ?",
         (table_id,),
     ).fetchone()
     if not row:
         db.close()
         raise HTTPException(status_code=404, detail="表配置不存在")
+    require_owner(api_identity(session), row["created_by"])
     validate_table_cfg(req, src_type=row["type"])
     cur = db.execute(
         """UPDATE task_tables

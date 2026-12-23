@@ -94,7 +94,20 @@ def init_db():
     CREATE TABLE IF NOT EXISTS auth_sessions (
         token_hash TEXT PRIMARY KEY,   -- 会话令牌的 SHA-256（不存明文）
         created_at INTEGER NOT NULL,
-        expires_at INTEGER NOT NULL
+        expires_at INTEGER NOT NULL,
+        user_id INTEGER,               -- app_users.id（NULL = 管理员会话）
+        is_admin INTEGER DEFAULT 1
+    );
+
+    -- 7b. 普通用户（用户管理：工号登录、初始密码=工号、首次登录强制改密）
+    CREATE TABLE IF NOT EXISTS app_users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        emp_no TEXT NOT NULL UNIQUE,        -- 工号（登录名）
+        username TEXT NOT NULL,             -- 用户名（显示名）
+        password_hash TEXT NOT NULL,        -- pbkdf2_sha256$迭代次数$salt$hash（同 admin 规格）
+        must_change_password INTEGER DEFAULT 1,  -- 首次登录强制改密
+        enabled INTEGER DEFAULT 1,
+        created_at TEXT NOT NULL
     );
 
     -- 8. 转换任务（DuckDB SQL Transform）
@@ -415,6 +428,12 @@ def init_db():
         "ALTER TABLE transform_step_runs ADD COLUMN phase TEXT DEFAULT ''",          # 执行阶段：PREREQ|MODEL|PUBLISH
         "ALTER TABLE transform_step_runs ADD COLUMN target_ref TEXT DEFAULT ''",     # 发布目标标识（多目标发布明细区分）
         "ALTER TABLE workbench_sql_files ADD COLUMN conn_ids TEXT DEFAULT '[]'",     # SQL 文件关联的查询连接 [{conn_id,alias}]（打开时直接开窗口复用）
+        "ALTER TABLE auth_sessions ADD COLUMN user_id INTEGER DEFAULT NULL",        # app_users.id（NULL=管理员会话）
+        "ALTER TABLE auth_sessions ADD COLUMN is_admin INTEGER DEFAULT 1",
+        "ALTER TABLE connections ADD COLUMN created_by INTEGER DEFAULT NULL",       # 归属（app_users.id；NULL=公共/管理员/调度平台创建）
+        "ALTER TABLE tasks ADD COLUMN created_by INTEGER DEFAULT NULL",
+        "ALTER TABLE transform_tasks ADD COLUMN created_by INTEGER DEFAULT NULL",
+        "ALTER TABLE diff_definitions ADD COLUMN created_by INTEGER DEFAULT NULL",
     ):
         try:
             cur.execute(ddl)
