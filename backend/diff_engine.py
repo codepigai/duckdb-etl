@@ -420,7 +420,8 @@ def _run_diff(run_id: int, cfg: dict, state: dict, con_holder: dict) -> dict:
             _register_artifact(run_id, "rows", rows_path, summary["artifact_rows"])
         else:
             summary["counts"] = {}
-            summary["warnings"].append(_MULTISET_NOTE)
+            if _MULTISET_NOTE not in summary["warnings"]:
+                summary["warnings"].append(_MULTISET_NOTE)
             summary["artifact_rows"] = 0
 
         # 多重集/无键与有键都做分组汇总（摘要一致不证明明细一致）
@@ -439,23 +440,37 @@ def _run_diff(run_id: int, cfg: dict, state: dict, con_holder: dict) -> dict:
 
 def _group_summary(con, group_by, cmap, keys, rules) -> dict:
     """分组汇总：COUNT + 数值列 SUM/MIN/MAX 两侧对照 + 容差内一致标记"""
-    g_l = ", ".join(f'COALESCE(l."{g}", r."{cmap.get(g, g)}") AS "{g}"' for g in group_by)
+    # 分组表达式：SELECT 侧带 AS 别名，GROUP BY 侧必须用裸表达式（GROUP BY 不允许别名）
+    g_exprs = [f'COALESCE(l."{g}", r."{cmap.get(g, g)}")' for g in group_by]
+    g_l = ", ".join(f'{e} AS "{g}"' for e, g in zip(g_exprs, group_by))
+    g_by = ", ".join(g_exprs)
     on_sql = " AND ".join(f'l."{k}" IS NOT DISTINCT FROM r."{cmap.get(k, k)}"' for k in keys) \
         if keys else "false"
-    # 数值列（映射对里取两侧都是数值的）
+    # 数值列（映射对里取两侧都是数值的；排除分组列与键列）
+    try:
+        _ltypes = {r[0]: str(r[1]).upper().split("(")[0].strip()
+                   for r in con.execute("DESCRIBE diff_left").fetchall()}
+    except Exception:
+        _ltypes = {}
+    _NUMERIC = {"TINYINT", "SMALLINT", "INTEGER", "BIGINT", "HUGEINT", "UTINYINT", "USMALLINT",
+                "UINTEGER", "UBIGINT", "UHUGEINT", "FLOAT", "REAL", "DOUBLE", "DECIMAL", "NUMERIC"}
     num_pairs = []
     for lk, rk in cmap.items():
         if lk in group_by or lk in keys:
             continue
+        if _ltypes and _ltypes.get(lk) not in _NUMERIC:
+            continue   # SUM/MIN/MAX 仅数值列；文本/时间列聚合会报类型错误
         num_pairs.append((lk, rk))
     metrics = []
     for lk, rk in num_pairs[:20]:   # 指标列上限 20，防列爆炸
         for fn in ("SUM", "MIN", "MAX"):
-            metrics.append((f'{fn}("{lk}") AS "{fn}_{lk}_l"', f'{fn}("{rk}") AS "{fn}_{rk}_r"', lk, fn))
+            # 两侧同名列必须带 l./r. 前缀（FULL OUTER JOIN 下裸列名歧义）
+            metrics.append((f'{fn}(l."{lk}") AS "{fn}_{lk}_l"', f'{fn}(r."{rk}") AS "{fn}_{rk}_r"', lk, fn))
     sel = ", ".join([g_l] + [m[0] for m in metrics] + [m[1] for m in metrics])
-    join = (f"diff_left l FULL OUTER JOIN diff_right r ON {on_sql}" if keys
-            else "diff_left l FULL OUTER JOIN diff_right r ON true")
-    sql = f"SELECT {sel} FROM {join} GROUP BY {g_l} LIMIT {rules['group_limit'] + 1}"
+    # 无键模式 on_sql="false"：FULL JOIN 永不配对 = 两侧按分组独立聚合对照；
+    # 不能用 ON true（笛卡尔积会把一侧的行数翻倍、另一侧汇总退化成全局值）
+    join = f"diff_left l FULL OUTER JOIN diff_right r ON {on_sql}"
+    sql = f"SELECT {sel} FROM {join} GROUP BY {g_by} LIMIT {rules['group_limit'] + 1}"
     out_cols = [d[0] for d in con.execute(f"SELECT * FROM ({sql}) LIMIT 0").description]
     rows = con.execute(sql).fetchall()
     truncated = len(rows) > rules["group_limit"]
