@@ -2621,6 +2621,9 @@
                   class="px-3 py-1.5 bg-rose-600 hover:bg-rose-700 text-white text-xs font-medium rounded-lg transition">■ 停止</button>
                 <button @click="formatWbSql(t)"
                   class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition">格式化</button>
+                <button @click="openVlTool"
+                  class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition"
+                  title="值列表转换：一行一个的物料代码等 → IN 查询用的带引号列表。编辑器有选区时直接原地转换选中内容">📋 值列表</button>
                 <button @click="wbDialectVisible = true"
                   class="px-2.5 py-1.5 border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 text-xs rounded-lg hover:bg-slate-100 dark:hover:bg-slate-800 transition"
                   title="SQL Server / MySQL / PostgreSQL → DuckDB 语法对照">📚 方言速查</button>
@@ -4628,6 +4631,79 @@
         <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex items-center justify-between">
           <span class="text-[10px] text-slate-400">「打开」新开查询窗口并复用保存时的连接（旧文件填入当前标签）；「覆盖」用当前编辑器内容更新该文件</span>
           <button @click="sqlFilesVisible = false"
+            class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- ==================== 值列表转换（一行一个 → IN 查询带引号列表） ==================== -->
+    <div v-if="vlVisible" class="fixed inset-0 z-[60] flex items-center justify-center p-4">
+      <div class="absolute inset-0 bg-black/50" @click="vlVisible = false"></div>
+      <div class="relative bg-white dark:bg-slate-900 rounded-xl shadow-2xl w-full max-w-2xl border border-slate-200 dark:border-slate-800">
+        <div class="px-6 py-4 border-b border-slate-100 dark:border-slate-800 flex items-center justify-between">
+          <h3 class="font-semibold text-slate-900 dark:text-white">📋 值列表转换（→ IN 查询列表）</h3>
+          <button @click="vlVisible = false" class="text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 text-lg leading-none">✕</button>
+        </div>
+        <div class="p-6 space-y-3">
+          <div>
+            <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1.5">
+              输入（一行一个；逗号 / 分号 / Tab 分隔也认，空行忽略）
+            </label>
+            <textarea v-model="vlInput" rows="7" placeholder="4TWY651&#10;4TWY652&#10;4YWX23208-A&#10;..."
+              class="w-full px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500"></textarea>
+          </div>
+          <div class="grid grid-cols-2 md:grid-cols-5 gap-3">
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-1">引号</label>
+              <select v-model="vlOpts.quote"
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200">
+                <option value="'">'</option>
+                <option value='"'>"</option>
+                <option value="">无（数字）</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-1">分隔符</label>
+              <select v-model="vlOpts.sep"
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs text-slate-800 dark:text-slate-200">
+                <option value=",">,</option>
+                <option value=", ">, （带空格）</option>
+                <option value="nl">换行</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-1">每行字数换行</label>
+              <input v-model.number="vlOpts.wrap" type="number" min="0" placeholder="80"
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-1">前缀（可空）</label>
+              <input v-model="vlOpts.prefix" placeholder="IN ("
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+            <div>
+              <label class="block text-[10px] text-slate-400 mb-1">后缀（可空）</label>
+              <input v-model="vlOpts.suffix" placeholder=")"
+                class="w-full px-2.5 py-1.5 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+            </div>
+          </div>
+          <div>
+            <div class="flex items-center justify-between mb-1.5">
+              <label class="block text-xs font-medium text-slate-500 dark:text-slate-400">输出（实时生成）</label>
+              <div class="flex items-center gap-1.5">
+                <button @click="vlCopy"
+                  class="px-3 py-1.5 text-xs rounded-lg border border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-100 dark:hover:bg-slate-800 transition">📋 复制</button>
+                <button @click="vlInsert" title="插入到当前查询窗口的光标处"
+                  class="px-3 py-1.5 text-xs rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white transition">插入编辑器</button>
+              </div>
+            </div>
+            <textarea :value="vlOutput" rows="6" readonly
+              class="w-full px-3 py-2 bg-slate-50 dark:bg-slate-950/60 border border-slate-200 dark:border-slate-700 rounded-lg text-xs font-mono text-slate-700 dark:text-slate-300"></textarea>
+            <div class="text-[10px] text-slate-400 mt-1">值内引号自动按 SQL 规则双写；已带引号的值自动剥掉重包。编辑器里选中内容再点「📋 值列表」可直接原地转换。</div>
+          </div>
+        </div>
+        <div class="px-6 py-3.5 border-t border-slate-100 dark:border-slate-800 flex justify-end">
+          <button @click="vlVisible = false"
             class="px-4 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-sm font-medium rounded-lg transition">关闭</button>
         </div>
       </div>
@@ -8831,6 +8907,71 @@
           TF_SQL_KEYWORDS.forEach(k => add(k, k, 'cm-hint-kw'));
           return { list: list.slice(0, 80), from, to: cur };
         };
+        // --- 值列表转换（一行一个 → IN 查询带引号列表；编辑器选区可原地转换） ---
+        const vlVisible = ref(false);
+        const vlInput = ref('');
+        const vlOpts = ref({ quote: "'", sep: ",", wrap: 80, prefix: '', suffix: '' });
+        const buildVlList = (text, o) => {
+          // 源分隔自动识别：换行/逗号/分号/Tab/多空格；空行忽略、去空白
+          const items = String(text || '')
+            .split(/[\r\n,;\t]+|\s{2,}/)
+            .map(s => s.trim())
+            .filter(Boolean)
+            .map(v => {
+              let core = v;
+              // 已带引号的值剥掉重包，避免 ''xxx''
+              if (core.length >= 2 && ((core[0] === "'" && core[core.length - 1] === "'")
+                  || (core[0] === '"' && core[core.length - 1] === '"')
+                  || (core[0] === '`' && core[core.length - 1] === '`'))) {
+                core = core.slice(1, -1);
+              }
+              if (!o.quote) return core;
+              const esc = core.split(o.quote).join(o.quote + o.quote);   // SQL 引号双写转义
+              return o.quote + esc + o.quote;
+            });
+          if (!items.length) return '';
+          const sep = o.sep === 'nl' ? '\n' : (o.sep || ',');
+          const wrapAt = Number(o.wrap) > 0 ? Number(o.wrap) : 0;
+          let body = '';
+          let lineLen = 0;
+          items.forEach((piece, i) => {
+            const token = (i ? sep : '') + piece;
+            if (wrapAt && i && lineLen + token.length > wrapAt) {
+              body += '\n' + piece;          // 在分隔符后换行（DBeaver「在列处换行」）
+              lineLen = piece.length;
+            } else {
+              body += token;
+              lineLen += token.length;
+            }
+          });
+          return (o.prefix || '') + body + (o.suffix || '');
+        };
+        const vlOutput = computed(() => buildVlList(vlInput.value, vlOpts.value));
+        const openVlTool = () => {
+          // 编辑器有选区：直接原地转换（一步到位）；否则打开弹窗
+          const t = wbTabs.value[wbActive.value];
+          const cm = t && wbCmRegistry.get(t.id);
+          if (cm && cm.somethingSelected()) {
+            const out = buildVlList(cm.getSelection(), vlOpts.value);
+            if (out) { cm.replaceSelection(out); return; }
+          }
+          vlVisible.value = true;
+        };
+        const vlCopy = async () => {
+          if (!vlOutput.value) return alert('没有可复制的内容');
+          const ok = await copyText(vlOutput.value);
+          alert(ok ? '已复制到剪贴板' : '复制失败，请手动选中输出内容复制');
+        };
+        const vlInsert = () => {
+          if (!vlOutput.value) return alert('没有可插入的内容');
+          const t = wbTabs.value[wbActive.value];
+          const cm = t && wbCmRegistry.get(t.id);
+          if (!cm) return alert('请先打开一个查询窗口');
+          cm.replaceSelection(vlOutput.value);
+          cm.focus();
+          vlVisible.value = false;
+        };
+
         const formatWbSql = (t) => {
           const cm = wbCmRegistry.get(t.id);
           if (!cm) return;
@@ -9519,6 +9660,7 @@
           openCreateTask, openAddTable, openEditTable, saveCfg,
           loadAll, loadTasks, loadConnections, loadRuns, deleteRun, clearRunHistory, deleteTask, maintMode,
           renameSqlFile,
+          vlVisible, vlInput, vlOpts, vlOutput, openVlTool, vlCopy, vlInsert,
           engineInfo, loadEngineInfo, cmInfo, appVersion,
           dashboard, loadDashboard, fmtRows, fmtDur, barPct, segPct, topBarPct, distPct, typeDot, modeDot, modeLabel,
           dashTab, perfData, perfRange, perfExpanded, loadPerformance, togglePerfRow, fmtSpeed, perfBarH, fmtDurMs,
