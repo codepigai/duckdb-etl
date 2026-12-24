@@ -469,6 +469,10 @@ def _register_one(con, s: dict, conn_row, alias_db: str, logs: list, precheck: b
             if not cols:
                 _, ty_map = mssql_columns_meta(con, alias_db, s["source_ref"])
                 cols = list(ty_map.keys())
+            if not cols:
+                # 表不存在（或无列）：交给上层「可选输入」/清晰报错路径处理，
+                # 绝不拼出 SELECT FROM 空投影 SQL（会报误导性的语法错误）
+                raise ValueError(f"source_missing: 源表 `{s['source_ref']}` 不存在")
             rel = src_relation(con, conn_row, s["source_ref"], cols, filter_sql,
                                alias=alias_db, tbl_alias=alias)
             all_cols = cols
@@ -592,10 +596,16 @@ def register_inputs(con, cfg: dict, logs: list, precheck: bool = False, perf_ctx
                 msg = str(e)
                 low = msg.lower()
                 # 可选输入（如增量模型自引用 {{this}}）：源表不存在时按占位列定义建空表
-                if s.get("allow_missing") and any(
-                        k in low for k in ("does not exist", "invalid object name", "not found")):
+                missing = msg.startswith("source_missing") or any(
+                    k in low for k in ("does not exist", "invalid object name", "not found"))
+                if s.get("allow_missing") and missing:
                     _register_placeholder(con, s, logs)
                     continue
+                if missing:
+                    raise ValueError(
+                        f"输入 `{s['alias']}` 的源表 `{s['source_ref']}` 不存在。"
+                        f"若是增量模型自引用输出表（首跑时表还没建），请在输入卡片开启「可选输入」并配置"
+                        f"占位列定义（如 `update_time TIMESTAMP`）；否则请确认表名 / 库名是否正确") from e
                 hint = ""
                 if "referenced table" in low:
                     hint = (f"：过滤条件/查询里引用了未定义的表别名，"
