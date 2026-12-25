@@ -235,7 +235,10 @@ DELETE `/files/{id}`、GET `/files/{id}/download`（原文件）、GET `/files/{
 **登录认证**（仅门禁 Web 控制台，业务 API 不加验证）：GET `/api/auth/status`、POST `/api/auth/setup`（首次初始化管理员）、
 POST `/api/auth/login`、POST `/api/auth/logout`、POST `/api/auth/password`；会话走 HttpOnly Cookie `duckdb_engine_session`（7 天）
 **系统参数（需登录会话）**：GET/PUT `/api/system/settings`（mssql_query_timeout 查询静默超时秒数 0=不限、
-extract_retry_count 抽取重试次数、extract_retry_interval 重试间隔秒；保存后下次任务运行生效）
+extract_retry_count 抽取重试次数、extract_retry_interval 重试间隔秒；**memory_cleanup_at** 内存回收时刻
+HH:MM 每日一次留空禁用，保存后下次任务运行生效）；POST `/api/system/memory-cleanup` 手动回收（管理员）——
+回收空闲工作台会话 + gc + malloc_trim，对运行中任务无影响；同步/工作台/转换 DuckDB 会话均设
+memory_limit + temp 溢出落盘（防进程内存棘轮）
 **能力探测**：GET `/api/engine/capabilities`（DuckDB/扩展/ducklake 函数运行时探测，湖仓能力按实际版本适配）
 **数据比对（公共 Data Diff，`/api/diff/*`）**：POST `/validate`（结构+键预检，重复/空键带样本拒绝）、
 POST `/runs`（202 异步作业，可挂 definition_id）、GET `/runs`、GET `/runs/{id}`、

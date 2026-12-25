@@ -3290,6 +3290,21 @@
                     </div>
                   </div>
                 </div>
+                <div>
+                  <label class="block text-xs font-medium text-slate-500 dark:text-slate-400 mb-1">
+                    内存回收时刻 <span class="text-slate-400">（HH:MM 每日一次，留空禁用）</span>
+                  </label>
+                  <input v-model.trim="sysParams.memory_cleanup_at" placeholder="04:00"
+                    class="w-32 px-3 py-2 bg-white dark:bg-slate-950 border border-slate-200 dark:border-slate-700 rounded-lg text-sm font-mono text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-indigo-500" />
+                  <button @click="runMemoryCleanup" :disabled="memCleanupRunning"
+                    class="ml-2 px-3 py-2 border border-slate-200 dark:border-slate-700 hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-600 dark:text-slate-300 text-xs font-medium rounded-lg transition disabled:opacity-50">
+                    {{ memCleanupRunning ? '回收中…' : '立即回收' }}
+                  </button>
+                  <div class="text-[11px] text-slate-400 mt-1 leading-relaxed">
+                    长期运行后进程内存因查询峰值与碎片逐步抬高，每日定时回收（gc + 归还系统空闲内存 +
+                    清理空闲查询会话）把水位保持在合理区间。<b>对正在执行的任务/查询无影响</b>；点「立即回收」可随时手动执行并查看效果
+                  </div>
+                </div>
               </div>
               <div class="mt-5 flex items-center gap-3">
                 <button @click="saveSysParams" :disabled="sysParamsSaving"
@@ -7370,10 +7385,22 @@
           } finally { gitSaving.value = false; }
         };
 
-        // --- 系统参数配置（mssql 查询超时 / 抽取重试策略） ---
-        const sysParams = ref({ mssql_query_timeout: 300, extract_retry_count: 2, extract_retry_interval: 30 });
+        // --- 系统参数配置（mssql 查询超时 / 抽取重试策略 / 内存回收） ---
+        const sysParams = ref({ mssql_query_timeout: 300, extract_retry_count: 2, extract_retry_interval: 30, memory_cleanup_at: '04:00' });
         const sysParamsSaving = ref(false);
         const sysParamsMsg = ref('');
+        const memCleanupRunning = ref(false);
+        const runMemoryCleanup = async () => {
+          memCleanupRunning.value = true;
+          sysParamsMsg.value = '';
+          try {
+            const res = await fetch('/api/system/memory-cleanup', { method: 'POST' });
+            const d = await res.json().catch(() => ({}));
+            if (!res.ok) return sysParamsMsg.value = '❌ ' + (typeof d.detail === 'string' ? d.detail : '回收失败');
+            sysParamsMsg.value = `✅ 内存回收完成：RSS ${d.before_mb}MB → ${d.after_mb}MB（释放 ${d.freed_mb}MB，回收空闲会话 ${d.sessions_reaped} 个）`;
+          } catch (e) { sysParamsMsg.value = '❌ ' + e.message; }
+          finally { memCleanupRunning.value = false; }
+        };
         const loadSysParams = async () => {
           sysParamsMsg.value = '';
           try {
@@ -7384,6 +7411,7 @@
                 mssql_query_timeout: d.mssql_query_timeout,
                 extract_retry_count: d.extract_retry_count,
                 extract_retry_interval: d.extract_retry_interval,
+                memory_cleanup_at: d.memory_cleanup_at ?? '04:00',
               };
             } else {
               sysParamsMsg.value = '❌ ' + (typeof d.detail === 'string' ? d.detail : JSON.stringify(d.detail));
@@ -7405,6 +7433,7 @@
                 mssql_query_timeout: Math.trunc(nums[0]),
                 extract_retry_count: Math.trunc(nums[1]),
                 extract_retry_interval: Math.trunc(nums[2]),
+                memory_cleanup_at: (p.memory_cleanup_at || '').trim(),
               }),
             });
             const d = await res.json();
@@ -9638,6 +9667,7 @@
           authChecked, authed, authInitialized, authUser, authEmpNo, authIsAdmin, authUserId, mustChangePwd,
           canOp, ownerBadge, appUsers, userFormVisible, userForm, openCreateUser, openEditUser, saveUser,
           resetUserPwd, toggleUserEnabled, deleteUser, diffDefOwned,
+          runMemoryCleanup, memCleanupRunning,
           authBusy, authError, authForm,
           submitAuth, logout,
           pwdVisible, pwdSaving, pwdError, pwdForm, openPwdDialog, savePassword,

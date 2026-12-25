@@ -288,6 +288,8 @@ def on_startup():
     from backend.diff_engine import mark_interrupted, purge_expired_artifacts
     mark_interrupted()
     purge_expired_artifacts()
+    # 进程内存定期回收（每日定时，时刻可调）
+    start_memory_cleaner()
 
 # 托管单文件前端页面
 @app.get("/")
@@ -1101,6 +1103,7 @@ class SystemSettingsReq(BaseModel):
     mssql_query_timeout: int = 300       # mssql 扩展查询静默超时（秒），0=不限
     extract_retry_count: int = 2         # 源库抽取遇连接类错误的重抽次数，0=关闭
     extract_retry_interval: int = 30     # 重抽间隔（秒）
+    memory_cleanup_at: str = "04:00"     # 内存回收时刻（HH:MM 每日一次，留空禁用）
 
 
 @app.get("/api/system/settings")
@@ -1111,6 +1114,7 @@ def get_system_settings(session: str = Cookie(default="", alias=AUTH_COOKIE)):
         "mssql_query_timeout": int(get_setting("mssql_query_timeout", "300")),
         "extract_retry_count": int(get_setting("extract_retry_count", "2")),
         "extract_retry_interval": int(get_setting("extract_retry_interval", "30")),
+        "memory_cleanup_at": get_setting("memory_cleanup_at", "04:00"),
     }
 
 
@@ -1124,10 +1128,79 @@ def set_system_settings(req: SystemSettingsReq, session: str = Cookie(default=""
         raise HTTPException(status_code=400, detail="抽取重试次数须在 0~10 之间（0=关闭重试）")
     if not (0 <= req.extract_retry_interval <= 3600):
         raise HTTPException(status_code=400, detail="抽取重试间隔须在 0~3600 秒之间")
+    at = (req.memory_cleanup_at or "").strip()
+    if at:
+        import re as _re
+        if not _re.match(r"^([01]?\d|2[0-3]):[0-5]\d$", at):
+            raise HTTPException(status_code=400, detail="内存回收时刻须为 HH:MM（如 04:00），留空禁用")
     set_setting("mssql_query_timeout", req.mssql_query_timeout)
     set_setting("extract_retry_count", req.extract_retry_count)
     set_setting("extract_retry_interval", req.extract_retry_interval)
+    set_setting("memory_cleanup_at", at)
     return {"message": "系统参数已保存（下次任务运行生效）"}
+
+
+# --- 进程内存定期回收（每日定时，时刻可调；对运行中的任务/查询无影响） ---
+def _rss_mb() -> float:
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("VmRSS:"):
+                return int(line.split()[1]) / 1024
+    except Exception:
+        pass
+    return 0.0
+
+
+def run_memory_cleanup() -> dict:
+    """内存回收：①回收空闲超时的工作台会话 ②gc ③malloc_trim 归还 glibc 空闲堆。
+    安全性：gc 只回收无引用的垃圾对象（运行中的任务持有引用不受影响）；
+    malloc_trim 只归还已释放的堆页；会话回收仅限空闲超时且非执行中的会话。
+    长期运行的进程因 DuckDB 会话峰值 + glibc 碎片出现内存棘轮，本操作把水位拉回"""
+    import gc as _gc
+    import ctypes
+    from backend.workbench import sweep_sessions
+    before = _rss_mb()
+    n_sessions = sweep_sessions()
+    _gc.collect()
+    trimmed = False
+    try:
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+        trimmed = True
+    except Exception:
+        pass
+    after = _rss_mb()
+    return {"before_mb": round(before, 1), "after_mb": round(after, 1),
+            "freed_mb": round(before - after, 1), "sessions_reaped": n_sessions, "trimmed": trimmed}
+
+
+def start_memory_cleaner():
+    """每日定时内存回收线程：时刻取 app_settings.memory_cleanup_at（HH:MM，留空禁用）。
+    设置改动每个循环生效（无需重启）；同一天至多执行一次"""
+    def loop():
+        last_day = ""
+        while True:
+            try:
+                at = (get_setting("memory_cleanup_at", "04:00") or "").strip()
+                now = datetime.now()
+                day = now.strftime("%Y-%m-%d")
+                if at and now.strftime("%H:%M") == at and last_day != day:
+                    last_day = day
+                    r = run_memory_cleanup()
+                    print(f"[{now.strftime('%Y-%m-%d %H:%M:%S')}] INFO  定时内存回收："
+                          f"RSS {r['before_mb']}MB → {r['after_mb']}MB（释放 {r['freed_mb']}MB，"
+                          f"回收空闲会话 {r['sessions_reaped']} 个）", flush=True)
+            except Exception as e:
+                print(f"定时内存回收失败: {e}", flush=True)
+            time.sleep(20)
+    threading.Thread(target=loop, daemon=True, name="memory-cleaner").start()
+
+
+@app.post("/api/system/memory-cleanup")
+def trigger_memory_cleanup(session: str = Cookie(default="", alias=AUTH_COOKIE)):
+    """手动触发内存回收（系统管理页「立即回收」按钮），返回回收效果"""
+    ident = api_identity(session)
+    require_admin(ident)
+    return run_memory_cleanup()
 
 
 # --- 引擎管理 API（版本信息） ---

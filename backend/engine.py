@@ -544,6 +544,12 @@ def run_task(task_id: int, trigger_by: str = "API", table_id: int = None) -> dic
     con = duckdb.connect()
     ddl_con = None   # SQL Server DDL 直连（建索引 / 干净删表），仅 mssql 目标库
     try:
+        # 资源预算：限制单会话内存水位（超出溢出 temp 落盘），防止长期运行的进程内存棘轮
+        _tmp = os.path.join("data", "duckdb-temp", "sync")
+        os.makedirs(_tmp, exist_ok=True)
+        con.execute(f"SET temp_directory = '{_tmp}';")
+        con.execute("SET memory_limit = '4GB';")
+        con.execute("SET max_temp_directory_size = '20GB';")
         # 1. 挂载源库（mysql / mssql / postgres / ducklake 均支持，只读）
         src_dsn = render_env(src_conn["dsn"])
         if src_conn["type"] == "mysql":

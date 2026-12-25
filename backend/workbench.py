@@ -48,8 +48,9 @@ def _log_time() -> str:
     return datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
 
-def _sweep_sessions():
-    """回收空闲超时的会话（每次 API 调用时顺带执行，惰性清理）"""
+def _sweep_sessions() -> int:
+    """回收空闲超时的会话（每次 API 调用时顺带执行，惰性清理；返回回收数）。
+    正在执行查询（running）的会话绝不回收"""
     now = time.time()
     with _sessions_lock:
         dead = [sid for sid, s in _sessions.items()
@@ -60,6 +61,12 @@ def _sweep_sessions():
                 s["con"].close()
             except Exception:
                 pass
+    return len(dead)
+
+
+def sweep_sessions() -> int:
+    """公开入口：内存定期回收等外部维护调用（语义与惰性清理一致，仅回收空闲会话）"""
+    return _sweep_sessions()
 
 
 def _get_session(sid: str) -> dict:
@@ -167,6 +174,11 @@ def create_session(req: CreateSessionReq):
     try:
         con.execute(f"SET threads = {req.threads};")
         con.execute(f"SET memory_limit = '{req.memory_limit}';")
+        # 超出内存上限时溢出 temp 落盘（而非报错），并为大结果集查询提供受控缓冲
+        _tmp = os.path.join("data", "duckdb-temp", "workbench")
+        os.makedirs(_tmp, exist_ok=True)
+        con.execute(f"SET temp_directory = '{_tmp}';")
+        con.execute("SET max_temp_directory_size = '20GB';")
         for c in conns:
             alias = next(a for a, meta in attached.items() if meta["conn_id"] == c["id"])
             try:

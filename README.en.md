@@ -51,7 +51,12 @@ All development was carried out with opencode + mimo-2.5; parts of the solution 
 - **System parameter configuration**: the system administration page tunes engine runtime parameters —
   MSSQL query silent timeout (`mssql_query_timeout`, the extension default is only 30 seconds, slow views
   over linked servers are easily killed with dropped connections; ≥ 300 recommended), extraction retry
-  count / retry interval
+  count / retry interval, and memory cleanup time (`memory_cleanup_at`, HH:MM daily)
+- **Periodic process memory cleanup**: long-running processes ratchet up memory from query peaks and heap
+  fragmentation (observed 80M→800M); a daily job (time configurable) runs gc, returns free heap to the OS
+  and reaps idle query sessions to keep the watermark healthy. "Cleanup now" on the system page shows the
+  effect live; sync / workbench / transform DuckDB sessions all have memory caps with temp-directory spill;
+  running tasks and queries are not affected
 - **Run dashboard**: daily and cumulative run statistics, daily / monthly throughput trend charts, top-5
   slowest batches, asset overview; **failed-task card for the day** (including task-level initialization
   failures) with one-click jump to the exact failed batch; the dashboard is the default home page
